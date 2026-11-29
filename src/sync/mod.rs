@@ -384,6 +384,10 @@ fn alternate_primary_id(item: &JellyfinItem) -> Option<&str> {
         .filter(|pid| *pid != item.id.as_str())
 }
 
+fn is_missing_item(err: &JellyError) -> bool {
+    matches!(err, JellyError::Api(msg) if msg.starts_with("404"))
+}
+
 fn filter_primary_versions(items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
     items
         .into_iter()
@@ -499,6 +503,9 @@ async fn apply_kodisync(
                                 .await
                                 .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
                                 rebuilt.insert(pid.to_string());
+                            }
+                            Err(e) if is_missing_item(&e) => {
+                                warn!("delta primary {pid} is gone: {e}");
                             }
                             Err(e) => {
                                 return Err(JellyError::Other(format!(

@@ -480,9 +480,12 @@ fn insert_series(
             }
             (guide, uniqueid_id.map(|id| id.to_string()).unwrap_or_default())
         } else {
-            let guide: String = tx.query_row("SELECT c10 FROM tvshow WHERE idShow=?1", params![show_id], |r| r.get(0))?;
-            let current: String = tx.query_row("SELECT c12 FROM tvshow WHERE idShow=?1", params![show_id], |r| r.get(0))?;
-            (guide, current)
+            let kept: (String, String) = tx.query_row(
+                "SELECT COALESCE(NULLIF(c10, ''), '{}'), COALESCE(c12, '') FROM tvshow WHERE idShow=?1",
+                params![show_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            kept
         };
         let original = item.display_original_title();
         let sort = item.sort_name.clone().unwrap_or_else(|| item.name.clone());
@@ -2686,6 +2689,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(still, "tt0944947");
+    }
+
+    #[test]
+    fn series_without_ids_can_update_a_placeholder_show() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("placeholder.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+        let season = JellyfinItem {
+            id: "season".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("show".into()),
+            series_name: Some("Show".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let series = JellyfinItem {
+            id: "show".into(),
+            name: "Show".into(),
+            item_type: "Series".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[season, series], 0).unwrap();
+        let guide: String = conn.query_row("SELECT c10 FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        assert_eq!(guide, "{}");
     }
 
     #[test]

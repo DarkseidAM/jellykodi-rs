@@ -41,6 +41,7 @@ def match_sticky(avail, prefer_name, prefer_tier, prefer_hdr):
                 for source in exact:
                     if _pref_match(source, tier, hdr):
                         return source
+            return exact[0]
     try:
         tier = int(prefer_tier or 0)
     except (TypeError, ValueError):

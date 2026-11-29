@@ -189,10 +189,13 @@ pub async fn resolve_play(
         .collect();
 
     available_sources.sort_by_key(|s| {
-        let ms = info.media_sources.iter().find(|m| m.id == s.id);
-        let tier = ms.map(|m| m.resolution_tier()).unwrap_or(0);
-        let br = ms.and_then(|m| m.bitrate).unwrap_or(0);
-        std::cmp::Reverse((tier, br))
+        let rank = info
+            .media_sources
+            .iter()
+            .find(|m| m.id == s.id)
+            .map(|m| m.playback_rank())
+            .unwrap_or((0, 0, 0));
+        std::cmp::Reverse(rank)
     });
 
     Ok(PlayResolve {

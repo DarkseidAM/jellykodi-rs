@@ -52,6 +52,15 @@ class StickyMatchTest(unittest.TestCase):
     def test_missing_preferred_tier_returns_none(self):
         self.assertIsNone(match_sticky(self.avail, "720p WEB-DL", 720, ""))
 
+    def test_duplicate_name_stays_on_that_name_when_hdr_does_not_match(self):
+        avail = [
+            {"id": "other", "name": "1080p WEB-DL", "tier": 1080, "hdr": "hdr10"},
+            {"id": "a", "name": "2160p WEB-DL", "tier": 2160, "hdr": ""},
+            {"id": "b", "name": "2160p WEB-DL", "tier": 2160, "hdr": "dv"},
+        ]
+        chosen = match_sticky(avail, "2160p WEB-DL", 1080, "hdr10")
+        self.assertEqual(chosen["id"], "a")
+
     def test_duplicate_label_uses_preferred_hdr(self):
         avail = [
             {"id": "sdr", "name": "2160p WEB-DL", "tier": 2160, "hdr": ""},
