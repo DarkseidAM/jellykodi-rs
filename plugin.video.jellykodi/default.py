@@ -16,6 +16,9 @@ import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from version_match import match_sticky as _match_sticky
+
 ADDON = xbmcaddon.Addon()
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 else -1
 
@@ -197,6 +200,13 @@ def render_items(items, content: str = "videos") -> None:
                 tagline = it.get("tagline") or ""
                 if tagline:
                     tag.setTagLine(tagline)
+                showtitle = it.get("series_name") or ""
+                if showtitle:
+                    tag.setTvShowTitle(showtitle)
+                if it.get("season") is not None:
+                    tag.setSeason(int(it.get("season")))
+                if it.get("episode") is not None:
+                    tag.setEpisode(int(it.get("episode")))
 
                 cast_list = it.get("cast") or []
                 if cast_list:
@@ -217,17 +227,17 @@ def render_items(items, content: str = "videos") -> None:
             unique_ids = it.get("unique_ids") or {}
             if unique_ids and isinstance(unique_ids, dict):
                 try:
-                    tag.setUniqueIDs(unique_ids, defaultrating="imdb")
+                    tag = li.getVideoInfoTag()
+                    tag.setUniqueIDs(unique_ids, defaultuniqueid=_default_unique_id(unique_ids))
                 except Exception:
                     pass
 
             if media == "movie" and year > 0:
                 li.setLabel2(str(year))
-            elif media == "episode":
-                s = int(it.get("season") or 0)
-                e = int(it.get("episode") or 0)
-                if s > 0 and e > 0:
-                    li.setLabel2(f"S{s:02d}E{e:02d}")
+            elif media == "episode" and it.get("season") is not None and it.get("episode") is not None:
+                s = int(it.get("season"))
+                e = int(it.get("episode"))
+                li.setLabel2(f"S{s:02d}E{e:02d}")
 
             if is_playable:
                 li.setProperty("IsPlayable", "true")
@@ -303,15 +313,92 @@ def render_browse(item_id: str) -> None:
     render_items(items, content=content)
 
 
+def _default_unique_id(unique_ids: dict) -> str:
+    for key in ("imdb", "tvdb", "tmdb"):
+        if unique_ids.get(key):
+            return key
+    return next(iter(unique_ids))
+
+
+def _apply_source(play: dict, selected: dict) -> None:
+    if selected.get("stream_url"):
+        play["stream_url"] = selected["stream_url"]
+    if selected.get("id"):
+        play["media_source_id"] = selected["id"]
+    if "subtitles" in selected:
+        play["subtitles"] = selected["subtitles"]
+    if "streams" in selected:
+        play["streams"] = selected["streams"]
+
+
+def _episode_art(obj: dict) -> dict:
+    art = {
+        "tvshow.poster": obj.get("show_poster") or "",
+        "thumb": obj.get("thumb") or "",
+        "tvshow.fanart": obj.get("show_fanart") or "",
+        "tvshow.landscape": obj.get("show_landscape") or "",
+        "tvshow.clearart": obj.get("show_clearart") or "",
+        "tvshow.clearlogo": obj.get("show_clearlogo") or "",
+    }
+    return {key: value for key, value in art.items() if value}
+
+
+def _upnext_episode(obj: dict, episode_id: str = "") -> dict:
+    return {
+        "episodeid": episode_id or obj.get("id") or "",
+        "tvshowid": obj.get("series_name") or "",
+        "title": obj.get("title") or "",
+        "art": _episode_art(obj),
+        "plot": obj.get("plot") or "",
+        "showtitle": obj.get("series_name") or "",
+        "playcount": int(obj.get("play_count") or 0),
+        "season": int(obj.get("season") or 0),
+        "episode": int(obj.get("episode") or 0),
+        "rating": float(obj.get("rating") or 0.0),
+        "firstaired": str(obj.get("premiered") or "")[:10],
+        "runtime": int(obj.get("runtime") or obj.get("duration_secs") or 0),
+    }
+
+
+def _send_upnext(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> None:
+    nxt = play.get("next_episode") or {}
+    if not isinstance(nxt, dict) or not nxt.get("id"):
+        return
+    current = _upnext_episode(play, play.get("item_id") or "")
+    current["runtime"] = int(play.get("duration_secs") or 0)
+    payload = {
+        "current_episode": current,
+        "next_episode": _upnext_episode(nxt),
+        "play_info": {
+            "item_id": nxt.get("id"),
+            "auto_resume": False,
+            "force_transcode": False,
+            "prefer_name": prefer_name or "",
+            "prefer_tier": int(prefer_tier or 0),
+            "prefer_hdr": prefer_hdr or "",
+        },
+    }
+    try:
+        blob = json.dumps(payload).encode("utf-8").hex()
+        xbmc.executebuiltin(f'NotifyAll(plugin.video.jellykodi, upnext_data, ["{blob}"])')
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] up next notify failed: {exc}", xbmc.LOGWARNING)
+
+
 def resolve_play(item_id: str) -> None:
     xbmc.log(f"[jellykodi] resolve_play ENTER item_id={item_id} sys.argv={sys.argv}", xbmc.LOGINFO)
     if not item_id:
         xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
         return
     try:
-        source = ""
+        params = {}
         if len(sys.argv) > 2:
-            source = dict(parse_qsl(sys.argv[2].lstrip("?"))).get("source", "")
+            params = dict(parse_qsl(sys.argv[2].lstrip("?")))
+        source = params.get("source", "")
+        auto_version = params.get("auto_version") == "true"
+        prefer_name = params.get("prefer_name") or ""
+        prefer_tier = params.get("prefer_tier") or ""
+        prefer_hdr = params.get("prefer_hdr") or ""
         play_cmd = f"PLAY {item_id} {source}".strip()
         play = ipc_call(play_cmd, timeout=30.0, wait_daemon=10.0)
     except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
@@ -335,23 +422,20 @@ def resolve_play(item_id: str) -> None:
         xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
         return
 
-    # If source was not explicitly passed in URL and multiple versions exist, prompt user:
     avail = play.get("available_sources") or []
-    if not source and len(avail) > 1 and ADDON.getSetting("version_prompt") != "false":
-        labels = [s.get("name") or s.get("id") or "Version" for s in avail]
-        choice = xbmcgui.Dialog().select("Choose Version", labels)
-        if choice < 0:
-            xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
-            return
-        selected = avail[choice]
-        if selected.get("stream_url"):
-            play["stream_url"] = selected["stream_url"]
-        if selected.get("id"):
-            play["media_source_id"] = selected["id"]
-        if "subtitles" in selected:
-            play["subtitles"] = selected["subtitles"]
-        if "streams" in selected:
-            play["streams"] = selected["streams"]
+    if not source and len(avail) > 1:
+        selected = _match_sticky(avail, prefer_name, prefer_tier, prefer_hdr) if auto_version else None
+        if selected is None and ADDON.getSetting("version_prompt") != "false":
+            labels = [s.get("name") or s.get("id") or "Version" for s in avail]
+            choice = xbmcgui.Dialog().select("Choose Version", labels)
+            if choice < 0:
+                xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+                return
+            selected = avail[choice]
+        elif selected is None and auto_version:
+            selected = avail[0]
+        if selected:
+            _apply_source(play, selected)
 
     resume_pos = int(play.get("resume_pos_secs") or 0)
     duration = int(play.get("duration_secs") or 0)
@@ -362,8 +446,12 @@ def resolve_play(item_id: str) -> None:
         xbmc.LOGINFO,
     )
 
+    # Up Next and the end-of-playback fallback pass resume=false so playback starts at 0.
+    if params.get("resume") == "false":
+        start_offset = 0
+        xbmc.log("[jellykodi] resolve_play resume=false -> start_offset=0", xbmc.LOGINFO)
     # If Kodi native library already prompted and passed resume:true, resume directly.
-    if len(sys.argv) > 3 and "resume:true" in sys.argv[3]:
+    elif len(sys.argv) > 3 and "resume:true" in sys.argv[3]:
         start_offset = resume_pos
         xbmc.log(f"[jellykodi] resolve_play explicit resume:true -> start_offset={start_offset}", xbmc.LOGINFO)
     # Otherwise, for widget clicks (where Kodi passes resume:false by default without prompting), prompt the user:
@@ -398,12 +486,32 @@ def resolve_play(item_id: str) -> None:
             tag.setYear(int(play["year"]))
         if duration > 0:
             tag.setDuration(duration)
+        if play.get("media_type") == "episode":
+            if play.get("series_name"):
+                tag.setTvShowTitle(play.get("series_name"))
+            if play.get("season") is not None:
+                tag.setSeason(int(play.get("season")))
+            if play.get("episode") is not None:
+                tag.setEpisode(int(play.get("episode")))
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] resolve_play infotag failed: {exc}", xbmc.LOGWARNING)
+    unique_ids = play.get("unique_ids") or {}
+    if isinstance(unique_ids, dict) and unique_ids:
+        try:
+            li.getVideoInfoTag().setUniqueIDs(unique_ids, defaultuniqueid=_default_unique_id(unique_ids))
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] resolve_play unique ids failed: {exc}", xbmc.LOGWARNING)
+    try:
+        tag = li.getVideoInfoTag()
+        rating = float(play.get("rating") or 0.0)
+        if rating > 0.0:
+            tag.setRating(rating, 0, "default", True)
         if start_offset > 0:
             tag.setResumePoint(float(start_offset), float(duration))
         elif duration > 0:
             tag.setResumePoint(0.0, float(duration))
-    except Exception:
-        pass
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] resolve_play resume point failed: {exc}", xbmc.LOGWARNING)
 
     # Add stream tracks for Player OSD Track Selector
     streams = play.get("streams") or {}
@@ -471,7 +579,10 @@ def resolve_play(item_id: str) -> None:
         except Exception:
             pass
 
-    # Bridge session tracking to service.py via HomeWindow
+    chosen = next((s for s in avail if s.get("id") == play.get("media_source_id")), None)
+    version_name = (chosen or {}).get("name") or ""
+    version_tier = (chosen or {}).get("tier")
+    version_hdr = (chosen or {}).get("hdr") or ""
     try:
         win = xbmcgui.Window(10000)
         win.setProperty("jellykodi.item_id", play.get("item_id") or item_id)
@@ -483,8 +594,12 @@ def resolve_play(item_id: str) -> None:
         win.setProperty("jellykodi.intro_start", str(play.get("intro_start_secs") or 0))
         win.setProperty("jellykodi.intro_end", str(play.get("intro_end_secs") or 0))
         win.setProperty("jellykodi.series_id", play.get("series_id") or "")
-    except Exception:
-        pass
+        win.setProperty("jellykodi.version_name", version_name)
+        win.setProperty("jellykodi.version_tier", "" if version_tier is None else str(version_tier))
+        win.setProperty("jellykodi.version_hdr", version_hdr)
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] resolve_play window properties failed: {exc}", xbmc.LOGWARNING)
+    _send_upnext(play, version_name, version_tier, version_hdr)
 
     xbmcplugin.setResolvedUrl(HANDLE, True, li)
 

@@ -34,6 +34,8 @@ pub struct SourceOption {
     pub stream_url: String,
     pub subtitles: Vec<SubtitleTrackInfo>,
     pub streams: PlaybackStreams,
+    pub tier: i32,
+    pub hdr: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,7 +56,41 @@ pub struct PlayResolve {
     pub intro_start_secs: i64,
     pub intro_end_secs: i64,
     pub series_id: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub series_name: String,
+    pub premiered: String,
+    pub rating: f64,
+    pub play_count: i32,
+    pub unique_ids: std::collections::HashMap<String, String>,
+    pub show_poster: String,
+    pub show_fanart: String,
+    pub show_landscape: String,
+    pub show_clearart: String,
+    pub show_clearlogo: String,
+    pub thumb: String,
+    pub next_episode: Option<NextEpisode>,
     pub available_sources: Vec<SourceOption>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NextEpisode {
+    pub id: String,
+    pub title: String,
+    pub plot: String,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub series_name: String,
+    pub premiered: String,
+    pub rating: f64,
+    pub play_count: i32,
+    pub runtime: i64,
+    pub show_poster: String,
+    pub show_fanart: String,
+    pub show_landscape: String,
+    pub show_clearart: String,
+    pub show_clearlogo: String,
+    pub thumb: String,
 }
 
 pub async fn resolve_play(
@@ -121,6 +157,16 @@ pub async fn resolve_play(
         .as_ref()
         .and_then(|i| i.series_id.clone())
         .unwrap_or_default();
+    let is_episode = item.as_ref().is_some_and(|i| i.item_type.eq_ignore_ascii_case("episode"));
+    let (series_item, next_item) = if is_episode && !series_id.is_empty() {
+        let (series_res, next_res) = tokio::join!(
+            client.get_item(&series_id),
+            client.adjacent_next(&series_id, item_id),
+        );
+        (series_res.ok(), next_res.ok().flatten())
+    } else {
+        (None, None)
+    };
 
     let mut available_sources: Vec<SourceOption> = info
         .media_sources
@@ -136,15 +182,17 @@ pub async fn resolve_play(
                 stream_url: url,
                 subtitles: subs,
                 streams: strms,
+                tier: s.resolution_tier(),
+                hdr: s.hdr_label(),
             })
         })
         .collect();
 
     available_sources.sort_by_key(|s| {
         let ms = info.media_sources.iter().find(|m| m.id == s.id);
-        let h = ms.map(|m| m.source_height()).unwrap_or(0);
+        let tier = ms.map(|m| m.resolution_tier()).unwrap_or(0);
         let br = ms.and_then(|m| m.bitrate).unwrap_or(0);
-        std::cmp::Reverse((h, br))
+        std::cmp::Reverse((tier, br))
     });
 
     Ok(PlayResolve {
@@ -163,9 +211,136 @@ pub async fn resolve_play(
         streams,
         intro_start_secs,
         intro_end_secs,
-        series_id,
+        series_id: series_id.clone(),
+        season: item.as_ref().and_then(|i| i.parent_index),
+        episode: item.as_ref().and_then(|i| i.index_number),
+        series_name: item
+            .as_ref()
+            .and_then(|i| i.series_name.clone())
+            .unwrap_or_default(),
+        premiered: item
+            .as_ref()
+            .and_then(|i| i.premiered.clone())
+            .map(|d| d.chars().take(10).collect())
+            .unwrap_or_default(),
+        rating: item.as_ref().and_then(|i| i.community_rating).unwrap_or(0.0),
+        play_count: item
+            .as_ref()
+            .and_then(|i| i.user_data.as_ref())
+            .and_then(|u| u.play_count)
+            .unwrap_or(0),
+        unique_ids: merged_provider_ids(item.as_ref(), series_item.as_ref(), is_episode),
+        show_poster: art_if(client, &series_id, series_item.as_ref(), "Primary", "Primary", 600),
+        show_fanart: art_if(client, &series_id, series_item.as_ref(), "Backdrop", "Backdrop", 1280),
+        show_landscape: art_if(client, &series_id, series_item.as_ref(), "Thumb", "Thumb", 800),
+        show_clearart: art_if(client, &series_id, series_item.as_ref(), "Art", "Art", 800),
+        show_clearlogo: art_if(client, &series_id, series_item.as_ref(), "Logo", "Logo", 800),
+        thumb: client.image_url(item_id, "Primary", 640),
+        next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
+}
+
+fn next_episode_info(
+    client: &JellyfinClient,
+    item: &crate::jellyfin::types::JellyfinItem,
+    series: Option<&crate::jellyfin::types::JellyfinItem>,
+) -> NextEpisode {
+    let series_id = item.series_id.clone().unwrap_or_default();
+    NextEpisode {
+        id: item.id.clone(),
+        title: item.name.clone(),
+        plot: item.overview.clone().unwrap_or_default(),
+        season: item.parent_index,
+        episode: item.index_number,
+        series_name: item.series_name.clone().unwrap_or_default(),
+        premiered: item
+            .premiered
+            .as_deref()
+            .map(|d| d.chars().take(10).collect())
+            .unwrap_or_default(),
+        rating: item.community_rating.unwrap_or(0.0),
+        play_count: item
+            .user_data
+            .as_ref()
+            .and_then(|u| u.play_count)
+            .unwrap_or(0),
+        runtime: item.runtime_ticks.unwrap_or(0) / 10_000_000,
+        show_poster: art_if(client, &series_id, series, "Primary", "Primary", 600),
+        show_fanart: art_if(client, &series_id, series, "Backdrop", "Backdrop", 1280),
+        show_landscape: art_if(client, &series_id, series, "Thumb", "Thumb", 800),
+        show_clearart: art_if(client, &series_id, series, "Art", "Art", 800),
+        show_clearlogo: art_if(client, &series_id, series, "Logo", "Logo", 800),
+        thumb: client.image_url(&item.id, "Primary", 640),
+    }
+}
+
+fn art_if(
+    client: &JellyfinClient,
+    item_id: &str,
+    item: Option<&crate::jellyfin::types::JellyfinItem>,
+    tag: &str,
+    image_type: &str,
+    width: u32,
+) -> String {
+    if item_id.is_empty() {
+        return String::new();
+    }
+    let present = item.is_some_and(|it| {
+        if tag == "Backdrop" {
+            it.backdrop_image_tags.as_ref().is_some_and(|t| !t.is_empty())
+                || it.image_tags.as_ref().is_some_and(|m| m.contains_key("Backdrop"))
+        } else {
+            it.image_tags.as_ref().is_some_and(|m| m.contains_key(tag))
+        }
+    });
+    if present {
+        client.image_url(item_id, image_type, width)
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_provider_value(kind: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if kind != "imdb" {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower.strip_prefix("tt").unwrap_or(lower.as_str());
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        format!("tt{rest}")
+    } else {
+        lower
+    }
+}
+
+fn provider_map(item: Option<&crate::jellyfin::types::JellyfinItem>) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(obj) = item.and_then(|i| i.provider_ids.as_ref()).and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (key, value) in obj {
+        let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let kind = key.to_ascii_lowercase();
+        out.insert(kind.clone(), normalize_provider_value(&kind, text));
+    }
+    out
+}
+
+/// Episode `imdb` is the series id when the series has one. Episode tvdb/tmdb stay.
+fn merged_provider_ids(
+    item: Option<&crate::jellyfin::types::JellyfinItem>,
+    series: Option<&crate::jellyfin::types::JellyfinItem>,
+    is_episode: bool,
+) -> std::collections::HashMap<String, String> {
+    let mut ids = provider_map(item);
+    if is_episode && let Some(imdb) = provider_map(series).remove("imdb") {
+        ids.insert("imdb".into(), imdb);
+    }
+    ids
 }
 
 /// Use the version Kodi selected. Otherwise the highest-resolution direct source.
@@ -181,14 +356,13 @@ fn pick_source<'a>(sources: &'a [MediaSource], source_id: Option<&str>) -> Optio
 /// Prefer highest-resolution DirectPlay/DirectStream source (Merge Versions / UHD).
 fn pick_best_source(sources: &[MediaSource]) -> Option<&MediaSource> {
     sources.iter().max_by_key(|s| {
-        let h = s.source_height();
         let bitrate = s.bitrate.unwrap_or(0);
         let direct = if s.supports_direct_play || s.supports_direct_stream {
             1_i64
         } else {
             0
         };
-        (direct, h as i64, bitrate)
+        (direct, s.resolution_tier() as i64, bitrate)
     })
 }
 
@@ -324,6 +498,7 @@ fn urlencoding(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jellyfin::types::{clean_version_name, resolution_tier, JellyfinItem};
 
     #[test]
     fn extract_playback_streams_parses_all_streams() {
@@ -564,5 +739,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s4.version_label(), "1080p Director's Cut");
+    }
+
+    #[test]
+    fn cropped_frame_uses_width_and_bitrate() {
+        assert_eq!(resolution_tier(3840, 1600), 2160);
+        assert_eq!(resolution_tier(1920, 800), 1080);
+        assert_eq!(resolution_tier(0, 0), 0);
+        let remux = MediaSource {
+            id: "remux".into(),
+            name: Some("2160p Remux".into()),
+            bitrate: Some(60_000_000),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(3840),
+                height: Some(1600),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let web = MediaSource {
+            id: "web".into(),
+            name: Some("2160p WEB-DL".into()),
+            bitrate: Some(15_000_000),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(3840),
+                height: Some(2160),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(pick_best_source(&[web.clone(), remux.clone()]).unwrap().id, "remux");
+        assert_eq!(
+            clean_version_name("Show - S01E01 - Ep [ WEBDL-2160p x265 EAC3 DV HDR10]-FLUX"),
+            "WEBDL-2160p x265 EAC3 DV HDR10"
+        );
+        assert_eq!(clean_version_name("Director's Cut"), "Director's Cut");
+    }
+
+    #[test]
+    fn episode_unique_ids_keep_episode_tvdb_and_series_imdb() {
+        let episode = JellyfinItem {
+            provider_ids: Some(serde_json::json!({"Imdb": "tt999", "Tvdb": "555", "Tmdb": "4"})),
+            ..Default::default()
+        };
+        let series = JellyfinItem {
+            provider_ids: Some(serde_json::json!({"Imdb": "TT0944947", "Tvdb": "9", "Tmdb": "8"})),
+            ..Default::default()
+        };
+        let ids = merged_provider_ids(Some(&episode), Some(&series), true);
+        assert_eq!(ids.get("imdb").map(String::as_str), Some("tt0944947"));
+        assert_eq!(ids.get("tvdb").map(String::as_str), Some("555"));
+        assert_eq!(ids.get("tmdb").map(String::as_str), Some("4"));
     }
 }

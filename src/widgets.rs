@@ -412,6 +412,16 @@ pub async fn browse_items(client: &JellyfinClient, parent_id: &str) -> Result<Ve
         .collect())
 }
 
+fn normalize_imdb_widget(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("tt").unwrap_or(lower.as_str());
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        format!("tt{rest}")
+    } else {
+        lower
+    }
+}
+
 fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
     let title = match (&raw.series_name, raw.parent_index, raw.index_number) {
         (Some(s), Some(se), Some(ep)) => format!("{} - S{:02}E{:02} - {}", s, se, ep, raw.name),
@@ -445,8 +455,12 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         .unwrap_or_default();
     let mpaa = raw.mpaa.clone().unwrap_or_default();
     let community_rating = raw.community_rating.unwrap_or(0.0);
-    let sort_title = raw.name.clone();
-    let tagline = String::new();
+    let sort_title = raw
+        .sort_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.name.clone());
+    let tagline = raw.tagline();
 
     let mut cast = Vec::new();
     if let Some(people) = &raw.people {
@@ -469,8 +483,14 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         && let Some(obj) = ids.as_object()
     {
         for (k, v) in obj {
-            if let Some(val_str) = v.as_str() {
-                unique_ids.insert(k.to_ascii_lowercase(), val_str.to_string());
+            if let Some(val_str) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let kind = k.to_ascii_lowercase();
+                let value = if kind == "imdb" {
+                    normalize_imdb_widget(val_str)
+                } else {
+                    val_str.to_string()
+                };
+                unique_ids.insert(kind, value);
             }
         }
     }

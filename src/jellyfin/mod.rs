@@ -19,6 +19,31 @@ use url::form_urlencoded;
 pub const CLIENT_NAME: &str = "jellykodi-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Skip later copies of the current season/episode only when both indexes are known.
+pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
+    let mut seen = false;
+    let mut current_season: Option<i32> = None;
+    let mut current_episode: Option<i32> = None;
+    for it in items {
+        if seen {
+            let same_slot = current_season.is_some()
+                && current_episode.is_some()
+                && it.parent_index == current_season
+                && it.index_number == current_episode;
+            if same_slot {
+                continue;
+            }
+            return Some(it);
+        }
+        if it.id == item_id {
+            seen = true;
+            current_season = it.parent_index;
+            current_episode = it.index_number;
+        }
+    }
+    None
+}
+
 #[derive(Clone)]
 pub struct JellyfinClient {
     http: Client,
@@ -149,7 +174,7 @@ impl JellyfinClient {
     /// Paginated library items (Movie/Series/Season/Episode/BoxSet).
     /// Only page 0 requests `TotalRecordCount` (avoids a full-table COUNT on every page).
     pub async fn get_item(&self, item_id: &str) -> Result<JellyfinItem> {
-        let fields = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Tagline,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,VoteCount";
+        let fields = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,VoteCount";
         let q = format!(
             "/Users/{}/Items/{}?Fields={}",
             self.user_id,
@@ -180,22 +205,13 @@ impl JellyfinClient {
 
     pub async fn adjacent_next(&self, series_id: &str, item_id: &str) -> Result<Option<JellyfinItem>> {
         let q = format!(
-            "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&Limit=3",
+            "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&Limit=10&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags",
             urlencoding(series_id),
             self.user_id,
             urlencoding(item_id)
         );
         let env: ItemsEnvelope = self.get_json(&q).await?;
-        let mut seen = false;
-        for it in env.items {
-            if seen {
-                return Ok(Some(it));
-            }
-            if it.id == item_id {
-                seen = true;
-            }
-        }
-        Ok(None)
+        Ok(pick_adjacent_next(env.items, item_id))
     }
 
     pub async fn mark_played(&self, item_id: &str) -> Result<()> {
@@ -688,5 +704,24 @@ mod tests {
         };
         assert_eq!(a_atmos.normalized_audio_codec(), "truehd");
         assert_eq!(a_atmos.channels, Some(8));
+    }
+
+    #[test]
+    fn adjacent_next_skips_only_the_current_slot() {
+        let item = |id: &str, season: Option<i32>, episode: Option<i32>| JellyfinItem {
+            id: id.into(),
+            parent_index: season,
+            index_number: episode,
+            ..Default::default()
+        };
+        let items = vec![
+            item("prev", Some(1), Some(1)),
+            item("ep_v1", Some(1), Some(2)),
+            item("ep_v2", Some(1), Some(2)),
+            item("real", Some(1), Some(3)),
+        ];
+        assert_eq!(pick_adjacent_next(items, "ep_v1").unwrap().id, "real");
+        let open = vec![item("cur", None, Some(1)), item("same-number", None, Some(1)), item("later", Some(1), Some(2))];
+        assert_eq!(pick_adjacent_next(open, "cur").unwrap().id, "same-number");
     }
 }

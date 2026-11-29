@@ -29,7 +29,15 @@ def _ipc(command: str) -> dict:
         s.settimeout(8.0)
         s.connect(sock_path)
         s.sendall(command.encode("utf-8") + b"\n")
-        raw = s.recv(65536)
+        chunks = []
+        while True:
+            part = s.recv(65536)
+            if not part:
+                break
+            chunks.append(part)
+            if b"\n" in part:
+                break
+        raw = b"".join(chunks)
     payload = json.loads(raw.decode("utf-8").strip() or "{}")
     if payload.get("error"):
         raise RuntimeError(payload["error"])

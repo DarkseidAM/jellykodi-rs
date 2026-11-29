@@ -62,8 +62,10 @@ pub struct JellyfinItem {
     /// Primary version id when this item is an alternate (Merge Versions).
     #[serde(rename = "PrimaryVersionId")]
     pub primary_version_id: Option<String>,
-    #[serde(default, rename = "Tagline")]
-    pub tagline: Option<String>,
+    #[serde(default, rename = "Taglines")]
+    pub taglines: Option<Vec<String>>,
+    #[serde(default, rename = "OriginalTitle")]
+    pub original_title: Option<String>,
     #[serde(default, rename = "Tags")]
     pub tags: Option<Vec<String>>,
     #[serde(default, rename = "ProductionLocations")]
@@ -80,6 +82,31 @@ pub struct JellyfinItem {
     pub backdrop_image_tags: Option<Vec<String>>,
     #[serde(default, rename = "VoteCount")]
     pub vote_count: Option<i32>,
+}
+
+impl JellyfinItem {
+    /// First non-empty Jellyfin tagline. The API field is `Taglines`, a list.
+    pub fn tagline(&self) -> String {
+        self.taglines
+            .as_ref()
+            .and_then(|lines| {
+                lines
+                    .iter()
+                    .map(|s| s.trim())
+                    .find(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn display_original_title(&self) -> String {
+        self.original_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.name.as_str())
+            .to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -144,18 +171,52 @@ pub struct MediaSource {
     pub media_streams: Option<Vec<MediaStream>>,
 }
 
+/// Width-aware bucket. Cropped 3840x1600 stays 2160; cropped 1920x800 stays 1080.
+/// Zero size is unknown (0), not SD.
+pub fn resolution_tier(width: i32, height: i32) -> i32 {
+    if width <= 0 && height <= 0 {
+        return 0;
+    }
+    if width >= 3000 || height >= 2000 {
+        2160
+    } else if width >= 2400 || height >= 1400 {
+        1440
+    } else if width >= 1800 || height >= 1000 {
+        1080
+    } else if width >= 1200 || height >= 700 {
+        720
+    } else {
+        480
+    }
+}
+
 impl MediaSource {
-    pub fn source_height(&self) -> i32 {
-        self.media_streams
-            .as_ref()
-            .and_then(|streams| {
-                streams
-                    .iter()
-                    .filter(|s| s.stream_type == "Video")
-                    .filter_map(|s| s.height)
-                    .max()
-            })
+    pub fn video_stream(&self) -> Option<&MediaStream> {
+        self.media_streams.as_ref().and_then(|streams| {
+            streams
+                .iter()
+                .filter(|s| s.stream_type == "Video")
+                .max_by_key(|s| {
+                    resolution_tier(s.width.unwrap_or(0), s.height.unwrap_or(0))
+                })
+        })
+    }
+
+    pub fn resolution_tier(&self) -> i32 {
+        self.video_stream()
+            .map(|s| resolution_tier(s.width.unwrap_or(0), s.height.unwrap_or(0)))
             .unwrap_or(0)
+    }
+
+    /// `dolbyvision`, `hdr10`, `hlg`, or empty.
+    pub fn hdr_label(&self) -> String {
+        self.video_stream()
+            .map(|s| s.hdr_type())
+            .unwrap_or_default()
+    }
+
+    pub fn rank_key(&self) -> (i32, i64) {
+        (self.resolution_tier(), self.bitrate.unwrap_or(0))
     }
 
     pub fn normalized_video_codec(&self) -> String {
@@ -167,19 +228,13 @@ impl MediaSource {
     }
 
     pub fn version_label(&self) -> String {
-        let height = self.source_height();
-        let res = if height >= 2000 {
-            "2160p"
-        } else if height >= 1400 {
-            "1440p"
-        } else if height >= 1000 {
-            "1080p"
-        } else if height >= 700 {
-            "720p"
-        } else if height > 0 {
-            "SD"
-        } else {
-            ""
+        let res = match self.resolution_tier() {
+            2160 => "2160p",
+            1440 => "1440p",
+            1080 => "1080p",
+            720 => "720p",
+            480 => "SD",
+            _ => "",
         };
         let codec = self.normalized_video_codec();
         let raw = self
@@ -231,7 +286,12 @@ impl MediaSource {
 pub fn clean_version_name(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(idx) = s.rfind("]-") {
-        s = &s[..idx];
+        // Sonarr puts the version tag in the last [ ... ] before -{Group}.
+        if let Some(open) = s[..idx].rfind('[') {
+            s = &s[open + 1..idx];
+        } else {
+            s = &s[..idx];
+        }
     }
     s.trim_matches(|c: char| c == '[' || c == ']' || c == '-' || c == ' ' || c == '.')
         .to_string()
