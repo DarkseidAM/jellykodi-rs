@@ -109,6 +109,17 @@ impl JellyfinItem {
     }
 }
 
+/// `tt` plus digits. A leading `TT` is lowercased. Non-numeric values are lowercased and kept.
+pub fn normalize_imdb_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("tt").unwrap_or(lower.as_str());
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        format!("tt{rest}")
+    } else {
+        lower
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RemoteTrailer {
     #[serde(rename = "Url")]
@@ -215,8 +226,23 @@ impl MediaSource {
             .unwrap_or_default()
     }
 
-    pub fn rank_key(&self) -> (i32, i64) {
-        (self.resolution_tier(), self.bitrate.unwrap_or(0))
+    /// Direct play first, then resolution tier, then bitrate. Matches automatic playback choice.
+    pub fn playback_rank(&self) -> (i64, i32, i64) {
+        let direct = if self.supports_direct_play || self.supports_direct_stream {
+            1
+        } else {
+            0
+        };
+        (direct, self.resolution_tier(), self.bitrate.unwrap_or(0))
+    }
+
+    pub fn is_playable(&self) -> bool {
+        self.supports_direct_play
+            || self.supports_direct_stream
+            || self
+                .transcoding_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
     }
 
     pub fn normalized_video_codec(&self) -> String {
@@ -268,6 +294,7 @@ impl MediaSource {
         } else {
             let upper = cleaned.to_uppercase();
             let has_res = upper.contains("2160")
+                || upper.contains("1440")
                 || upper.contains("1080")
                 || upper.contains("720")
                 || upper.contains("4K")

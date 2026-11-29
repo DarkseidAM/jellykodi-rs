@@ -302,16 +302,10 @@ fn art_if(
 }
 
 fn normalize_provider_value(kind: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if kind != "imdb" {
-        return trimmed.to_string();
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower.strip_prefix("tt").unwrap_or(lower.as_str());
-    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-        format!("tt{rest}")
+    if kind == "imdb" {
+        crate::jellyfin::types::normalize_imdb_id(raw)
     } else {
-        lower
+        raw.trim().to_string()
     }
 }
 
@@ -355,15 +349,9 @@ fn pick_source<'a>(sources: &'a [MediaSource], source_id: Option<&str>) -> Optio
 
 /// Prefer highest-resolution DirectPlay/DirectStream source (Merge Versions / UHD).
 fn pick_best_source(sources: &[MediaSource]) -> Option<&MediaSource> {
-    sources.iter().max_by_key(|s| {
-        let bitrate = s.bitrate.unwrap_or(0);
-        let direct = if s.supports_direct_play || s.supports_direct_stream {
-            1_i64
-        } else {
-            0
-        };
-        (direct, s.resolution_tier() as i64, bitrate)
-    })
+    let playable: Vec<&MediaSource> = sources.iter().filter(|s| s.is_playable()).collect();
+    let pool = if playable.is_empty() { sources.iter().collect() } else { playable };
+    pool.into_iter().max_by_key(|s| s.playback_rank())
 }
 
 fn stream_url_for(
@@ -739,6 +727,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s4.version_label(), "1080p Director's Cut");
+        let qhd = MediaSource {
+            id: "qhd".into(),
+            name: Some("1440p Director's Cut".into()),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(2560),
+                height: Some(1440),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(qhd.version_label(), "1440p Director's Cut");
+    }
+
+    #[test]
+    fn automatic_choice_ignores_sources_without_a_url() {
+        let cropped = MediaSource {
+            id: "cropped".into(),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(1920),
+                height: Some(800),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let playable = MediaSource {
+            id: "playable".into(),
+            transcoding_url: Some("/videos/transcode".into()),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(1280),
+                height: Some(900),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(pick_best_source(&[cropped, playable]).unwrap().id, "playable");
     }
 
     #[test]

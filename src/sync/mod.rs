@@ -500,7 +500,11 @@ async fn apply_kodisync(
                                 .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
                                 rebuilt.insert(pid.to_string());
                             }
-                            Err(e) => warn!("delta primary {pid} failed: {e}"),
+                            Err(e) => {
+                                return Err(JellyError::Other(format!(
+                                    "delta primary {pid} failed: {e}"
+                                )));
+                            }
                         }
                     }
                     continue;

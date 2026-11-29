@@ -19,26 +19,42 @@ use url::form_urlencoded;
 pub const CLIENT_NAME: &str = "jellykodi-rs";
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Skip later copies of the current season/episode only when both indexes are known.
-pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
-    let mut seen = false;
-    let mut current_season: Option<i32> = None;
-    let mut current_episode: Option<i32> = None;
-    for it in items {
-        if seen {
-            let same_slot = current_season.is_some()
-                && current_episode.is_some()
-                && it.parent_index == current_season
-                && it.index_number == current_episode;
+/// Walks episodes in order. Same-slot copies are skipped only when both indexes are known.
+#[derive(Default)]
+pub struct AdjacentScan {
+    seen: bool,
+    season: Option<i32>,
+    episode: Option<i32>,
+}
+
+impl AdjacentScan {
+    pub fn observe(&mut self, item: JellyfinItem, item_id: &str) -> Option<JellyfinItem> {
+        if self.seen {
+            let same_slot = self.season.is_some()
+                && self.episode.is_some()
+                && item.parent_index == self.season
+                && item.index_number == self.episode;
             if same_slot {
-                continue;
+                return None;
             }
-            return Some(it);
+            return Some(item);
         }
-        if it.id == item_id {
-            seen = true;
-            current_season = it.parent_index;
-            current_episode = it.index_number;
+        if item.id == item_id {
+            self.seen = true;
+            self.season = item.parent_index;
+            self.episode = item.index_number;
+        }
+        None
+    }
+}
+
+/// Skip later copies of the current season/episode only when both indexes are known.
+#[cfg(test)]
+pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
+    let mut scan = AdjacentScan::default();
+    for item in items {
+        if let Some(next) = scan.observe(item, item_id) {
+            return Some(next);
         }
     }
     None
@@ -204,14 +220,30 @@ impl JellyfinClient {
     }
 
     pub async fn adjacent_next(&self, series_id: &str, item_id: &str) -> Result<Option<JellyfinItem>> {
-        let q = format!(
-            "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&Limit=10&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags",
-            urlencoding(series_id),
-            self.user_id,
-            urlencoding(item_id)
-        );
-        let env: ItemsEnvelope = self.get_json(&q).await?;
-        Ok(pick_adjacent_next(env.items, item_id))
+        // AdjacentTo is applied before Limit, so a window full of same-slot copies hides the next episode.
+        let mut scan = AdjacentScan::default();
+        let mut start = 0u32;
+        loop {
+            let q = format!(
+                "/Shows/{}/Episodes?UserId={}&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags&SortBy=ParentIndexNumber,IndexNumber&SortOrder=Ascending&StartIndex={start}&Limit=100",
+                urlencoding(series_id),
+                self.user_id
+            );
+            let env: ItemsEnvelope = self.get_json(&q).await?;
+            let count = env.items.len();
+            if count == 0 {
+                return Ok(None);
+            }
+            for item in env.items {
+                if let Some(next) = scan.observe(item, item_id) {
+                    return Ok(Some(next));
+                }
+            }
+            if count < 100 || start > 20_000 {
+                return Ok(None);
+            }
+            start += 100;
+        }
     }
 
     pub async fn mark_played(&self, item_id: &str) -> Result<()> {

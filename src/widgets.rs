@@ -412,16 +412,6 @@ pub async fn browse_items(client: &JellyfinClient, parent_id: &str) -> Result<Ve
         .collect())
 }
 
-fn normalize_imdb_widget(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let rest = lower.strip_prefix("tt").unwrap_or(lower.as_str());
-    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-        format!("tt{rest}")
-    } else {
-        lower
-    }
-}
-
 fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
     let title = match (&raw.series_name, raw.parent_index, raw.index_number) {
         (Some(s), Some(se), Some(ep)) => format!("{} - S{:02}E{:02} - {}", s, se, ep, raw.name),
@@ -486,7 +476,7 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
             if let Some(val_str) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 let kind = k.to_ascii_lowercase();
                 let value = if kind == "imdb" {
-                    normalize_imdb_widget(val_str)
+                    crate::jellyfin::types::normalize_imdb_id(val_str)
                 } else {
                     val_str.to_string()
                 };
