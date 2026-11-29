@@ -38,3 +38,8 @@ plugin.video.jellykodi-*.zip
 plugin.video.jellykodi/bin/
 /target/
 reference/
+
+# Graphify: commit the shared graph only; the rest is rebuilt locally
+# https://github.com/Graphify-Labs/graphify#ignoring-files
+graphify-out/*
+!graphify-out/graph.json
