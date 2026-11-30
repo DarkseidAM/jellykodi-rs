@@ -176,18 +176,20 @@ async fn full_sync_inner(
     let staging_swap = staging.clone();
     let target_swap = target.clone();
     let map_path = cfg.map_db_path.clone();
-    let live_updated = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let live = swap_into_place(&staging_swap, &target_swap)?;
-        MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows)?;
-        Ok(live)
-    })
-    .await
-    .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    let (live_updated, map_result) =
+        tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
+            let live = swap_into_place(&staging_swap, &target_swap)?;
+            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows);
+            Ok((live, map_result))
+        })
+        .await
+        .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
     // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
     // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
     if !live_updated {
         state.needs_restart.store(true, Ordering::SeqCst);
     }
+    map_result?;
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     *state.last_error.write().await = None;
@@ -441,17 +443,30 @@ async fn link_boxset_membership(
         .map(|(boxset_id, set_id)| {
             let client = client.clone();
             async move {
-                match client.boxset_movie_ids(&boxset_id).await {
-                    Ok(ids) => (set_id, ids),
-                    Err(e) => {
-                        warn!("boxset {boxset_id} children failed: {e}");
-                        (set_id, Vec::new())
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    match client.boxset_movie_ids(&boxset_id).await {
+                        Ok(ids) => return Ok::<_, JellyError>((set_id, ids)),
+                        Err(e) if attempts < 3 => {
+                            warn!(
+                                attempt = attempts,
+                                boxset_id,
+                                "transient error fetching boxset children ({e}); retrying"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * u64::from(attempts),
+                            ))
+                            .await;
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
         })
         .buffer_unordered(workers);
-    while let Some((set_id, movie_ids)) = s.next().await {
+    while let Some(res) = s.next().await {
+        let (set_id, movie_ids) = res?;
         done += 1;
         for jf_id in movie_ids {
             if let Some(movie_id) = cache.movie_id(&jf_id) {

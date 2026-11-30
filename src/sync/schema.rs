@@ -1561,9 +1561,16 @@ fn snapshot_to_backup(target: &Path, bak: &Path) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     if let Err(e) = std::fs::rename(&tmp, bak) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    if let Some(parent) = bak.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
