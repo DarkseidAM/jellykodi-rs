@@ -95,6 +95,8 @@ async fn dispatch(
             "last_error": snap.last_error,
             "last_full_sync": snap.last_full_sync,
             "library_items": snap.library_items,
+            "library_gen": snap.library_gen,
+            "needs_restart": snap.needs_restart,
             "server": client.base_url(),
             "jellyfin_api": "12.x",
         }));

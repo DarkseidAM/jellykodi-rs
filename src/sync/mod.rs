@@ -20,8 +20,9 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-/// Full metadata for roots (movies/series/boxsets) including MediaSources so multi-versions are populated.
-const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
+/// Full metadata for roots (movies/series/boxsets). Multi-version MediaSources are
+/// fetched in batched chunks by `attach_movie_versions` so every page avoids duplicating MediaStreams.
+const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
 
 /// Full metadata for movies / series / boxsets (People joins are expensive on episodes).
 const SYNC_FIELDS_FULL: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
@@ -162,7 +163,7 @@ async fn full_sync_inner(
     })
     .await?;
 
-    link_boxset_membership(client, &mut conn, &cache).await?;
+    link_boxset_membership(client, &mut conn, &cache, concurrency).await?;
     let map_rows = {
         let mut cache = cache;
         cache.take_map()
@@ -172,12 +173,23 @@ async fn full_sync_inner(
     drop(conn);
 
     let target = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
-    swap_into_place(&staging, &target)?;
-    MapDb::rebuild_from_pass(&cfg.map_db_path, total_seen, &map_rows)?;
+    let staging_swap = staging.clone();
+    let target_swap = target.clone();
+    let map_path = cfg.map_db_path.clone();
+    let live_updated = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let live = swap_into_place(&staging_swap, &target_swap)?;
+        MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows)?;
+        Ok(live)
+    })
+    .await
+    .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    state.needs_restart.store(!live_updated, Ordering::SeqCst);
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     *state.last_error.write().await = None;
+    state.bump_library_gen();
     info!(
+        live_updated,
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
         target.display()
     );
@@ -334,8 +346,9 @@ async fn sync_pass(
     Ok((conn, cache, written))
 }
 
-/// Library queries hide alternate version items. Pull every source onto the primary movie.
+/// Library queries hide alternate version items. Batch-pull MediaSources for items with >1 version.
 async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
+    const BATCH: usize = 50;
     let ids: Vec<String> = items
         .iter()
         .filter(|it| {
@@ -348,24 +361,25 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
     if ids.is_empty() {
         return items;
     }
-    let fetched: Vec<(String, Vec<crate::jellyfin::types::MediaSource>)> = stream::iter(ids)
-        .map(|id| {
+    let chunks: Vec<Vec<String>> = ids.chunks(BATCH).map(|c| c.to_vec()).collect();
+    let fetched: Vec<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> = stream::iter(chunks)
+        .map(|chunk| {
             let client = client.clone();
             async move {
-                match client.item_media_sources(&id).await {
-                    Ok(sources) => (id, sources),
+                match client.items_media_sources(&chunk).await {
+                    Ok(pairs) => pairs,
                     Err(e) => {
-                        warn!("media sources for {id} failed: {e}");
-                        (id, Vec::new())
+                        warn!("batch media sources ({} items) failed: {e}", chunk.len());
+                        Vec::new()
                     }
                 }
             }
         })
-        .buffer_unordered(8)
+        .buffer_unordered(4)
         .collect()
         .await;
     let by_id: std::collections::HashMap<String, Vec<crate::jellyfin::types::MediaSource>> =
-        fetched.into_iter().collect();
+        fetched.into_iter().flatten().collect();
     for item in &mut items {
         if let Some(sources) = by_id.get(&item.id)
             && sources.len() > 1
@@ -402,18 +416,61 @@ async fn link_boxset_membership(
     client: &JellyfinClient,
     conn: &mut rusqlite::Connection,
     cache: &FkCache,
+    concurrency: usize,
 ) -> Result<()> {
-    use crate::sync::schema::set_movie_collection;
-    for (boxset_id, set_id) in cache.boxset_pairs() {
-        let page = client
-            .items_by_parent(&boxset_id, "Movie", 300, "Name")
-            .await?;
-        for movie in page.items {
-            if let Some(movie_id) = cache.movie_id(&movie.id) {
-                set_movie_collection(conn, movie_id, set_id)?;
+    let pairs = cache.boxset_pairs();
+    let total = pairs.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let t0 = Instant::now();
+    // BoxSet child queries are tiny (~2 KB flat ParentId lookups); parallelize safely.
+    let workers = if concurrency <= 1 {
+        1
+    } else {
+        (concurrency * 2).clamp(6, 12)
+    };
+    info!(total, workers, "sync pass begin pass=\"collections\"");
+    let mut done = 0usize;
+    let mut links: Vec<(i64, i64)> = Vec::new();
+    let mut s = stream::iter(pairs)
+        .map(|(boxset_id, set_id)| {
+            let client = client.clone();
+            async move {
+                match client.boxset_movie_ids(&boxset_id).await {
+                    Ok(ids) => (set_id, ids),
+                    Err(e) => {
+                        warn!("boxset {boxset_id} children failed: {e}");
+                        (set_id, Vec::new())
+                    }
+                }
+            }
+        })
+        .buffer_unordered(workers);
+    while let Some((set_id, movie_ids)) = s.next().await {
+        done += 1;
+        for jf_id in movie_ids {
+            if let Some(movie_id) = cache.movie_id(&jf_id) {
+                links.push((movie_id, set_id));
             }
         }
+        if done.is_multiple_of(200) || done == total {
+            info!(
+                done,
+                total,
+                linked = links.len(),
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "collections progress"
+            );
+        }
     }
+    schema::set_movie_collections(conn, &links)?;
+    info!(
+        sets = total,
+        linked = links.len(),
+        pass_ms = t0.elapsed().as_millis() as u64,
+        "sync pass complete pass=\"collections\""
+    );
     Ok(())
 }
 
@@ -447,6 +504,7 @@ async fn delta_sync(
             );
             if !resp.items.is_empty() {
                 apply_kodisync(client, cfg, &resp.items).await?;
+                state.bump_library_gen();
                 let _ = widgets::refresh_all_widgets(client, state).await;
             }
             Ok(())

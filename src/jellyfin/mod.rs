@@ -72,9 +72,11 @@ pub struct JellyfinClient {
 
 impl JellyfinClient {
     pub fn new(cfg: &Config) -> Result<Self> {
+        // CoreELEC disables HTTP/2 (`<disablehttp2>true</disablehttp2>`) to avoid
+        // reverse-proxy H2 resets dropping all concurrent streams at once.
         let http = Client::builder()
             .timeout(Duration::from_secs(cfg.http_timeout_secs))
-            .http2_adaptive_window(true)
+            .http1_only()
             .use_rustls_tls()
             .build()?;
         Ok(Self {
@@ -419,15 +421,38 @@ impl JellyfinClient {
         self.get_json(&q).await
     }
 
-    /// Media sources for one item. Library lists omit them even when MediaSourceCount > 1.
-    pub async fn item_media_sources(&self, item_id: &str) -> Result<Vec<crate::jellyfin::types::MediaSource>> {
+    /// Flat movie IDs inside a BoxSet (no Recursive scan, sort, or extra fields).
+    pub async fn boxset_movie_ids(&self, boxset_id: &str) -> Result<Vec<String>> {
         let q = format!(
-            "/Users/{}/Items/{}?Fields=MediaSources",
+            "/Users/{}/Items?ParentId={}&IncludeItemTypes=Movie&Limit=300&EnableTotalRecordCount=false",
             self.user_id,
-            urlencoding(item_id)
+            urlencoding(boxset_id),
         );
-        let item: crate::jellyfin::types::JellyfinItem = self.get_json(&q).await?;
-        Ok(item.media_sources.unwrap_or_default())
+        let env: ItemsEnvelope = self.get_json(&q).await?;
+        Ok(env.items.into_iter().map(|it| it.id).collect())
+    }
+
+    /// Batch media sources for multi-version items (chunks of ~50).
+    /// Much faster than per-item GETs and avoids requesting MediaSources on every single-version item.
+    pub async fn items_media_sources(
+        &self,
+        item_ids: &[String],
+    ) -> Result<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> {
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_csv = item_ids.join(",");
+        let q = format!(
+            "/Users/{}/Items?Ids={}&Fields=MediaSources&EnableTotalRecordCount=false",
+            self.user_id,
+            urlencoding(&ids_csv),
+        );
+        let env: ItemsEnvelope = self.get_json(&q).await?;
+        Ok(env
+            .items
+            .into_iter()
+            .filter_map(|it| it.media_sources.map(|sources| (it.id, sources)))
+            .collect())
     }
 
     pub async fn playback_info(&self, item_id: &str) -> Result<PlaybackInfoResponse> {

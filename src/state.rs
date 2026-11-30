@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Notify, RwLock};
 
@@ -18,12 +18,16 @@ pub struct StatusSnapshot {
     pub last_error: Option<String>,
     pub last_full_sync: Option<String>,
     pub library_items: u64,
+    pub library_gen: u64,
+    pub needs_restart: bool,
 }
 
 pub struct AppState {
     pub online: AtomicBool,
     pub playing: AtomicBool,
     pub syncing: AtomicBool,
+    pub needs_restart: AtomicBool,
+    pub library_gen: AtomicU64,
     pub last_error: RwLock<Option<String>>,
     pub last_full_sync: RwLock<Option<String>>,
     pub library_items: RwLock<u64>,
@@ -40,6 +44,8 @@ impl AppState {
             online: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             syncing: AtomicBool::new(false),
+            needs_restart: AtomicBool::new(false),
+            library_gen: AtomicU64::new(0),
             last_error: RwLock::new(None),
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
@@ -48,6 +54,10 @@ impl AppState {
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
         })
+    }
+
+    pub fn bump_library_gen(&self) {
+        self.library_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn set_online(&self, v: bool) {
@@ -73,6 +83,8 @@ impl AppState {
             last_error: self.last_error.read().await.clone(),
             last_full_sync: self.last_full_sync.read().await.clone(),
             library_items: *self.library_items.read().await,
+            library_gen: self.library_gen.load(Ordering::SeqCst),
+            needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }
 

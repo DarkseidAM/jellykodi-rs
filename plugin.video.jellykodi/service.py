@@ -63,8 +63,8 @@ def ensure_config() -> str:
         "map_db_path": os.path.join(profile(), "jellykodi_map.db"),
         "playback_timeout_secs": 20,
         "http_timeout_secs": 60,
-        "sync_page_size": 1000,
-        "sync_concurrency": 8,
+        "sync_page_size": 300,
+        "sync_concurrency": 4,
         "sync_concurrency_playing": 1,
         "cast_limit": 15,
         "kodisync_poll_secs": 300,
@@ -74,17 +74,54 @@ def ensure_config() -> str:
     return path
 
 
-def daemon_healthy() -> bool:
-    """True if an existing daemon answers STATUS on the Unix socket."""
+def daemon_status() -> dict | None:
+    """Query STATUS from jellykodi-rs on the Unix socket."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(1.0)
             s.connect(sock_path())
             s.sendall(b"STATUS\n")
             data = s.recv(4096)
-            return bool(data) and b"online" in data
-    except OSError:
-        return False
+        if not data:
+            return None
+        payload = json.loads(data.decode("utf-8").strip())
+        return payload if isinstance(payload, dict) else None
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def daemon_healthy() -> bool:
+    """True if an existing daemon answers STATUS on the Unix socket."""
+    st = daemon_status()
+    return bool(st) and "online" in st
+
+
+def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: bool) -> None:
+    """Tell Kodi the video DB changed (matches official Jellyfin for Kodi addon mode)."""
+    try:
+        if full_sync and needs_restart:
+            xbmc.log("[jellykodi] full sync swapped via rename; restart required", xbmc.LOGINFO)
+            xbmcgui.Dialog().notification(
+                "JellyKodi",
+                "Library synced — restart Kodi to load",
+                xbmcgui.NOTIFICATION_INFO,
+                5000,
+                False,
+            )
+            return
+        xbmc.executebuiltin("UpdateLibrary(video)")
+        if xbmc.getCondVisibility("Window.IsMedia"):
+            xbmc.executebuiltin("Container.Refresh")
+        if full_sync:
+            msg = f"Library synced ({items:,} items)" if items > 0 else "Library sync complete"
+            xbmc.log(f"[jellykodi] {msg}; triggered UpdateLibrary(video)", xbmc.LOGINFO)
+            xbmcgui.Dialog().notification(
+                "JellyKodi", msg, xbmcgui.NOTIFICATION_INFO, 4000, False
+            )
+        else:
+            xbmc.log("[jellykodi] delta sync applied; triggered UpdateLibrary(video)", xbmc.LOGINFO)
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] library refresh notify failed: {exc}", xbmc.LOGWARNING)
 
 
 def stop_stale_daemon() -> None:
@@ -459,6 +496,8 @@ def run_service() -> None:
     player = UnifiedJellyPlayer()
     monitor = UpNextMonitor()
     widgets_primed = False
+    seen_library_gen = None
+    seen_full_sync = None
     _tick = 0
     try:
         while not monitor.abortRequested():
@@ -557,6 +596,23 @@ def run_service() -> None:
                         )
                 except RuntimeError:
                     pass
+            if _tick % 3 == 0 and not player.isPlayingVideo():
+                st = daemon_status()
+                if st is not None:
+                    cur_gen = int(st.get("library_gen") or 0)
+                    cur_full = st.get("last_full_sync")
+                    if seen_library_gen is None:
+                        seen_library_gen = cur_gen
+                        seen_full_sync = cur_full
+                    elif cur_gen != seen_library_gen or (cur_full and cur_full != seen_full_sync):
+                        is_full = bool(cur_full and cur_full != seen_full_sync)
+                        seen_library_gen = cur_gen
+                        seen_full_sync = cur_full
+                        _notify_kodi_library_updated(
+                            full_sync=is_full,
+                            items=int(st.get("library_items") or 0),
+                            needs_restart=bool(st.get("needs_restart")),
+                        )
             if monitor.waitForAbort(2.0):
                 break
     finally:
