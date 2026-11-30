@@ -48,22 +48,6 @@ impl AdjacentScan {
     }
 }
 
-/// True when a full AdjacentTo window contains only copies of the current episode.
-pub fn adjacent_window_is_same_slot(items: &[JellyfinItem], item_id: &str) -> bool {
-    if items.len() < 10 {
-        return false;
-    }
-    let Some(current) = items.iter().find(|item| item.id == item_id) else {
-        return false;
-    };
-    let (Some(season), Some(episode)) = (current.parent_index, current.index_number) else {
-        return false;
-    };
-    items
-        .iter()
-        .all(|item| item.parent_index == Some(season) && item.index_number == Some(episode))
-}
-
 /// Skip later copies of the current season/episode only when both indexes are known.
 pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
     let mut scan = AdjacentScan::default();
@@ -235,43 +219,15 @@ impl JellyfinClient {
     }
 
     pub async fn adjacent_next(&self, series_id: &str, item_id: &str) -> Result<Option<JellyfinItem>> {
+        // AdjacentTo ignores Limit. With a user id it returns previous, current, and next.
         let adjacent = format!(
-            "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&Limit=10&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags",
+            "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags",
             urlencoding(series_id),
             self.user_id,
             urlencoding(item_id)
         );
         let window: ItemsEnvelope = self.get_json(&adjacent).await?;
-        if let Some(next) = pick_adjacent_next(window.items.clone(), item_id) {
-            return Ok(Some(next));
-        }
-        if !adjacent_window_is_same_slot(&window.items, item_id) {
-            return Ok(None);
-        }
-        // AdjacentTo is applied before Limit, so a window of same-slot copies hides the next episode.
-        let mut scan = AdjacentScan::default();
-        let mut start = 0u32;
-        loop {
-            let q = format!(
-                "/Shows/{}/Episodes?UserId={}&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags&SortBy=ParentIndexNumber,IndexNumber&SortOrder=Ascending&StartIndex={start}&Limit=100",
-                urlencoding(series_id),
-                self.user_id
-            );
-            let env: ItemsEnvelope = self.get_json(&q).await?;
-            let count = env.items.len();
-            if count == 0 {
-                return Ok(None);
-            }
-            for item in env.items {
-                if let Some(next) = scan.observe(item, item_id) {
-                    return Ok(Some(next));
-                }
-            }
-            if count < 100 || start > 20_000 {
-                return Ok(None);
-            }
-            start += 100;
-        }
+        Ok(pick_adjacent_next(window.items, item_id))
     }
 
     pub async fn mark_played(&self, item_id: &str) -> Result<()> {
@@ -764,21 +720,6 @@ mod tests {
         };
         assert_eq!(a_atmos.normalized_audio_codec(), "truehd");
         assert_eq!(a_atmos.channels, Some(8));
-    }
-
-    #[test]
-    fn same_slot_window_requires_ten_copies() {
-        let item = |id: &str, season: i32, episode: i32| JellyfinItem {
-            id: id.into(),
-            parent_index: Some(season),
-            index_number: Some(episode),
-            ..Default::default()
-        };
-        let copies: Vec<_> = (0..10).map(|n| item(&format!("v{n}"), 1, 2)).collect();
-        assert!(adjacent_window_is_same_slot(&copies, "v0"));
-        let mut mixed = copies[..9].to_vec();
-        mixed.push(item("next", 1, 3));
-        assert!(!adjacent_window_is_same_slot(&mixed, "v0"));
     }
 
     #[test]
