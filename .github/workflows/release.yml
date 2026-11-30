@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish_pages:
+        description: Publish the current addon version to GitHub Pages
+        type: boolean
+        default: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -114,7 +119,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   deploy-pages:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_pages
     needs: test-and-build
     runs-on: ubuntu-latest
     permissions:
@@ -129,9 +134,9 @@ jobs:
         with:
           name: jellykodi-dist
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: repo-dist
       - name: Deploy GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
