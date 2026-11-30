@@ -376,11 +376,11 @@ async fn attach_movie_versions(
             let client = client.clone();
             async move {
                 let mut attempts = 0u32;
-                loop {
+                let batch_err = loop {
                     attempts += 1;
                     match client.items_media_sources(&chunk).await {
                         Ok(pairs) => return Ok::<_, JellyError>(pairs),
-                        Err(e) if attempts < 3 => {
+                        Err(e) if is_transient_error(&e) && attempts < 3 => {
                             warn!(
                                 attempt = attempts,
                                 n = chunk.len(),
@@ -391,9 +391,31 @@ async fn attach_movie_versions(
                             ))
                             .await;
                         }
+                        Err(e) => break e,
+                    }
+                };
+                if chunk.len() <= 1 {
+                    if is_missing_item(&batch_err) {
+                        warn!(id = %chunk[0], "multi-version item vanished during sync (404); skipping");
+                        return Ok(Vec::new());
+                    }
+                    return Err(batch_err);
+                }
+                warn!(
+                    n = chunk.len(),
+                    "batch media sources failed ({batch_err}); isolating per-item"
+                );
+                let mut out = Vec::with_capacity(chunk.len());
+                for id in chunk {
+                    match client.items_media_sources(std::slice::from_ref(&id)).await {
+                        Ok(pairs) => out.extend(pairs),
+                        Err(e) if is_missing_item(&e) => {
+                            warn!(id, "multi-version item vanished during sync (404); skipping");
+                        }
                         Err(e) => return Err(e),
                     }
                 }
+                Ok(out)
             }
         })
         .buffer_unordered(4)
@@ -421,6 +443,16 @@ fn alternate_primary_id(item: &JellyfinItem) -> Option<&str> {
 
 fn is_missing_item(err: &JellyError) -> bool {
     matches!(err, JellyError::Api(msg) if msg.starts_with("404"))
+}
+
+fn is_transient_error(err: &JellyError) -> bool {
+    match err {
+        JellyError::Http(_) | JellyError::Offline => true,
+        JellyError::Api(msg) => {
+            msg.starts_with('5') || msg.starts_with("429") || msg.starts_with("408")
+        }
+        _ => false,
+    }
 }
 
 fn filter_primary_versions(items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
@@ -463,7 +495,11 @@ async fn link_boxset_membership(
                     attempts += 1;
                     match client.boxset_movie_ids(&boxset_id).await {
                         Ok(ids) => return Ok::<_, JellyError>((set_id, ids)),
-                        Err(e) if attempts < 3 => {
+                        Err(e) if is_missing_item(&e) => {
+                            warn!(boxset_id, "boxset vanished during sync (404); skipping");
+                            return Ok((set_id, Vec::new()));
+                        }
+                        Err(e) if is_transient_error(&e) && attempts < 3 => {
                             warn!(
                                 attempt = attempts,
                                 boxset_id,
@@ -708,5 +744,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(alternate_primary_id(&primary), None);
+    }
+
+    #[test]
+    fn transient_error_classifies_retryable_statuses_only() {
+        assert!(is_transient_error(&JellyError::Offline));
+        assert!(is_transient_error(&JellyError::Api("503 Service Unavailable".into())));
+        assert!(is_transient_error(&JellyError::Api("429 Too Many Requests".into())));
+        assert!(is_transient_error(&JellyError::Api("408 Request Timeout".into())));
+        assert!(!is_transient_error(&JellyError::Api("404 Not Found".into())));
+        assert!(!is_transient_error(&JellyError::Api("400 Bad Request".into())));
+        assert!(!is_transient_error(&JellyError::Other("parse failure".into())));
     }
 }

@@ -117,8 +117,8 @@ def daemon_healthy() -> bool:
 def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: bool) -> None:
     """Tell Kodi the video DB changed (matches official Jellyfin for Kodi addon mode)."""
     try:
-        if full_sync and needs_restart:
-            xbmc.log("[jellykodi] full sync swapped via rename; restart required", xbmc.LOGINFO)
+        if needs_restart:
+            xbmc.log("[jellykodi] library swapped via rename; restart required", xbmc.LOGINFO)
             xbmcgui.Dialog().notification(
                 "JellyKodi",
                 "Library synced — restart Kodi to load",
