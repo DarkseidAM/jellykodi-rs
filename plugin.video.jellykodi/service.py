@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import time
+from urllib.parse import quote
 
 import xbmc
 import xbmcaddon
@@ -118,7 +119,18 @@ def _setting_on(name: str) -> bool:
     return ADDON.getSetting(name) == "true"
 
 
-def _play_next(item_id: str, series_id: str) -> None:
+def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+    return (
+        "plugin://plugin.video.jellykodi/?mode=play"
+        f"&id={quote(item_id, safe='')}"
+        "&resume=false&auto_version=true"
+        f"&prefer_name={quote(str(name or ''), safe='')}"
+        f"&prefer_tier={quote(str(tier or ''), safe='')}"
+        f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+    )
+
+
+def _play_next(item_id: str, series_id: str, name: str = "", tier: str = "", hdr: str = "") -> None:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(8.0)
@@ -128,11 +140,35 @@ def _play_next(item_id: str, series_id: str) -> None:
         payload = json.loads(raw.decode("utf-8").strip() or "{}")
         nxt = payload.get("id")
         if nxt:
-            xbmc.executebuiltin(
-                f"PlayMedia(plugin://plugin.video.jellykodi/?mode=play&id={nxt})"
-            )
+            xbmc.executebuiltin(f"PlayMedia({_sticky_play_url(nxt, name, tier, hdr)})")
     except Exception as exc:
         xbmc.log(f"[jellykodi] play next skipped: {exc}", xbmc.LOGINFO)
+
+
+class UpNextMonitor(xbmc.Monitor):
+    def onNotification(self, sender, method, data):
+        try:
+            if (sender or "").lower() != "upnextprovider.signal":
+                return
+            signal = (method or "").split(".", 1)[-1]
+            if signal != "plugin.video.jellykodi_play_action":
+                return
+            data_json = json.loads(data) if data else []
+            play_info = {}
+            if isinstance(data_json, list) and data_json and isinstance(data_json[0], str):
+                play_info = json.loads(bytes.fromhex(data_json[0]).decode("utf-8"))
+            item_id = play_info.get("item_id") or ""
+            if not item_id:
+                return
+            url = _sticky_play_url(
+                item_id,
+                play_info.get("prefer_name") or "",
+                play_info.get("prefer_tier") or "",
+                play_info.get("prefer_hdr") or "",
+            )
+            xbmc.executebuiltin(f"PlayMedia({url})")
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] up next play skipped: {exc}", xbmc.LOGINFO)
 
 
 def notify_daemon(payload: dict) -> None:
@@ -330,13 +366,25 @@ class UnifiedJellyPlayer(xbmc.Player):
                 pass
             item_id = self.item_id
             series_id = ""
+            version_name = ""
+            version_tier = ""
+            version_hdr = ""
             try:
-                series_id = xbmcgui.Window(10000).getProperty("jellykodi.series_id")
+                win = xbmcgui.Window(10000)
+                series_id = win.getProperty("jellykodi.series_id")
+                version_name = win.getProperty("jellykodi.version_name")
+                version_tier = win.getProperty("jellykodi.version_tier")
+                version_hdr = win.getProperty("jellykodi.version_hdr")
             except Exception:
                 pass
             self._clear_session()
-            if item_id and series_id and _setting_on("play_next"):
-                _play_next(item_id, series_id)
+            upnext_installed = False
+            try:
+                upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
+            except Exception:
+                pass
+            if item_id and series_id and _setting_on("play_next") and not upnext_installed:
+                _play_next(item_id, series_id, version_name, version_tier, version_hdr)
 
     def onPlayBackError(self) -> None:
         xbmc.log(f"[jellykodi] onPlayBackError item_id={self.item_id}", xbmc.LOGINFO)
@@ -361,12 +409,15 @@ class UnifiedJellyPlayer(xbmc.Player):
 
     def _clear_session(self) -> None:
         self.intro_skipped = False
+        old_item_id = self.item_id
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
         self.duration = 0.0
         try:
             win = xbmcgui.Window(10000)
+            if win.getProperty("jellykodi.item_id") != old_item_id:
+                return
             win.clearProperty("jellykodi.item_id")
             win.clearProperty("jellykodi.media_source_id")
             win.clearProperty("jellykodi.play_session_id")
@@ -376,6 +427,9 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.intro_start")
             win.clearProperty("jellykodi.intro_end")
             win.clearProperty("jellykodi.series_id")
+            win.clearProperty("jellykodi.version_name")
+            win.clearProperty("jellykodi.version_tier")
+            win.clearProperty("jellykodi.version_hdr")
         except Exception:
             pass
 
@@ -403,7 +457,7 @@ def run_service() -> None:
         xbmc.log(f"[jellykodi] missing binary at {bin_path}", xbmc.LOGERROR)
 
     player = UnifiedJellyPlayer()
-    monitor = xbmc.Monitor()
+    monitor = UpNextMonitor()
     widgets_primed = False
     _tick = 0
     try:

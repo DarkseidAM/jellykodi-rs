@@ -445,8 +445,12 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         .unwrap_or_default();
     let mpaa = raw.mpaa.clone().unwrap_or_default();
     let community_rating = raw.community_rating.unwrap_or(0.0);
-    let sort_title = raw.name.clone();
-    let tagline = String::new();
+    let sort_title = raw
+        .sort_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| raw.name.clone());
+    let tagline = raw.tagline();
 
     let mut cast = Vec::new();
     if let Some(people) = &raw.people {
@@ -469,8 +473,14 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         && let Some(obj) = ids.as_object()
     {
         for (k, v) in obj {
-            if let Some(val_str) = v.as_str() {
-                unique_ids.insert(k.to_ascii_lowercase(), val_str.to_string());
+            if let Some(val_str) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let kind = k.to_ascii_lowercase();
+                let value = if kind == "imdb" {
+                    crate::jellyfin::types::normalize_imdb_id(val_str)
+                } else {
+                    val_str.to_string()
+                };
+                unique_ids.insert(kind, value);
             }
         }
     }
@@ -616,6 +626,33 @@ mod tests {
             primary_version_id: None,
             ..Default::default()
         };
+    }
+
+    #[test]
+    fn widget_uses_jellyfin_sort_title_tagline_and_normalized_provider_ids() {
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let mut movie: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "movie",
+            "Name": "The Movie",
+            "Type": "Movie",
+            "SortName": "Movie, The",
+            "Taglines": ["  ", "  A tagline  ", "Second tagline"],
+            "ProviderIds": {"IMDB": " 123 ", "Tmdb": " 456 ", "Tvdb": " ", "Other": 42}
+        }))
+        .unwrap();
+
+        let widget = to_widget(&client, &movie);
+        assert_eq!(widget.sort_title, "Movie, The");
+        assert_eq!(widget.tagline, "A tagline");
+        assert_eq!(widget.unique_ids.len(), 2);
+        assert_eq!(widget.unique_ids["imdb"], "tt123");
+        assert_eq!(widget.unique_ids["tmdb"], "456");
+
+        movie.sort_name = Some("   ".into());
+        movie.taglines = Some(vec![" ".into()]);
+        let widget = to_widget(&client, &movie);
+        assert_eq!(widget.sort_title, "The Movie");
+        assert!(widget.tagline.is_empty());
     }
 
     #[test]

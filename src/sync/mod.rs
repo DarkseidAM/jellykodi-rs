@@ -10,6 +10,7 @@ use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
     apply_playback, bulk_insert_items, delete_mapped, finalize_staging_db, insert_live_items,
+    refresh_item_versions,
     open_fresh_db, swap_into_place, FkCache, MapDb,
 };
 use std::path::PathBuf;
@@ -20,10 +21,10 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 /// Full metadata for roots (movies/series/boxsets) including MediaSources so multi-versions are populated.
-const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Tagline,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
+const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
 
 /// Full metadata for movies / series / boxsets (People joins are expensive on episodes).
-const SYNC_FIELDS_FULL: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Tagline,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
+const SYNC_FIELDS_FULL: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
 
 /// Lean fields for Season/Episode — no People/Studios/Genres (huge JF JOIN cost).
 const SYNC_FIELDS_LEAN: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams";
@@ -338,7 +339,7 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
     let ids: Vec<String> = items
         .iter()
         .filter(|it| {
-            it.item_type == "Movie"
+            matches!(it.item_type.as_str(), "Movie" | "Episode")
                 && it.media_source_count.unwrap_or(0) > 1
                 && it.media_sources.as_ref().map_or(0, |s| s.len()) <= 1
         })
@@ -377,6 +378,16 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
 
 /// Keep alternate movie files (stored as extra videoversions). Drop alternate
 /// episodes so a title does not appear twice in a season.
+fn alternate_primary_id(item: &JellyfinItem) -> Option<&str> {
+    item.primary_version_id
+        .as_deref()
+        .filter(|pid| *pid != item.id.as_str())
+}
+
+fn is_missing_item(err: &JellyError) -> bool {
+    matches!(err, JellyError::Api(msg) if msg.starts_with("404"))
+}
+
 fn filter_primary_versions(items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
     items
         .into_iter()
@@ -455,6 +466,7 @@ async fn apply_kodisync(
     let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
     let map_path = cfg.map_db_path.clone();
     let mut to_insert = Vec::new();
+    let mut rebuilt = std::collections::HashSet::new();
     for it in items {
         let Some(id) = it.item_id.as_deref() else {
             continue;
@@ -479,6 +491,31 @@ async fn apply_kodisync(
                         continue;
                     }
                 };
+                if let Some(pid) = alternate_primary_id(&item) {
+                    if !rebuilt.contains(pid) && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some() {
+                        match client.get_item(pid).await {
+                            Ok(primary) => {
+                                let videos_v = videos.clone();
+                                let map_v = map_path.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    refresh_item_versions(&videos_v, &map_v, &primary)
+                                })
+                                .await
+                                .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
+                                rebuilt.insert(pid.to_string());
+                            }
+                            Err(e) if is_missing_item(&e) => {
+                                warn!("delta primary {pid} is gone: {e}");
+                            }
+                            Err(e) => {
+                                return Err(JellyError::Other(format!(
+                                    "delta primary {pid} failed: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let videos_pb = videos.clone();
                 let map_pb = map_path.clone();
                 let id_owned = id.to_string();
@@ -489,6 +526,17 @@ async fn apply_kodisync(
                 })
                 .await
                 .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
+                if known && matches!(item.item_type.as_str(), "Movie" | "Episode") && !rebuilt.contains(id) {
+                    let videos_v = videos.clone();
+                    let map_v = map_path.clone();
+                    let item_v = item.clone();
+                    tokio::task::spawn_blocking(move || {
+                        refresh_item_versions(&videos_v, &map_v, &item_v)
+                    })
+                    .await
+                    .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
+                    rebuilt.insert(id.to_string());
+                }
                 let kind = item.item_type.as_str();
                 let keep = matches!(kind, "Movie" | "Series" | "Season" | "Episode" | "BoxSet");
                 if !known && keep && it.change_type.as_deref() != Some("Removed") {
@@ -548,4 +596,25 @@ pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
         }
     }
     Ok(db_dir.join("MyVideos149.db"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alternate_item_points_at_its_primary() {
+        let alt = JellyfinItem {
+            id: "ep-v2".into(),
+            primary_version_id: Some("ep-v1".into()),
+            ..Default::default()
+        };
+        assert_eq!(alternate_primary_id(&alt), Some("ep-v1"));
+        let primary = JellyfinItem {
+            id: "ep-v1".into(),
+            primary_version_id: Some("ep-v1".into()),
+            ..Default::default()
+        };
+        assert_eq!(alternate_primary_id(&primary), None);
+    }
 }

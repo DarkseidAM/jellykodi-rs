@@ -1,0 +1,247 @@
+"""Unit tests for Kodi playback handoffs, with Kodi and the daemon stubbed."""
+
+import importlib.util
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+ADDON_DIR = Path(__file__).resolve().parents[1] / "plugin.video.jellykodi"
+
+
+class KodiTest(unittest.TestCase):
+    def setUp(self):
+        kodi = {
+            name: Mock(name=name)
+            for name in ("xbmc", "xbmcaddon", "xbmcgui", "xbmcplugin", "xbmcvfs")
+        }
+        kodi["xbmc"].Player = object
+        kodi["xbmc"].Monitor = object
+        self.xbmc = kodi["xbmc"]
+        self.gui = kodi["xbmcgui"]
+        self.plugin = kodi["xbmcplugin"]
+        self.enterContext(patch.dict(sys.modules, kodi))
+        self.enterContext(patch.object(sys, "path", sys.path.copy()))
+        self.argv = ["plugin://plugin.video.jellykodi", "42", ""]
+        self.enterContext(patch.object(sys, "argv", self.argv))
+        self.properties = {}
+        window = self.gui.Window.return_value
+        window.getProperty.side_effect = lambda key: self.properties.get(key, "")
+        window.setProperty.side_effect = self.properties.__setitem__
+        window.clearProperty.side_effect = lambda key: self.properties.pop(key, None)
+
+    def load_addon(self, name):
+        spec = importlib.util.spec_from_file_location(name, ADDON_DIR / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def assert_play_media(self, item_id, name, tier, hdr):
+        self.xbmc.executebuiltin.assert_called_once()
+        command = self.xbmc.executebuiltin.call_args.args[0]
+        match = re.fullmatch(r"PlayMedia\((.*)\)", command)
+        self.assertIsNotNone(match, command)
+        url = urlsplit(match[1])
+        self.assertEqual((url.scheme, url.netloc), ("plugin", "plugin.video.jellykodi"))
+        self.assertEqual(parse_qs(url.query, keep_blank_values=True), {
+            "mode": ["play"], "id": [item_id], "resume": ["false"],
+            "auto_version": ["true"], "prefer_name": [name],
+            "prefer_tier": [tier], "prefer_hdr": [hdr],
+        })
+
+
+class ResolvePlaybackTest(KodiTest):
+    def setUp(self):
+        super().setUp()
+        self.default = self.load_addon("default")
+        self.sources = [
+            {"id": "uhd", "name": "4K Remux", "tier": 2160, "hdr": "dolbyvision",
+             "stream_url": "https://stream.example/uhd"},
+            {"id": "hd", "name": "1080p WEB-DL", "tier": 1080, "hdr": "",
+             "stream_url": "https://stream.example/hd",
+             "subtitles": [{"url": "https://stream.example/hd.srt"}],
+             "streams": {"audio": [{"codec": "aac", "channels": 2, "language": "eng"}]}},
+        ]
+        self.play = {
+            "item_id": "current", "media_type": "episode", "series_name": "Café",
+            "season": 0, "episode": 2, "rating": 8.5, "duration_secs": 1800,
+            "resume_pos_secs": 210, "unique_ids": {"tvdb": "123", "imdb": "tt456"},
+            "stream_url": self.sources[0]["stream_url"], "media_source_id": "uhd",
+            "available_sources": self.sources,
+        }
+        self.default.ipc_call = Mock(return_value=self.play)
+        self.list_item = self.gui.ListItem.return_value
+        self.tag = self.list_item.getVideoInfoTag.return_value
+
+    def test_sticky_choice_resolves_episode_and_advertises_next(self):
+        self.argv[2:] = [
+            "?auto_version=true&prefer_tier=1080&resume=false",
+            "resume:true",
+        ]
+        self.play["next_episode"] = {
+            "id": "next", "series_name": "Café", "season": "0", "episode": "3",
+            "premiered": "2026-08-01T12:00:00Z", "runtime": 900,
+            "show_poster": "poster.jpg", "thumb": "episode.jpg", "show_fanart": "",
+        }
+        self.default.resolve_play("current")
+
+        self.gui.Dialog.assert_not_called()
+        self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
+        self.gui.ListItem.assert_called_once_with(path=self.sources[1]["stream_url"], offscreen=True)
+        self.list_item.setSubtitles.assert_called_once_with(["https://stream.example/hd.srt"])
+        self.xbmc.AudioStreamDetail.assert_called_once_with(codec="aac", channels=2, language="eng")
+        self.tag.setResumePoint.assert_called_once_with(0.0, 1800.0)
+        self.tag.setTvShowTitle.assert_called_once_with("Café")
+        self.tag.setSeason.assert_called_once_with(0)
+        self.tag.setEpisode.assert_called_once_with(2)
+        self.tag.setRating.assert_called_once_with(8.5, 0, "default", True)
+        self.tag.setUniqueIDs.assert_called_once_with(self.play["unique_ids"], defaultuniqueid="imdb")
+        self.assertEqual(self.properties["jellykodi.media_source_id"], "hd")
+        self.assertEqual(self.properties["jellykodi.version_tier"], "1080")
+
+        self.xbmc.executebuiltin.assert_called_once()
+        command = self.xbmc.executebuiltin.call_args.args[0]
+        match = re.fullmatch(r'NotifyAll\(plugin\.video\.jellykodi, upnext_data, \["([0-9a-f]+)"\]\)', command)
+        self.assertIsNotNone(match, command)
+        payload = json.loads(bytes.fromhex(match[1]))
+        self.assertEqual(payload["play_info"], {
+            "item_id": "next", "auto_resume": False, "force_transcode": False,
+            "prefer_name": "1080p WEB-DL", "prefer_tier": 1080, "prefer_hdr": "",
+        })
+        current, nxt = payload["current_episode"], payload["next_episode"]
+        self.assertEqual((current["episodeid"], current["runtime"]), ("current", 1800))
+        self.assertEqual((nxt["episodeid"], nxt["season"], nxt["episode"]), ("next", 0, 3))
+        self.assertEqual((nxt["showtitle"], nxt["firstaired"], nxt["runtime"]), ("Café", "2026-08-01", 900))
+        self.assertEqual(nxt["art"], {"tvshow.poster": "poster.jpg", "thumb": "episode.jpg"})
+
+    def test_no_sticky_match_uses_best_source_without_prompt(self):
+        self.argv[2] = "?auto_version=true&prefer_tier=720&resume=false"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.play.update(stream_url=self.sources[1]["stream_url"], media_source_id="hd")
+        self.default.resolve_play("current")
+        self.gui.Dialog.assert_not_called()
+        self.gui.ListItem.assert_called_once_with(path=self.sources[0]["stream_url"], offscreen=True)
+        self.assertEqual(self.properties["jellykodi.version_hdr"], "dolbyvision")
+        self.xbmc.executebuiltin.assert_not_called()
+
+    def test_explicit_source_wins_over_sticky_preference(self):
+        self.argv[2] = "?source=uhd&auto_version=true&prefer_tier=1080&resume=false"
+        self.default.resolve_play("current")
+        self.default.ipc_call.assert_called_once_with("PLAY current uhd", timeout=30.0, wait_daemon=10.0)
+        self.gui.Dialog.assert_not_called()
+        self.gui.ListItem.assert_called_once_with(path=self.sources[0]["stream_url"], offscreen=True)
+
+    def test_no_sticky_match_and_cancelled_prompt_does_not_resolve(self):
+        self.argv[2] = "?auto_version=true&prefer_tier=720&resume=false"
+        self.default.ADDON.getSetting.return_value = "true"
+        self.gui.Dialog.return_value.select.return_value = -1
+        self.default.resolve_play("current")
+        self.gui.Dialog.return_value.select.assert_called_once_with(
+            "Choose Version", ["4K Remux", "1080p WEB-DL"]
+        )
+        self.plugin.setResolvedUrl.assert_called_once_with(42, False, self.list_item)
+        self.gui.Window.assert_not_called()
+        self.xbmc.executebuiltin.assert_not_called()
+
+    def test_widget_specials_keep_season_zero_and_default_provider(self):
+        self.default.render_items([{
+            "plugin_url": "plugin://special", "title": "Special", "media_type": "episode",
+            "series_name": "Café", "season": 0, "episode": 1,
+            "unique_ids": {"tmdb": "33", "tvdb": "44"}, "is_playable": True,
+        }], "episodes")
+        self.plugin.addDirectoryItems.assert_called_once_with(
+            42, [("plugin://special", self.list_item, False)], 1
+        )
+        self.list_item.setLabel2.assert_called_once_with("S00E01")
+        self.tag.setTvShowTitle.assert_called_once_with("Café")
+        self.tag.setSeason.assert_called_once_with(0)
+        self.tag.setEpisode.assert_called_once_with(1)
+        self.tag.setUniqueIDs.assert_called_once_with(
+            {"tmdb": "33", "tvdb": "44"}, defaultuniqueid="tvdb"
+        )
+
+
+class UpNextServiceTest(KodiTest):
+    def setUp(self):
+        super().setUp()
+        self.service = self.load_addon("service")
+
+    def test_notification_plays_next_with_url_encoded_preferences(self):
+        info = {"item_id": "next/2&x", "prefer_name": "Café 4K+HDR & DV",
+                "prefer_tier": 2160, "prefer_hdr": "dolbyvision"}
+        data = json.dumps([json.dumps(info, ensure_ascii=False).encode().hex()])
+        self.service.UpNextMonitor().onNotification(
+            "UpNextProvider.Signal", "Other.plugin.video.jellykodi_play_action", data
+        )
+        self.assert_play_media("next/2&x", "Café 4K+HDR & DV", "2160", "dolbyvision")
+
+    def test_unrelated_or_invalid_notification_never_starts_playback(self):
+        sender = "upnextprovider.signal"
+        action = "Other.plugin.video.jellykodi_play_action"
+        valid = json.dumps([json.dumps({"item_id": "next"}).encode().hex()])
+        no_id = json.dumps([json.dumps({"prefer_tier": 2160}).encode().hex()])
+        for args in (("unrelated", action, valid), (sender, "Other.upnext_data", valid),
+                     (sender, action, '["not hex"]'), (sender, action, no_id)):
+            with self.subTest(args=args):
+                self.service.UpNextMonitor().onNotification(*args)
+                self.xbmc.executebuiltin.assert_not_called()
+
+    def test_playback_end_only_autoplays_when_upnext_is_absent(self):
+        props = {
+            "jellykodi.item_id": "current", "jellykodi.series_id": "show",
+            "jellykodi.version_name": "4K Remux", "jellykodi.version_tier": "2160",
+            "jellykodi.version_hdr": "dolbyvision",
+        }
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        for installed in (True, False):
+            with self.subTest(upnext_installed=installed):
+                self.properties.update(props)
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                self.xbmc.getCondVisibility.return_value = installed
+                with patch.object(self.service, "_play_next") as play_next:
+                    player.onPlayBackEnded()
+                    if installed:
+                        play_next.assert_not_called()
+                    else:
+                        play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+                self.assertEqual(self.properties, {})
+
+    def test_old_session_cleanup_preserves_new_episode_properties(self):
+        self.properties.update({"jellykodi.item_id": "next", "jellykodi.version_tier": "1080"})
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player._clear_session()
+        self.assertEqual(player.item_id, "")
+        self.assertEqual(self.properties, {"jellykodi.item_id": "next", "jellykodi.version_tier": "1080"})
+
+
+class ContextIpcTest(KodiTest):
+    def test_fragmented_play_response_stops_at_newline(self):
+        context = self.load_addon("context")
+        encoded = json.dumps({"available_sources": [{"name": "Café"}]}, ensure_ascii=False).encode()
+        cut = encoded.index("é".encode()) + 1
+        with patch.object(context.socket, "socket") as socket_factory:
+            connection = socket_factory.return_value.__enter__.return_value
+            connection.recv.side_effect = [encoded[:cut], encoded[cut:] + b"\n"]
+            context.xbmcvfs.translatePath.return_value = "/mock/profile"
+            self.assertEqual(context._ipc("PLAY item"), {"available_sources": [{"name": "Café"}]})
+        connection.sendall.assert_called_once_with(b"PLAY item\n")
+        self.assertEqual(connection.recv.call_count, 2)
+
+    def test_fragmented_daemon_error_at_eof_is_reported(self):
+        context = self.load_addon("context")
+        with patch.object(context.socket, "socket") as socket_factory:
+            connection = socket_factory.return_value.__enter__.return_value
+            connection.recv.side_effect = [b'{"error":', b'"source unavailable"}', b""]
+            context.xbmcvfs.translatePath.return_value = "/mock/profile"
+            with self.assertRaisesRegex(RuntimeError, "^source unavailable$"):
+                context._ipc("PLAY item")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,10 +56,16 @@ jobs:
           STAGE=$(mktemp -d)
           ADDON="$STAGE/plugin.video.jellykodi"
           mkdir -p "$ADDON/bin" "$ADDON/resources/language/resource.language.en_gb"
+          python3 -m py_compile \
+            plugin.video.jellykodi/default.py \
+            plugin.video.jellykodi/service.py \
+            plugin.video.jellykodi/context.py \
+            plugin.video.jellykodi/version_match.py
           cp plugin.video.jellykodi/addon.xml "$ADDON/"
           cp plugin.video.jellykodi/default.py "$ADDON/"
           cp plugin.video.jellykodi/service.py "$ADDON/"
           cp plugin.video.jellykodi/context.py "$ADDON/"
+          cp plugin.video.jellykodi/version_match.py "$ADDON/"
           cp plugin.video.jellykodi/resources/settings.xml "$ADDON/resources/"
           cp plugin.video.jellykodi/resources/language/resource.language.en_gb/strings.po \
             "$ADDON/resources/language/resource.language.en_gb/"
