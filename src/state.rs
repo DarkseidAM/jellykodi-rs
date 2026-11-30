@@ -27,6 +27,7 @@ pub struct AppState {
     pub playing: AtomicBool,
     pub syncing: AtomicBool,
     pub needs_restart: AtomicBool,
+    pub kodi_pid: AtomicU64,
     pub library_gen: AtomicU64,
     pub last_error: RwLock<Option<String>>,
     pub last_full_sync: RwLock<Option<String>>,
@@ -45,6 +46,7 @@ impl AppState {
             playing: AtomicBool::new(false),
             syncing: AtomicBool::new(false),
             needs_restart: AtomicBool::new(false),
+            kodi_pid: AtomicU64::new(0),
             library_gen: AtomicU64::new(0),
             last_error: RwLock::new(None),
             last_full_sync: RwLock::new(None),
@@ -58,6 +60,18 @@ impl AppState {
 
     pub fn bump_library_gen(&self) {
         self.library_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Record the running Kodi PID. Only clears `needs_restart` when a *new* Kodi
+    /// process connects (so skin reloads in the same PID keep the restart flag).
+    pub fn register_kodi_pid(&self, pid: u64) {
+        if pid == 0 {
+            return;
+        }
+        let prev = self.kodi_pid.swap(pid, Ordering::SeqCst);
+        if prev != 0 && prev != pid {
+            self.needs_restart.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn set_online(&self, v: bool) {
@@ -175,5 +189,20 @@ mod tests {
         let map = state.widgets.read().await;
         let cw = map.get("continue_watching").unwrap().as_array().unwrap();
         assert_eq!(cw.len(), 0);
+    }
+
+    #[test]
+    fn needs_restart_clears_only_on_new_kodi_pid() {
+        let state = AppState::new();
+        state.register_kodi_pid(100);
+        state.needs_restart.store(true, Ordering::SeqCst);
+
+        // Skin reload in the same Kodi PID keeps needs_restart set.
+        state.register_kodi_pid(100);
+        assert!(state.needs_restart.load(Ordering::SeqCst));
+
+        // Actual Kodi restart (new PID) clears needs_restart.
+        state.register_kodi_pid(200);
+        assert!(!state.needs_restart.load(Ordering::SeqCst));
     }
 }

@@ -75,19 +75,37 @@ def ensure_config() -> str:
 
 
 def daemon_status() -> dict | None:
-    """Query STATUS from jellykodi-rs on the Unix socket."""
+    """Query STATUS from jellykodi-rs on the Unix socket (newline-delimited, capped)."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(1.0)
             s.connect(sock_path())
             s.sendall(b"STATUS\n")
-            data = s.recv(4096)
-        if not data:
+            buf = bytearray()
+            while not buf.endswith(b"\n") and len(buf) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        if not buf:
             return None
-        payload = json.loads(data.decode("utf-8").strip())
+        payload = json.loads(bytes(buf).decode("utf-8").strip())
         return payload if isinstance(payload, dict) else None
     except (OSError, ValueError, json.JSONDecodeError):
         return None
+
+
+def register_kodi_pid() -> bool:
+    """Tell the daemon the current Kodi process PID so needs_restart clears only on Kodi restart."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(sock_path())
+            s.sendall(f"HELLO {os.getpid()}\n".encode("utf-8"))
+            s.recv(4096)
+        return True
+    except OSError:
+        return False
 
 
 def daemon_healthy() -> bool:
@@ -496,12 +514,22 @@ def run_service() -> None:
     player = UnifiedJellyPlayer()
     monitor = UpNextMonitor()
     widgets_primed = False
+    pid_registered = False
     seen_library_gen = None
     seen_full_sync = None
     _tick = 0
     try:
         while not monitor.abortRequested():
             _tick += 1
+            if not pid_registered and register_kodi_pid():
+                pid_registered = True
+            # Capture library baseline before widget prime (which can block up to 90s)
+            # so a sync that finishes during startup still triggers refresh + notification.
+            if seen_library_gen is None:
+                st0 = daemon_status()
+                if st0 is not None:
+                    seen_library_gen = int(st0.get("library_gen") or 0)
+                    seen_full_sync = st0.get("last_full_sync")
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
             # The flag is keyed by the Kodi pid so a skin reload does not loop,
@@ -552,6 +580,7 @@ def run_service() -> None:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
+                pid_registered = False
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
                 if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
@@ -562,6 +591,7 @@ def run_service() -> None:
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )
+                    pid_registered = False
                     xbmc.log(
                         f"[jellykodi] restarted missing daemon pid={proc.pid}",
                         xbmc.LOGWARNING,

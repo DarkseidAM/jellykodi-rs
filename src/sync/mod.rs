@@ -183,7 +183,11 @@ async fn full_sync_inner(
     })
     .await
     .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
-    state.needs_restart.store(!live_updated, Ordering::SeqCst);
+    // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
+    // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
+    if !live_updated {
+        state.needs_restart.store(true, Ordering::SeqCst);
+    }
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     *state.last_error.write().await = None;

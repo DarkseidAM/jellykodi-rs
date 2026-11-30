@@ -422,14 +422,26 @@ impl JellyfinClient {
     }
 
     /// Flat movie IDs inside a BoxSet (no Recursive scan, sort, or extra fields).
+    /// Pages through all movies when a collection exceeds 300 entries.
     pub async fn boxset_movie_ids(&self, boxset_id: &str) -> Result<Vec<String>> {
-        let q = format!(
-            "/Users/{}/Items?ParentId={}&IncludeItemTypes=Movie&Limit=300&EnableTotalRecordCount=false",
-            self.user_id,
-            urlencoding(boxset_id),
-        );
-        let env: ItemsEnvelope = self.get_json(&q).await?;
-        Ok(env.items.into_iter().map(|it| it.id).collect())
+        const PAGE: u32 = 300;
+        let mut start = 0u32;
+        let mut out = Vec::new();
+        loop {
+            let q = format!(
+                "/Users/{}/Items?ParentId={}&IncludeItemTypes=Movie&StartIndex={start}&Limit={PAGE}&EnableTotalRecordCount=false",
+                self.user_id,
+                urlencoding(boxset_id),
+            );
+            let env: ItemsEnvelope = self.get_json(&q).await?;
+            let n = env.items.len() as u32;
+            out.extend(env.items.into_iter().map(|it| it.id));
+            if n < PAGE || start >= 10_000 {
+                break;
+            }
+            start += PAGE;
+        }
+        Ok(out)
     }
 
     /// Batch media sources for multi-version items (chunks of ~50).

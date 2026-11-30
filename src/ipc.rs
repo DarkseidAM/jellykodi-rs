@@ -87,6 +87,12 @@ async fn dispatch(
     if let Some(raw) = line.strip_prefix("EVENT ") {
         return handle_event(raw, client, state).await;
     }
+    if let Some(pid_str) = line.strip_prefix("HELLO ") {
+        if let Ok(pid) = pid_str.trim().parse::<u64>() {
+            state.register_kodi_pid(pid);
+        }
+        return Ok(json!({"ok": true}));
+    }
     if line == "STATUS" {
         let snap = state.status_snapshot().await;
         return Ok(json!({
