@@ -2845,6 +2845,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ep_codec, "b");
+
+        let single = JellyfinItem {
+            media_sources: Some(vec![source("a", 5_000_000, 1080, 1920)]),
+            ..two
+        };
+        refresh_item_versions(&db_path, &map_path, &single).unwrap();
+        let (primary_filename, play_count, source_files, versions): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT f.strFilename, f.playCount,
+                        (SELECT COUNT(*) FROM files WHERE strFilename LIKE '%id=ep&source=%'),
+                        (SELECT COUNT(*) FROM videoversion WHERE media_type='episode')
+                 FROM episode e JOIN files f ON f.idFile=e.idFile",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(primary_filename, ep_file);
+        assert_eq!(play_count, 4);
+        assert_eq!(source_files, 0);
+        assert_eq!(versions, 1);
     }
 
     #[test]

@@ -723,6 +723,31 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_next_requires_current_item_and_distinguishes_seasons() {
+        let episode = |id: &str, season| JellyfinItem {
+            id: id.into(),
+            parent_index: Some(season),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let current = episode("current", 0);
+        let duplicate = episode("duplicate", 0);
+        let next_season = episode("next-season", 1);
+        assert!(
+            pick_adjacent_next(vec![current.clone(), duplicate.clone()], "missing").is_none()
+        );
+        assert!(
+            pick_adjacent_next(
+                vec![next_season.clone(), current.clone(), duplicate.clone()],
+                "current",
+            )
+            .is_none()
+        );
+        let next = pick_adjacent_next(vec![current, duplicate, next_season], "current").unwrap();
+        assert_eq!(next.id, "next-season");
+    }
+
+    #[test]
     fn adjacent_next_skips_only_the_current_slot() {
         let item = |id: &str, season: Option<i32>, episode: Option<i32>| JellyfinItem {
             id: id.into(),

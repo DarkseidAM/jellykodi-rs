@@ -629,6 +629,33 @@ mod tests {
     }
 
     #[test]
+    fn widget_uses_jellyfin_sort_title_tagline_and_normalized_provider_ids() {
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let mut movie: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "movie",
+            "Name": "The Movie",
+            "Type": "Movie",
+            "SortName": "Movie, The",
+            "Taglines": ["  ", "  A tagline  ", "Second tagline"],
+            "ProviderIds": {"IMDB": " 123 ", "Tmdb": " 456 ", "Tvdb": " ", "Other": 42}
+        }))
+        .unwrap();
+
+        let widget = to_widget(&client, &movie);
+        assert_eq!(widget.sort_title, "Movie, The");
+        assert_eq!(widget.tagline, "A tagline");
+        assert_eq!(widget.unique_ids.len(), 2);
+        assert_eq!(widget.unique_ids["imdb"], "tt123");
+        assert_eq!(widget.unique_ids["tmdb"], "456");
+
+        movie.sort_name = Some("   ".into());
+        movie.taglines = Some(vec![" ".into()]);
+        let widget = to_widget(&client, &movie);
+        assert_eq!(widget.sort_title, "The Movie");
+        assert!(widget.tagline.is_empty());
+    }
+
+    #[test]
     fn extract_stream_details_parses_video_and_audio() {
         let streams = vec![
             crate::jellyfin::types::MediaStream {

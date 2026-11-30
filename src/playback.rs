@@ -808,6 +808,92 @@ mod tests {
     }
 
     #[test]
+    fn automatic_choice_prefers_direct_stream_over_higher_tier_transcode() {
+        let direct = MediaSource {
+            id: "direct".into(),
+            supports_direct_stream: true,
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(1920),
+                height: Some(800),
+                video_range_type: Some("HDR10".into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let transcode = MediaSource {
+            id: "transcode".into(),
+            transcoding_url: Some("/video/transcode".into()),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                width: Some(3840),
+                height: Some(2160),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let sources = [transcode, direct];
+        let selected = pick_best_source(&sources).unwrap();
+        assert_eq!(selected.id, "direct");
+        assert_eq!(selected.resolution_tier(), 1080);
+        assert_eq!(selected.hdr_label(), "hdr10");
+    }
+
+    #[test]
+    fn provider_ids_keep_item_imdb_if_series_is_missing_or_inapplicable() {
+        let item = JellyfinItem {
+            provider_ids: Some(serde_json::json!({
+                "IMDb": " 000124 ",
+                "TVDB": " 789 ",
+                "TMDB": "  ",
+                "Other": 42
+            })),
+            ..Default::default()
+        };
+        let series = JellyfinItem {
+            provider_ids: Some(serde_json::json!({"IMDb": "tt999"})),
+            ..Default::default()
+        };
+        let expected = std::collections::HashMap::from([
+            ("imdb".into(), "tt000124".into()),
+            ("tvdb".into(), "789".into()),
+        ]);
+        assert_eq!(merged_provider_ids(Some(&item), None, true), expected);
+        assert_eq!(merged_provider_ids(Some(&item), Some(&series), false), expected);
+    }
+
+    #[test]
+    fn next_episode_preserves_special_number_and_only_advertises_present_series_art() {
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let series = JellyfinItem {
+            image_tags: Some(serde_json::Map::from_iter([("Logo".into(), "logo".into())])),
+            backdrop_image_tags: Some(vec!["backdrop".into()]),
+            ..Default::default()
+        };
+        let episode: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "ep-2", "Name": "Special", "Overview": "The second special",
+            "ParentIndexNumber": 0, "IndexNumber": 2, "SeriesId": "show",
+            "SeriesName": "Example Show", "PremiereDate": "2026-08-01T12:00:00Z",
+            "RunTimeTicks": 905_000_000, "CommunityRating": 8.5,
+            "UserData": {"PlayCount": 1}
+        }))
+        .unwrap();
+
+        let info = next_episode_info(&client, &episode, Some(&series));
+        assert_eq!(info.id, "ep-2");
+        assert_eq!(info.title, "Special");
+        assert_eq!(info.plot, "The second special");
+        assert_eq!(info.series_name, "Example Show");
+        assert_eq!((info.season, info.episode), (Some(0), Some(2)));
+        assert_eq!(info.premiered, "2026-08-01");
+        assert_eq!((info.runtime, info.play_count, info.rating), (90, 1, 8.5));
+        assert_eq!(info.show_fanart, client.image_url("show", "Backdrop", 1280));
+        assert_eq!(info.show_clearlogo, client.image_url("show", "Logo", 800));
+        assert!(info.show_poster.is_empty());
+        assert_eq!(info.thumb, client.image_url("ep-2", "Primary", 640));
+    }
+
+    #[test]
     fn episode_unique_ids_keep_episode_tvdb_and_series_imdb() {
         let episode = JellyfinItem {
             provider_ids: Some(serde_json::json!({"Imdb": "tt999", "Tvdb": "555", "Tmdb": "4"})),
