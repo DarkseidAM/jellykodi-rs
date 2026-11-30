@@ -283,7 +283,7 @@ async fn sync_pass(
     });
 
     // Page 0
-    let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await;
+    let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await?;
     if !first_items.is_empty() {
         tx.send(first_items)
             .await
@@ -308,7 +308,7 @@ async fn sync_pass(
                 let t0 = Instant::now();
                 let env = c.items_page(&inc, offset, page, &f).await?;
                 let fetch_ms = t0.elapsed().as_millis() as u64;
-                let items = attach_movie_versions(&c, filter_primary_versions(env.items)).await;
+                let items = attach_movie_versions(&c, filter_primary_versions(env.items)).await?;
                 Ok::<_, JellyError>((offset, items, fetch_ms))
             }
         })
@@ -353,7 +353,10 @@ async fn sync_pass(
 }
 
 /// Library queries hide alternate version items. Batch-pull MediaSources for items with >1 version.
-async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
+async fn attach_movie_versions(
+    client: &JellyfinClient,
+    mut items: Vec<JellyfinItem>,
+) -> Result<Vec<JellyfinItem>> {
     const BATCH: usize = 50;
     let ids: Vec<String> = items
         .iter()
@@ -365,25 +368,37 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
         .map(|it| it.id.clone())
         .collect();
     if ids.is_empty() {
-        return items;
+        return Ok(items);
     }
     let chunks: Vec<Vec<String>> = ids.chunks(BATCH).map(|c| c.to_vec()).collect();
     let fetched: Vec<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> = stream::iter(chunks)
         .map(|chunk| {
             let client = client.clone();
             async move {
-                match client.items_media_sources(&chunk).await {
-                    Ok(pairs) => pairs,
-                    Err(e) => {
-                        warn!("batch media sources ({} items) failed: {e}", chunk.len());
-                        Vec::new()
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    match client.items_media_sources(&chunk).await {
+                        Ok(pairs) => return Ok::<_, JellyError>(pairs),
+                        Err(e) if attempts < 3 => {
+                            warn!(
+                                attempt = attempts,
+                                n = chunk.len(),
+                                "transient error fetching batch media sources ({e}); retrying"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * u64::from(attempts),
+                            ))
+                            .await;
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
         })
         .buffer_unordered(4)
-        .collect()
-        .await;
+        .try_collect()
+        .await?;
     let by_id: std::collections::HashMap<String, Vec<crate::jellyfin::types::MediaSource>> =
         fetched.into_iter().flatten().collect();
     for item in &mut items {
@@ -393,7 +408,7 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
             item.media_sources = Some(sources.clone());
         }
     }
-    items
+    Ok(items)
 }
 
 /// Keep alternate movie files (stored as extra videoversions). Drop alternate

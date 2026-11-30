@@ -517,6 +517,7 @@ def run_service() -> None:
     pid_registered = False
     seen_library_gen = None
     seen_full_sync = None
+    seen_needs_restart = False
     _tick = 0
     try:
         while not monitor.abortRequested():
@@ -530,6 +531,7 @@ def run_service() -> None:
                 if st0 is not None:
                     seen_library_gen = int(st0.get("library_gen") or 0)
                     seen_full_sync = st0.get("last_full_sync")
+                    seen_needs_restart = bool(st0.get("needs_restart"))
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
             # The flag is keyed by the Kodi pid so a skin reload does not loop,
@@ -631,18 +633,27 @@ def run_service() -> None:
                 if st is not None:
                     cur_gen = int(st.get("library_gen") or 0)
                     cur_full = st.get("last_full_sync")
+                    cur_restart = bool(st.get("needs_restart"))
                     if seen_library_gen is None:
                         seen_library_gen = cur_gen
                         seen_full_sync = cur_full
-                    elif cur_gen != seen_library_gen or (cur_full and cur_full != seen_full_sync):
-                        is_full = bool(cur_full and cur_full != seen_full_sync)
-                        seen_library_gen = cur_gen
-                        seen_full_sync = cur_full
-                        _notify_kodi_library_updated(
-                            full_sync=is_full,
-                            items=int(st.get("library_items") or 0),
-                            needs_restart=bool(st.get("needs_restart")),
-                        )
+                        seen_needs_restart = cur_restart
+                    else:
+                        restart_flipped = cur_restart and not seen_needs_restart
+                        gen_changed = cur_gen != seen_library_gen
+                        full_changed = bool(cur_full and cur_full != seen_full_sync)
+                        if restart_flipped or gen_changed or full_changed:
+                            is_full = full_changed or restart_flipped
+                            seen_library_gen = cur_gen
+                            seen_full_sync = cur_full
+                            seen_needs_restart = cur_restart
+                            _notify_kodi_library_updated(
+                                full_sync=is_full,
+                                items=int(st.get("library_items") or 0),
+                                needs_restart=cur_restart,
+                            )
+                        elif not cur_restart:
+                            seen_needs_restart = False
             if monitor.waitForAbort(2.0):
                 break
     finally:
