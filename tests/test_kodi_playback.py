@@ -1,5 +1,6 @@
 """Unit tests for Kodi playback handoffs, with Kodi and the daemon stubbed."""
 
+import base64
 import importlib.util
 import json
 import re
@@ -102,11 +103,11 @@ class ResolvePlaybackTest(KodiTest):
         self.assertEqual(self.properties["jellykodi.media_source_id"], "hd")
         self.assertEqual(self.properties["jellykodi.version_tier"], "1080")
 
-        self.xbmc.executebuiltin.assert_called_once()
-        command = self.xbmc.executebuiltin.call_args.args[0]
-        match = re.fullmatch(r'NotifyAll\(plugin\.video\.jellykodi, upnext_data, \["([0-9a-f]+)"\]\)', command)
-        self.assertIsNotNone(match, command)
-        payload = json.loads(bytes.fromhex(match[1]))
+        self.xbmc.executebuiltin.assert_not_called()
+        self.xbmc.executeJSONRPC.assert_not_called()
+        blob = self.properties["jellykodi.upnext_payload"]
+        self.assertRegex(blob, r"^[0-9a-f]+$")
+        payload = json.loads(bytes.fromhex(blob))
         self.assertEqual(payload["play_info"], {
             "item_id": "next", "auto_resume": False, "force_transcode": False,
             "prefer_name": "1080p WEB-DL", "prefer_tier": 1080, "prefer_hdr": "",
@@ -118,6 +119,7 @@ class ResolvePlaybackTest(KodiTest):
         self.assertEqual(nxt["art"], {"tvshow.poster": "poster.jpg", "thumb": "episode.jpg"})
 
     def test_no_sticky_match_uses_best_source_without_prompt(self):
+        self.properties["jellykodi.upnext_payload"] = "deadbeef"
         self.argv[2] = "?auto_version=true&prefer_tier=720&resume=false"
         self.default.ADDON.getSetting.return_value = "false"
         self.play.update(stream_url=self.sources[1]["stream_url"], media_source_id="hd")
@@ -125,6 +127,7 @@ class ResolvePlaybackTest(KodiTest):
         self.gui.Dialog.assert_not_called()
         self.gui.ListItem.assert_called_once_with(path=self.sources[0]["stream_url"], offscreen=True)
         self.assertEqual(self.properties["jellykodi.version_hdr"], "dolbyvision")
+        self.assertNotIn("jellykodi.upnext_payload", self.properties)
         self.xbmc.executebuiltin.assert_not_called()
 
     def test_explicit_source_wins_over_sticky_preference(self):
@@ -178,6 +181,61 @@ class UpNextServiceTest(KodiTest):
         )
         self.assert_play_media("next/2&x", "Café 4K+HDR & DV", "2160", "dolbyvision")
 
+    def test_notification_accepts_base64_payload(self):
+        info = {"item_id": "next-b64", "prefer_name": "1080p",
+                "prefer_tier": 1080, "prefer_hdr": ""}
+        encoded = base64.b64encode(json.dumps(info).encode()).decode("ascii")
+        self.service.UpNextMonitor().onNotification(
+            "upnextprovider.SIGNAL", "Other.plugin.video.jellykodi_play_action", json.dumps([encoded])
+        )
+        self.assert_play_media("next-b64", "1080p", "1080", "")
+
+    def test_on_av_started_sends_upnext_jsonrpc_and_consumes_payload(self):
+        blob = json.dumps({"next_episode": {"episodeid": "ep2"}}).encode("utf-8").hex()
+        self.properties.update({
+            "jellykodi.item_id": "ep1",
+            "jellykodi.duration": "1241",
+            "jellykodi.upnext_payload": blob,
+        })
+        self.xbmc.executeJSONRPC.return_value = '{"id":1,"jsonrpc":"2.0","result":"OK"}'
+        self.service.notify_daemon = Mock()
+        player = self.service.UnifiedJellyPlayer()
+        player.isPlayingVideo = Mock(return_value=True)
+        player.getTime = Mock(return_value=0.0)
+        player.getPlayingFile = Mock(return_value="https://jellyfin.example/Videos/ep1/stream")
+
+        player.onAVStarted()
+
+        self.xbmc.executeJSONRPC.assert_called_once()
+        rpc = json.loads(self.xbmc.executeJSONRPC.call_args.args[0])
+        self.assertEqual(rpc, {
+            "jsonrpc": "2.0",
+            "method": "JSONRPC.NotifyAll",
+            "params": {
+                "sender": "plugin.video.jellykodi.SIGNAL",
+                "message": "upnext_data",
+                "data": [blob],
+            },
+            "id": 1,
+        })
+        self.assertNotIn("jellykodi.upnext_payload", self.properties)
+
+        # Second onAVStarted must not re-send a consumed payload.
+        player.onAVStarted()
+        self.xbmc.executeJSONRPC.assert_called_once()
+
+    def test_on_av_started_skips_mismatched_upnext_payload(self):
+        self.properties.update({
+            "jellykodi.item_id": "ep2",
+            "jellykodi.upnext_payload": "7b7d",
+        })
+        self.service.notify_daemon = Mock()
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "ep1"
+        player._notify_upnext()
+        self.xbmc.executeJSONRPC.assert_not_called()
+        self.assertEqual(self.properties["jellykodi.upnext_payload"], "7b7d")
+
     def test_unrelated_or_invalid_notification_never_starts_playback(self):
         sender = "upnextprovider.signal"
         action = "Other.plugin.video.jellykodi_play_action"
@@ -193,7 +251,7 @@ class UpNextServiceTest(KodiTest):
         props = {
             "jellykodi.item_id": "current", "jellykodi.series_id": "show",
             "jellykodi.version_name": "4K Remux", "jellykodi.version_tier": "2160",
-            "jellykodi.version_hdr": "dolbyvision",
+            "jellykodi.version_hdr": "dolbyvision", "jellykodi.upnext_payload": "7b7d",
         }
         self.service.notify_daemon = Mock()
         self.service._setting_on = Mock(return_value=True)
@@ -212,12 +270,20 @@ class UpNextServiceTest(KodiTest):
                 self.assertEqual(self.properties, {})
 
     def test_old_session_cleanup_preserves_new_episode_properties(self):
-        self.properties.update({"jellykodi.item_id": "next", "jellykodi.version_tier": "1080"})
+        self.properties.update({
+            "jellykodi.item_id": "next",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.upnext_payload": "7b7d",
+        })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
         player._clear_session()
         self.assertEqual(player.item_id, "")
-        self.assertEqual(self.properties, {"jellykodi.item_id": "next", "jellykodi.version_tier": "1080"})
+        self.assertEqual(self.properties, {
+            "jellykodi.item_id": "next",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.upnext_payload": "7b7d",
+        })
 
 
 class ContextIpcTest(KodiTest):
