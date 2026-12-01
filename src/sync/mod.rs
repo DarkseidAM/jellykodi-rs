@@ -189,11 +189,12 @@ async fn full_sync_inner(
     if !live_updated {
         state.needs_restart.store(true, Ordering::SeqCst);
     }
+    // The live Kodi DB was already updated; signal Kodi to refresh even if map rebuild fails.
+    state.bump_library_gen();
     map_result?;
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     *state.last_error.write().await = None;
-    state.bump_library_gen();
     info!(
         live_updated,
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
@@ -404,6 +405,9 @@ async fn attach_movie_versions(
                     Ok(pairs) => return Ok::<_, JellyError>(pairs),
                     Err(e) => e,
                 };
+                if is_transient_error(&batch_err) {
+                    return Err(batch_err);
+                }
                 if chunk.len() <= 1 {
                     if is_missing_item(&batch_err) {
                         warn!(id = %chunk[0], "multi-version item vanished during sync (404); skipping");
@@ -583,8 +587,9 @@ async fn delta_sync(
                 resp.items.len()
             );
             if !resp.items.is_empty() {
-                apply_kodisync(client, cfg, &resp.items).await?;
+                let applied = apply_kodisync(client, cfg, &resp.items).await;
                 state.bump_library_gen();
+                applied?;
                 let _ = widgets::refresh_all_widgets(client, state).await;
             }
             Ok(())
