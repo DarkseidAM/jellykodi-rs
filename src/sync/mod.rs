@@ -352,6 +352,31 @@ async fn sync_pass(
     Ok((conn, cache, written))
 }
 
+async fn fetch_media_sources_with_retry(
+    client: &JellyfinClient,
+    ids: &[String],
+) -> Result<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> {
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match client.items_media_sources(ids).await {
+            Ok(pairs) => return Ok(pairs),
+            Err(e) if is_transient_error(&e) && attempts < 3 => {
+                warn!(
+                    attempt = attempts,
+                    n = ids.len(),
+                    "transient error fetching media sources ({e}); retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    500 * u64::from(attempts),
+                ))
+                .await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Library queries hide alternate version items. Batch-pull MediaSources for items with >1 version.
 async fn attach_movie_versions(
     client: &JellyfinClient,
@@ -375,24 +400,9 @@ async fn attach_movie_versions(
         .map(|chunk| {
             let client = client.clone();
             async move {
-                let mut attempts = 0u32;
-                let batch_err = loop {
-                    attempts += 1;
-                    match client.items_media_sources(&chunk).await {
-                        Ok(pairs) => return Ok::<_, JellyError>(pairs),
-                        Err(e) if is_transient_error(&e) && attempts < 3 => {
-                            warn!(
-                                attempt = attempts,
-                                n = chunk.len(),
-                                "transient error fetching batch media sources ({e}); retrying"
-                            );
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                500 * u64::from(attempts),
-                            ))
-                            .await;
-                        }
-                        Err(e) => break e,
-                    }
+                let batch_err = match fetch_media_sources_with_retry(&client, &chunk).await {
+                    Ok(pairs) => return Ok::<_, JellyError>(pairs),
+                    Err(e) => e,
                 };
                 if chunk.len() <= 1 {
                     if is_missing_item(&batch_err) {
@@ -407,7 +417,7 @@ async fn attach_movie_versions(
                 );
                 let mut out = Vec::with_capacity(chunk.len());
                 for id in chunk {
-                    match client.items_media_sources(std::slice::from_ref(&id)).await {
+                    match fetch_media_sources_with_retry(&client, std::slice::from_ref(&id)).await {
                         Ok(pairs) => out.extend(pairs),
                         Err(e) if is_missing_item(&e) => {
                             warn!(id, "multi-version item vanished during sync (404); skipping");
