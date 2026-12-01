@@ -360,10 +360,10 @@ def _upnext_episode(obj: dict, episode_id: str = "") -> dict:
     }
 
 
-def _send_upnext(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> None:
+def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> str:
     nxt = play.get("next_episode") or {}
     if not isinstance(nxt, dict) or not nxt.get("id"):
-        return
+        return ""
     current = _upnext_episode(play, play.get("item_id") or "")
     current["runtime"] = int(play.get("duration_secs") or 0)
     payload = {
@@ -379,10 +379,10 @@ def _send_upnext(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> 
         },
     }
     try:
-        blob = json.dumps(payload).encode("utf-8").hex()
-        xbmc.executebuiltin(f'NotifyAll(plugin.video.jellykodi, upnext_data, ["{blob}"])')
+        return json.dumps(payload).encode("utf-8").hex()
     except Exception as exc:
-        xbmc.log(f"[jellykodi] up next notify failed: {exc}", xbmc.LOGWARNING)
+        xbmc.log(f"[jellykodi] up next payload build failed: {exc}", xbmc.LOGWARNING)
+        return ""
 
 
 def resolve_play(item_id: str) -> None:
@@ -583,6 +583,7 @@ def resolve_play(item_id: str) -> None:
     version_name = (chosen or {}).get("name") or ""
     version_tier = (chosen or {}).get("tier")
     version_hdr = (chosen or {}).get("hdr") or ""
+    upnext_blob = _upnext_payload_blob(play, version_name, version_tier, version_hdr)
     try:
         win = xbmcgui.Window(10000)
         win.setProperty("jellykodi.item_id", play.get("item_id") or item_id)
@@ -597,9 +598,12 @@ def resolve_play(item_id: str) -> None:
         win.setProperty("jellykodi.version_name", version_name)
         win.setProperty("jellykodi.version_tier", "" if version_tier is None else str(version_tier))
         win.setProperty("jellykodi.version_hdr", version_hdr)
+        if upnext_blob:
+            win.setProperty("jellykodi.upnext_payload", upnext_blob)
+        else:
+            win.clearProperty("jellykodi.upnext_payload")
     except Exception as exc:
         xbmc.log(f"[jellykodi] resolve_play window properties failed: {exc}", xbmc.LOGWARNING)
-    _send_upnext(play, version_name, version_tier, version_hdr)
 
     xbmcplugin.setResolvedUrl(HANDLE, True, li)
 

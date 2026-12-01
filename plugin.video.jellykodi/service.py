@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
@@ -200,6 +201,36 @@ def _play_next(item_id: str, series_id: str, name: str = "", tier: str = "", hdr
         xbmc.log(f"[jellykodi] play next skipped: {exc}", xbmc.LOGINFO)
 
 
+def _decode_upnext_payload(encoded: str) -> dict:
+    try:
+        raw = bytes.fromhex(encoded)
+    except ValueError:
+        raw = base64.b64decode(encoded, validate=True)
+    decoded = json.loads(raw.decode("utf-8"))
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _send_upnext_notification(blob: str) -> None:
+    if not blob:
+        return
+    try:
+        rpc = {
+            "jsonrpc": "2.0",
+            "method": "JSONRPC.NotifyAll",
+            "params": {
+                "sender": "plugin.video.jellykodi.SIGNAL",
+                "message": "upnext_data",
+                "data": [blob],
+            },
+            "id": 1,
+        }
+        resp = xbmc.executeJSONRPC(json.dumps(rpc))
+        level = xbmc.LOGWARNING if isinstance(resp, str) and '"error"' in resp else xbmc.LOGINFO
+        xbmc.log(f"[jellykodi] up next notify sent resp={resp}", level)
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] up next notify failed: {exc}", xbmc.LOGWARNING)
+
+
 class UpNextMonitor(xbmc.Monitor):
     def onNotification(self, sender, method, data):
         try:
@@ -211,7 +242,7 @@ class UpNextMonitor(xbmc.Monitor):
             data_json = json.loads(data) if data else []
             play_info = {}
             if isinstance(data_json, list) and data_json and isinstance(data_json[0], str):
-                play_info = json.loads(bytes.fromhex(data_json[0]).decode("utf-8"))
+                play_info = _decode_upnext_payload(data_json[0])
             item_id = play_info.get("item_id") or ""
             if not item_id:
                 return
@@ -305,6 +336,24 @@ class UnifiedJellyPlayer(xbmc.Player):
                         "duration": self.duration,
                     }
                 )
+                self._notify_upnext()
+
+    def _notify_upnext(self) -> None:
+        try:
+            win = xbmcgui.Window(10000)
+            if (
+                win.getProperty("jellykodi.item_id") != self.item_id
+                or win.getProperty("jellykodi.play_session_id") != self.play_session_id
+            ):
+                return
+            blob = win.getProperty("jellykodi.upnext_payload")
+            if not blob:
+                return
+            win.clearProperty("jellykodi.upnext_payload")
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] up next property read failed: {exc}", xbmc.LOGWARNING)
+            return
+        _send_upnext_notification(blob)
 
     def onPlayBackSeek(self, time: int, seek_offset: int) -> None:
         xbmc.log(f"[jellykodi] onPlayBackSeek time={time} seek_offset={seek_offset}", xbmc.LOGINFO)
@@ -465,13 +514,17 @@ class UnifiedJellyPlayer(xbmc.Player):
     def _clear_session(self) -> None:
         self.intro_skipped = False
         old_item_id = self.item_id
+        old_play_session_id = self.play_session_id
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
         self.duration = 0.0
         try:
             win = xbmcgui.Window(10000)
-            if win.getProperty("jellykodi.item_id") != old_item_id:
+            if (
+                win.getProperty("jellykodi.item_id") != old_item_id
+                or win.getProperty("jellykodi.play_session_id") != old_play_session_id
+            ):
                 return
             win.clearProperty("jellykodi.item_id")
             win.clearProperty("jellykodi.media_source_id")
@@ -485,6 +538,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.version_name")
             win.clearProperty("jellykodi.version_tier")
             win.clearProperty("jellykodi.version_hdr")
+            win.clearProperty("jellykodi.upnext_payload")
         except Exception:
             pass
 
