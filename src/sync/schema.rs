@@ -1354,11 +1354,18 @@ fn insert_alternate_file(
     Ok(())
 }
 
-pub fn set_movie_collection(conn: &Connection, movie_id: i64, set_id: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE movie SET idSet=?1 WHERE idMovie=?2",
-        params![set_id, movie_id],
-    )?;
+pub fn set_movie_collections(conn: &mut Connection, links: &[(i64, i64)]) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare("UPDATE movie SET idSet=?1 WHERE idMovie=?2")?;
+        for &(movie_id, set_id) in links {
+            stmt.execute(params![set_id, movie_id])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1473,20 +1480,144 @@ fn userdata(item: &JellyfinItem) -> (Option<i32>, Option<String>, i64) {
     }
 }
 
-pub fn swap_into_place(staging: &Path, target: &Path) -> Result<()> {
+/// Preserve a newer Kodi schema version row (e.g. MyVideos150) on `staging` before
+/// copying into an existing live target DB.
+fn sync_target_version_row(staging: &Path, target: &Path) -> Result<()> {
+    let dst = Connection::open_with_flags(target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    dst.busy_timeout(std::time::Duration::from_secs(15))?;
+    let row: std::result::Result<(i64, i64), rusqlite::Error> = dst.query_row(
+        "SELECT idVersion, iCompressCount FROM version LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    );
+    let (ver, comp) = match row {
+        Ok(pair) => pair,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table") =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if ver <= 149 {
+        return Ok(());
+    }
+    let mut src = Connection::open(staging)?;
+    let tx = src.transaction()?;
+    tx.execute("DELETE FROM version", [])?;
+    tx.execute(
+        "INSERT INTO version (idVersion, iCompressCount) VALUES (?1, ?2)",
+        params![ver, comp],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Copy `src_path` into `dst_path` via SQLite Online Backup with a hard wall-clock deadline.
+fn backup_sqlite(src_path: &Path, dst_path: &Path, timeout: std::time::Duration) -> Result<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    let deadline = std::time::Instant::now() + timeout;
+    let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut dst = Connection::open(dst_path)?;
+    dst.busy_timeout(std::time::Duration::from_secs(5))?;
+    let backup = Backup::new(&src, &mut dst)?;
+    loop {
+        match backup.step(500)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(crate::error::JellyError::Other(format!(
+                        "sqlite backup timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+            }
+            StepResult::Busy | StepResult::Locked => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(crate::error::JellyError::Other(format!(
+                        "sqlite backup lock timeout after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => {
+                return Err(crate::error::JellyError::Other(format!(
+                    "unexpected sqlite backup step result: {other:?}"
+                )));
+            }
+        }
+    }
+}
+
+/// Snapshot `target` through SQLite into a fresh temp file and atomically replace `bak`
+/// so any old `.bak` inode still held open by Kodi is never truncated in place.
+fn snapshot_to_backup(target: &Path, bak: &Path) -> Result<()> {
+    let tmp = target.with_extension("db.jellykodi.bak.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = backup_sqlite(target, &tmp, std::time::Duration::from_secs(15)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp, bak) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Some(parent) = bak.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Replace `target` with `staging`.
+///
+/// When `target` already exists, copies pages into the existing inode via SQLite's
+/// Online Backup API so a running Kodi process sees the new data immediately without
+/// keeping a stale file descriptor on `.bak`. Returns `Ok(true)` when updated live
+/// (or freshly created), or `Ok(false)` when it fell back to a file rename (Kodi
+/// needs a restart to reopen the new inode).
+pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Backup existing
     if target.exists() {
+        sync_target_version_row(staging, target)?;
         let bak = target.with_extension("db.jellykodi.bak");
-        let _ = std::fs::rename(target, &bak);
+        if let Err(e) = snapshot_to_backup(target, &bak) {
+            tracing::warn!(
+                "recovery backup of {} to {} failed ({e}); continuing with live update",
+                target.display(),
+                bak.display()
+            );
+        }
+        match backup_sqlite(staging, target, std::time::Duration::from_secs(20)) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(staging);
+                return Ok(true);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "in-place sqlite backup into {} failed ({e}); falling back to rename swap",
+                    target.display()
+                );
+                let _ = std::fs::rename(target, &bak);
+                std::fs::rename(staging, target)?;
+                let _ = std::fs::remove_file(format!("{}-wal", target.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", target.display()));
+                return Ok(false);
+            }
+        }
     }
     std::fs::rename(staging, target)?;
-    // Clean WAL/SHM leftovers for old file names
     let _ = std::fs::remove_file(format!("{}-wal", target.display()));
     let _ = std::fs::remove_file(format!("{}-shm", target.display()));
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Debug, Clone)]
@@ -2918,5 +3049,110 @@ mod tests {
         assert_eq!(episodes, 0);
         assert_eq!(files, 0);
         assert_eq!(versions, 0);
+    }
+
+    #[test]
+    fn swap_into_place_updates_live_reader_and_preserves_version_150() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        // Simulate Kodi 22 holding MyVideos150.db open with version=150 and an old movie.
+        let mut old_conn = open_fresh_db(&target).unwrap();
+        let mut old_cache = FkCache::init(&old_conn).unwrap();
+        old_conn
+            .execute("UPDATE version SET idVersion=150, iCompressCount=16", [])
+            .unwrap();
+        let old_movie = JellyfinItem {
+            id: "old".into(),
+            name: "Old Movie".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut old_conn, &mut old_cache, &client, &[old_movie], 0).unwrap();
+        finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+
+        let kodi_reader = Connection::open(&target).unwrap();
+        let before: String = kodi_reader
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, "Old Movie");
+
+        // Build staging DB (starts at version=149) with a new movie + collection link.
+        let mut stg_conn = open_fresh_db(&staging).unwrap();
+        let mut stg_cache = FkCache::init(&stg_conn).unwrap();
+        let new_movie = JellyfinItem {
+            id: "new".into(),
+            name: "New Movie".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        let boxset = JellyfinItem {
+            id: "set1".into(),
+            name: "My Collection".into(),
+            item_type: "BoxSet".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut stg_conn, &mut stg_cache, &client, &[new_movie, boxset], 0).unwrap();
+        let movie_id = stg_cache.movie_id("new").unwrap();
+        let (_, set_id) = stg_cache.boxset_pairs()[0];
+        set_movie_collections(&mut stg_conn, &[(movie_id, set_id)]).unwrap();
+        finalize_staging_db(&mut stg_conn).unwrap();
+        drop(stg_conn);
+
+        let live = swap_into_place(&staging, &target).unwrap();
+        assert!(live, "expected in-place online backup to succeed");
+        assert!(!staging.exists(), "staging file should be removed after backup");
+        assert!(target.with_extension("db.jellykodi.bak").exists());
+
+        // Existing open Kodi reader must immediately see the new movie, collection, and version=150.
+        let (after, linked_set): (String, i64) = kodi_reader
+            .query_row("SELECT c00, idSet FROM movie LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(after, "New Movie");
+        assert_eq!(linked_set, set_id);
+        let (ver, comp): (i64, i64) = kodi_reader
+            .query_row("SELECT idVersion, iCompressCount FROM version LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((ver, comp), (150, 16));
+
+        // A second swap must replace `.bak` atomically without truncating an old `.bak` inode
+        // that Kodi could still hold open after an earlier rename fallback.
+        let bak_path = target.with_extension("db.jellykodi.bak");
+        let old_bak_reader = Connection::open(&bak_path).unwrap();
+        let old_bak_movie: String = old_bak_reader
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_bak_movie, "Old Movie");
+
+        let staging2 = temp.path().join("staging2.db");
+        let mut stg2 = open_fresh_db(&staging2).unwrap();
+        let mut stg2_cache = FkCache::init(&stg2).unwrap();
+        let third_movie = JellyfinItem {
+            id: "third".into(),
+            name: "Third Movie".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut stg2, &mut stg2_cache, &client, &[third_movie], 0).unwrap();
+        finalize_staging_db(&mut stg2).unwrap();
+        drop(stg2);
+
+        assert!(swap_into_place(&staging2, &target).unwrap());
+        // Old open handle to previous `.bak` inode must remain intact (not truncated).
+        let still_old_bak: String = old_bak_reader
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_old_bak, "Old Movie");
+        // New `.bak` path on disk holds the previous live DB ("New Movie").
+        let new_bak_movie: String = Connection::open(&bak_path)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(new_bak_movie, "New Movie");
     }
 }

@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Notify, RwLock};
 
@@ -18,12 +18,17 @@ pub struct StatusSnapshot {
     pub last_error: Option<String>,
     pub last_full_sync: Option<String>,
     pub library_items: u64,
+    pub library_gen: u64,
+    pub needs_restart: bool,
 }
 
 pub struct AppState {
     pub online: AtomicBool,
     pub playing: AtomicBool,
     pub syncing: AtomicBool,
+    pub needs_restart: AtomicBool,
+    pub kodi_pid: AtomicU64,
+    pub library_gen: AtomicU64,
     pub last_error: RwLock<Option<String>>,
     pub last_full_sync: RwLock<Option<String>>,
     pub library_items: RwLock<u64>,
@@ -40,6 +45,9 @@ impl AppState {
             online: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             syncing: AtomicBool::new(false),
+            needs_restart: AtomicBool::new(false),
+            kodi_pid: AtomicU64::new(0),
+            library_gen: AtomicU64::new(0),
             last_error: RwLock::new(None),
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
@@ -48,6 +56,22 @@ impl AppState {
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
         })
+    }
+
+    pub fn bump_library_gen(&self) {
+        self.library_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Record the running Kodi PID. Only clears `needs_restart` when a *new* Kodi
+    /// process connects (so skin reloads in the same PID keep the restart flag).
+    pub fn register_kodi_pid(&self, pid: u64) {
+        if pid == 0 {
+            return;
+        }
+        let prev = self.kodi_pid.swap(pid, Ordering::SeqCst);
+        if prev != 0 && prev != pid {
+            self.needs_restart.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn set_online(&self, v: bool) {
@@ -73,6 +97,8 @@ impl AppState {
             last_error: self.last_error.read().await.clone(),
             last_full_sync: self.last_full_sync.read().await.clone(),
             library_items: *self.library_items.read().await,
+            library_gen: self.library_gen.load(Ordering::SeqCst),
+            needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }
 
@@ -163,5 +189,20 @@ mod tests {
         let map = state.widgets.read().await;
         let cw = map.get("continue_watching").unwrap().as_array().unwrap();
         assert_eq!(cw.len(), 0);
+    }
+
+    #[test]
+    fn needs_restart_clears_only_on_new_kodi_pid() {
+        let state = AppState::new();
+        state.register_kodi_pid(100);
+        state.needs_restart.store(true, Ordering::SeqCst);
+
+        // Skin reload in the same Kodi PID keeps needs_restart set.
+        state.register_kodi_pid(100);
+        assert!(state.needs_restart.load(Ordering::SeqCst));
+
+        // Actual Kodi restart (new PID) clears needs_restart.
+        state.register_kodi_pid(200);
+        assert!(!state.needs_restart.load(Ordering::SeqCst));
     }
 }

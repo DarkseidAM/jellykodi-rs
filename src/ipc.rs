@@ -87,6 +87,12 @@ async fn dispatch(
     if let Some(raw) = line.strip_prefix("EVENT ") {
         return handle_event(raw, client, state).await;
     }
+    if let Some(pid_str) = line.strip_prefix("HELLO ") {
+        if let Ok(pid) = pid_str.trim().parse::<u64>() {
+            state.register_kodi_pid(pid);
+        }
+        return Ok(json!({"ok": true}));
+    }
     if line == "STATUS" {
         let snap = state.status_snapshot().await;
         return Ok(json!({
@@ -95,6 +101,8 @@ async fn dispatch(
             "last_error": snap.last_error,
             "last_full_sync": snap.last_full_sync,
             "library_items": snap.library_items,
+            "library_gen": snap.library_gen,
+            "needs_restart": snap.needs_restart,
             "server": client.base_url(),
             "jellyfin_api": "12.x",
         }));

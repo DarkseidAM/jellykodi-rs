@@ -20,8 +20,9 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-/// Full metadata for roots (movies/series/boxsets) including MediaSources so multi-versions are populated.
-const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
+/// Full metadata for roots (movies/series/boxsets). Multi-version MediaSources are
+/// fetched in batched chunks by `attach_movie_versions` so every page avoids duplicating MediaStreams.
+const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
 
 /// Full metadata for movies / series / boxsets (People joins are expensive on episodes).
 const SYNC_FIELDS_FULL: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
@@ -162,7 +163,7 @@ async fn full_sync_inner(
     })
     .await?;
 
-    link_boxset_membership(client, &mut conn, &cache).await?;
+    link_boxset_membership(client, &mut conn, &cache, concurrency).await?;
     let map_rows = {
         let mut cache = cache;
         cache.take_map()
@@ -172,12 +173,30 @@ async fn full_sync_inner(
     drop(conn);
 
     let target = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
-    swap_into_place(&staging, &target)?;
-    MapDb::rebuild_from_pass(&cfg.map_db_path, total_seen, &map_rows)?;
+    let staging_swap = staging.clone();
+    let target_swap = target.clone();
+    let map_path = cfg.map_db_path.clone();
+    let (live_updated, map_result) =
+        tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
+            let live = swap_into_place(&staging_swap, &target_swap)?;
+            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows);
+            Ok((live, map_result))
+        })
+        .await
+        .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
+    // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
+    if !live_updated {
+        state.needs_restart.store(true, Ordering::SeqCst);
+    }
+    // The live Kodi DB was already updated; signal Kodi to refresh even if map rebuild fails.
+    state.bump_library_gen();
+    map_result?;
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     *state.last_error.write().await = None;
     info!(
+        live_updated,
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
         target.display()
     );
@@ -265,7 +284,7 @@ async fn sync_pass(
     });
 
     // Page 0
-    let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await;
+    let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await?;
     if !first_items.is_empty() {
         tx.send(first_items)
             .await
@@ -290,7 +309,7 @@ async fn sync_pass(
                 let t0 = Instant::now();
                 let env = c.items_page(&inc, offset, page, &f).await?;
                 let fetch_ms = t0.elapsed().as_millis() as u64;
-                let items = attach_movie_versions(&c, filter_primary_versions(env.items)).await;
+                let items = attach_movie_versions(&c, filter_primary_versions(env.items)).await?;
                 Ok::<_, JellyError>((offset, items, fetch_ms))
             }
         })
@@ -334,8 +353,37 @@ async fn sync_pass(
     Ok((conn, cache, written))
 }
 
-/// Library queries hide alternate version items. Pull every source onto the primary movie.
-async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
+async fn fetch_media_sources_with_retry(
+    client: &JellyfinClient,
+    ids: &[String],
+) -> Result<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> {
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        match client.items_media_sources(ids).await {
+            Ok(pairs) => return Ok(pairs),
+            Err(e) if is_transient_error(&e) && attempts < 3 => {
+                warn!(
+                    attempt = attempts,
+                    n = ids.len(),
+                    "transient error fetching media sources ({e}); retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    500 * u64::from(attempts),
+                ))
+                .await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Library queries hide alternate version items. Batch-pull MediaSources for items with >1 version.
+async fn attach_movie_versions(
+    client: &JellyfinClient,
+    mut items: Vec<JellyfinItem>,
+) -> Result<Vec<JellyfinItem>> {
+    const BATCH: usize = 50;
     let ids: Vec<String> = items
         .iter()
         .filter(|it| {
@@ -346,26 +394,49 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
         .map(|it| it.id.clone())
         .collect();
     if ids.is_empty() {
-        return items;
+        return Ok(items);
     }
-    let fetched: Vec<(String, Vec<crate::jellyfin::types::MediaSource>)> = stream::iter(ids)
-        .map(|id| {
+    let chunks: Vec<Vec<String>> = ids.chunks(BATCH).map(|c| c.to_vec()).collect();
+    let fetched: Vec<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> = stream::iter(chunks)
+        .map(|chunk| {
             let client = client.clone();
             async move {
-                match client.item_media_sources(&id).await {
-                    Ok(sources) => (id, sources),
-                    Err(e) => {
-                        warn!("media sources for {id} failed: {e}");
-                        (id, Vec::new())
+                let batch_err = match fetch_media_sources_with_retry(&client, &chunk).await {
+                    Ok(pairs) => return Ok::<_, JellyError>(pairs),
+                    Err(e) => e,
+                };
+                if is_transient_error(&batch_err) {
+                    return Err(batch_err);
+                }
+                if chunk.len() <= 1 {
+                    if is_missing_item(&batch_err) {
+                        warn!(id = %chunk[0], "multi-version item vanished during sync (404); skipping");
+                        return Ok(Vec::new());
+                    }
+                    return Err(batch_err);
+                }
+                warn!(
+                    n = chunk.len(),
+                    "batch media sources failed ({batch_err}); isolating per-item"
+                );
+                let mut out = Vec::with_capacity(chunk.len());
+                for id in chunk {
+                    match fetch_media_sources_with_retry(&client, std::slice::from_ref(&id)).await {
+                        Ok(pairs) => out.extend(pairs),
+                        Err(e) if is_missing_item(&e) => {
+                            warn!(id, "multi-version item vanished during sync (404); skipping");
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
+                Ok(out)
             }
         })
-        .buffer_unordered(8)
-        .collect()
-        .await;
+        .buffer_unordered(4)
+        .try_collect()
+        .await?;
     let by_id: std::collections::HashMap<String, Vec<crate::jellyfin::types::MediaSource>> =
-        fetched.into_iter().collect();
+        fetched.into_iter().flatten().collect();
     for item in &mut items {
         if let Some(sources) = by_id.get(&item.id)
             && sources.len() > 1
@@ -373,7 +444,7 @@ async fn attach_movie_versions(client: &JellyfinClient, mut items: Vec<JellyfinI
             item.media_sources = Some(sources.clone());
         }
     }
-    items
+    Ok(items)
 }
 
 /// Keep alternate movie files (stored as extra videoversions). Drop alternate
@@ -386,6 +457,16 @@ fn alternate_primary_id(item: &JellyfinItem) -> Option<&str> {
 
 fn is_missing_item(err: &JellyError) -> bool {
     matches!(err, JellyError::Api(msg) if msg.starts_with("404"))
+}
+
+fn is_transient_error(err: &JellyError) -> bool {
+    match err {
+        JellyError::Http(_) | JellyError::Offline => true,
+        JellyError::Api(msg) => {
+            msg.starts_with('5') || msg.starts_with("429") || msg.starts_with("408")
+        }
+        _ => false,
+    }
 }
 
 fn filter_primary_versions(items: Vec<JellyfinItem>) -> Vec<JellyfinItem> {
@@ -402,18 +483,78 @@ async fn link_boxset_membership(
     client: &JellyfinClient,
     conn: &mut rusqlite::Connection,
     cache: &FkCache,
+    concurrency: usize,
 ) -> Result<()> {
-    use crate::sync::schema::set_movie_collection;
-    for (boxset_id, set_id) in cache.boxset_pairs() {
-        let page = client
-            .items_by_parent(&boxset_id, "Movie", 300, "Name")
-            .await?;
-        for movie in page.items {
-            if let Some(movie_id) = cache.movie_id(&movie.id) {
-                set_movie_collection(conn, movie_id, set_id)?;
+    let pairs = cache.boxset_pairs();
+    let total = pairs.len();
+    if total == 0 {
+        return Ok(());
+    }
+    let t0 = Instant::now();
+    // BoxSet child queries are tiny (~2 KB flat ParentId lookups); parallelize safely.
+    let workers = if concurrency <= 1 {
+        1
+    } else {
+        (concurrency * 2).clamp(6, 12)
+    };
+    info!(total, workers, "sync pass begin pass=\"collections\"");
+    let mut done = 0usize;
+    let mut links: Vec<(i64, i64)> = Vec::new();
+    let mut s = stream::iter(pairs)
+        .map(|(boxset_id, set_id)| {
+            let client = client.clone();
+            async move {
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    match client.boxset_movie_ids(&boxset_id).await {
+                        Ok(ids) => return Ok::<_, JellyError>((set_id, ids)),
+                        Err(e) if is_missing_item(&e) => {
+                            warn!(boxset_id, "boxset vanished during sync (404); skipping");
+                            return Ok((set_id, Vec::new()));
+                        }
+                        Err(e) if is_transient_error(&e) && attempts < 3 => {
+                            warn!(
+                                attempt = attempts,
+                                boxset_id,
+                                "transient error fetching boxset children ({e}); retrying"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * u64::from(attempts),
+                            ))
+                            .await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        })
+        .buffer_unordered(workers);
+    while let Some(res) = s.next().await {
+        let (set_id, movie_ids) = res?;
+        done += 1;
+        for jf_id in movie_ids {
+            if let Some(movie_id) = cache.movie_id(&jf_id) {
+                links.push((movie_id, set_id));
             }
         }
+        if done.is_multiple_of(200) || done == total {
+            info!(
+                done,
+                total,
+                linked = links.len(),
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                "collections progress"
+            );
+        }
     }
+    schema::set_movie_collections(conn, &links)?;
+    info!(
+        sets = total,
+        linked = links.len(),
+        pass_ms = t0.elapsed().as_millis() as u64,
+        "sync pass complete pass=\"collections\""
+    );
     Ok(())
 }
 
@@ -446,7 +587,9 @@ async fn delta_sync(
                 resp.items.len()
             );
             if !resp.items.is_empty() {
-                apply_kodisync(client, cfg, &resp.items).await?;
+                let applied = apply_kodisync(client, cfg, &resp.items).await;
+                state.bump_library_gen();
+                applied?;
                 let _ = widgets::refresh_all_widgets(client, state).await;
             }
             Ok(())
@@ -616,5 +759,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(alternate_primary_id(&primary), None);
+    }
+
+    #[test]
+    fn transient_error_classifies_retryable_statuses_only() {
+        assert!(is_transient_error(&JellyError::Offline));
+        assert!(is_transient_error(&JellyError::Api("503 Service Unavailable".into())));
+        assert!(is_transient_error(&JellyError::Api("429 Too Many Requests".into())));
+        assert!(is_transient_error(&JellyError::Api("408 Request Timeout".into())));
+        assert!(!is_transient_error(&JellyError::Api("404 Not Found".into())));
+        assert!(!is_transient_error(&JellyError::Api("400 Bad Request".into())));
+        assert!(!is_transient_error(&JellyError::Other("parse failure".into())));
     }
 }
