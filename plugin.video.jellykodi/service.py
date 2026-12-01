@@ -341,7 +341,10 @@ class UnifiedJellyPlayer(xbmc.Player):
     def _notify_upnext(self) -> None:
         try:
             win = xbmcgui.Window(10000)
-            if win.getProperty("jellykodi.item_id") != self.item_id:
+            if (
+                win.getProperty("jellykodi.item_id") != self.item_id
+                or win.getProperty("jellykodi.play_session_id") != self.play_session_id
+            ):
                 return
             blob = win.getProperty("jellykodi.upnext_payload")
             if not blob:
@@ -511,13 +514,17 @@ class UnifiedJellyPlayer(xbmc.Player):
     def _clear_session(self) -> None:
         self.intro_skipped = False
         old_item_id = self.item_id
+        old_play_session_id = self.play_session_id
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
         self.duration = 0.0
         try:
             win = xbmcgui.Window(10000)
-            if win.getProperty("jellykodi.item_id") != old_item_id:
+            if (
+                win.getProperty("jellykodi.item_id") != old_item_id
+                or win.getProperty("jellykodi.play_session_id") != old_play_session_id
+            ):
                 return
             win.clearProperty("jellykodi.item_id")
             win.clearProperty("jellykodi.media_source_id")

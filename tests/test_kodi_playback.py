@@ -227,11 +227,19 @@ class UpNextServiceTest(KodiTest):
     def test_on_av_started_skips_mismatched_upnext_payload(self):
         self.properties.update({
             "jellykodi.item_id": "ep2",
+            "jellykodi.play_session_id": "sess2",
             "jellykodi.upnext_payload": "7b7d",
         })
         self.service.notify_daemon = Mock()
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "ep1"
+        player.play_session_id = "sess1"
+        player._notify_upnext()
+        self.xbmc.executeJSONRPC.assert_not_called()
+        self.assertEqual(self.properties["jellykodi.upnext_payload"], "7b7d")
+
+        # Same item restarted with a newer play session must not be consumed by the old session.
+        player.item_id = "ep2"
         player._notify_upnext()
         self.xbmc.executeJSONRPC.assert_not_called()
         self.assertEqual(self.properties["jellykodi.upnext_payload"], "7b7d")
@@ -272,16 +280,37 @@ class UpNextServiceTest(KodiTest):
     def test_old_session_cleanup_preserves_new_episode_properties(self):
         self.properties.update({
             "jellykodi.item_id": "next",
+            "jellykodi.play_session_id": "sess-next",
             "jellykodi.version_tier": "1080",
             "jellykodi.upnext_payload": "7b7d",
         })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
+        player.play_session_id = "sess-current"
         player._clear_session()
         self.assertEqual(player.item_id, "")
         self.assertEqual(self.properties, {
             "jellykodi.item_id": "next",
+            "jellykodi.play_session_id": "sess-next",
             "jellykodi.version_tier": "1080",
+            "jellykodi.upnext_payload": "7b7d",
+        })
+
+    def test_old_session_cleanup_preserves_restarted_same_item_session(self):
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.play_session_id": "sess-new",
+            "jellykodi.upnext_payload": "7b7d",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.play_session_id = "sess-old"
+        player._clear_session()
+        self.assertEqual(player.item_id, "")
+        self.assertEqual(player.play_session_id, "")
+        self.assertEqual(self.properties, {
+            "jellykodi.item_id": "current",
+            "jellykodi.play_session_id": "sess-new",
             "jellykodi.upnext_payload": "7b7d",
         })
 
