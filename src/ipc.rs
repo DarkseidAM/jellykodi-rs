@@ -202,7 +202,7 @@ async fn handle_event(
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
                 tokio::spawn(async move {
-                    s.bump_item_userdata_gen(&iid).await;
+                    s.begin_local_userdata(&iid).await;
                     let stopped_ok = match c
                         .reporting_stopped(&iid, &msid, &psid, position_ticks, duration_ticks)
                         .await
@@ -221,43 +221,58 @@ async fn handle_event(
                     } else {
                         None
                     };
-                    if let Some(paths) = s.library_paths.read().await.clone() {
-                        let iid_db = iid.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let videos = match crate::sync::find_or_create_myvideos_path(
-                                &paths.kodi_db_dir,
-                            ) {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    warn!("myvideos path: {e}");
-                                    return;
+                    let needs_delta_retry = stopped_ok && fetched_item.is_none();
+                    {
+                        let _guard = s.userdata_lock.lock().await;
+                        if let Some(paths) = s.library_paths.read().await.clone() {
+                            let iid_db = iid.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let videos = match crate::sync::find_or_create_myvideos_path(
+                                    &paths.kodi_db_dir,
+                                ) {
+                                    Ok(p) => p,
+                                    Err(e) => {
+                                        warn!("myvideos path: {e}");
+                                        return;
+                                    }
+                                };
+                                let res = if let Some(ref item) = fetched_item
+                                    && item.user_data.is_some()
+                                {
+                                    crate::sync::schema::apply_item_userdata(
+                                        &videos,
+                                        &paths.map_db_path,
+                                        &iid_db,
+                                        item,
+                                    )
+                                } else if stopped_ok {
+                                    crate::sync::schema::apply_playback_without_increment(
+                                        &videos,
+                                        &paths.map_db_path,
+                                        &iid_db,
+                                        pos,
+                                        duration,
+                                    )
+                                } else {
+                                    crate::sync::schema::apply_playback(
+                                        &videos,
+                                        &paths.map_db_path,
+                                        &iid_db,
+                                        pos,
+                                        duration,
+                                    )
+                                };
+                                if let Err(e) = res {
+                                    warn!("local playback update failed: {e}");
                                 }
-                            };
-                            let res = if let Some(ref item) = fetched_item
-                                && item.user_data.is_some()
-                            {
-                                crate::sync::schema::apply_item_userdata(
-                                    &videos,
-                                    &paths.map_db_path,
-                                    &iid_db,
-                                    item,
-                                )
-                            } else {
-                                crate::sync::schema::apply_playback(
-                                    &videos,
-                                    &paths.map_db_path,
-                                    &iid_db,
-                                    pos,
-                                    duration,
-                                )
-                            };
-                            if let Err(e) = res {
-                                warn!("local playback update failed: {e}");
-                            }
-                        })
-                        .await;
+                            })
+                            .await;
+                        }
+                        s.end_local_userdata(&iid).await;
                     }
-                    s.bump_item_userdata_gen(&iid).await;
+                    if needs_delta_retry {
+                        s.delta_notify.notify_one();
+                    }
                     let _ = widgets::refresh_all_widgets(&c, &s).await;
                 });
             }

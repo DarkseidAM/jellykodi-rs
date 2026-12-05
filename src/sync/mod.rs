@@ -674,7 +674,10 @@ async fn apply_kodisync(
                         let pid_gen = state.item_userdata_gen(pid).await;
                         match client.get_item(pid).await {
                             Ok(primary) => {
-                                if state.item_userdata_gen(pid).await != pid_gen {
+                                let _guard = state.userdata_lock.lock().await;
+                                if state.is_local_userdata_in_flight(pid).await
+                                    || state.item_userdata_gen(pid).await != pid_gen
+                                {
                                     return Err(JellyError::Other(format!(
                                         "delta primary {pid} userdata superseded by local playback"
                                     )));
@@ -702,21 +705,26 @@ async fn apply_kodisync(
                     }
                     continue;
                 }
-                if state.item_userdata_gen(id).await != item_gen {
-                    return Err(JellyError::Other(format!(
-                        "delta item {id} userdata superseded by local playback"
-                    )));
+                {
+                    let _guard = state.userdata_lock.lock().await;
+                    if state.is_local_userdata_in_flight(id).await
+                        || state.item_userdata_gen(id).await != item_gen
+                    {
+                        return Err(JellyError::Other(format!(
+                            "delta item {id} userdata superseded by local playback"
+                        )));
+                    }
+                    let videos_pb = videos.clone();
+                    let map_pb = map_path.clone();
+                    let id_owned = id.to_string();
+                    let item_pb = item.clone();
+                    tokio::task::spawn_blocking(move || {
+                        apply_item_userdata(&videos_pb, &map_pb, &id_owned, &item_pb)
+                    })
+                    .await
+                    .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
                 }
-                let videos_pb = videos.clone();
-                let map_pb = map_path.clone();
-                let id_owned = id.to_string();
-                let item_pb = item.clone();
                 let known = MapDb::lookup(&map_path, id).unwrap_or(None).is_some();
-                tokio::task::spawn_blocking(move || {
-                    apply_item_userdata(&videos_pb, &map_pb, &id_owned, &item_pb)
-                })
-                .await
-                .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
                 if known && matches!(item.item_type.as_str(), "Movie" | "Episode") && !rebuilt.contains(id) {
                     let videos_v = videos.clone();
                     let map_v = map_path.clone();
@@ -742,7 +750,10 @@ async fn apply_kodisync(
                                 let sib_gen = state.item_userdata_gen(mapped_sib).await;
                                 match client.get_item(mapped_sib).await {
                                     Ok(primary) => {
-                                        if state.item_userdata_gen(mapped_sib).await != sib_gen
+                                        let _guard = state.userdata_lock.lock().await;
+                                        if state.is_local_userdata_in_flight(mapped_sib).await
+                                            || state.item_userdata_gen(mapped_sib).await != sib_gen
+                                            || state.is_local_userdata_in_flight(id).await
                                             || state.item_userdata_gen(id).await != item_gen
                                         {
                                             return Err(JellyError::Other(format!(
@@ -785,6 +796,15 @@ async fn apply_kodisync(
                                     }
                                 }
                             } else {
+                                let _guard = state.userdata_lock.lock().await;
+                                if state.is_local_userdata_in_flight(mapped_sib).await
+                                    || state.is_local_userdata_in_flight(id).await
+                                    || state.item_userdata_gen(id).await != item_gen
+                                {
+                                    return Err(JellyError::Other(format!(
+                                        "delta sibling {mapped_sib} userdata superseded by local playback"
+                                    )));
+                                }
                                 let videos_pb = videos.clone();
                                 let map_pb = map_path.clone();
                                 let sib_id = mapped_sib.clone();

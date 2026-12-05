@@ -38,6 +38,8 @@ pub struct AppState {
     pub delta_notify: Notify,
     pub library_paths: RwLock<Option<LibraryPaths>>,
     pub item_userdata_gen: RwLock<HashMap<String, u64>>,
+    pub in_flight_userdata: RwLock<HashMap<String, usize>>,
+    pub userdata_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -57,7 +59,45 @@ impl AppState {
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
             item_userdata_gen: RwLock::new(HashMap::new()),
+            in_flight_userdata: RwLock::new(HashMap::new()),
+            userdata_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub async fn begin_local_userdata(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        {
+            let mut in_flight = self.in_flight_userdata.write().await;
+            *in_flight.entry(item_id.to_string()).or_insert(0) += 1;
+        }
+        self.bump_item_userdata_gen(item_id).await;
+    }
+
+    pub async fn end_local_userdata(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        self.bump_item_userdata_gen(item_id).await;
+        let mut in_flight = self.in_flight_userdata.write().await;
+        if let Some(cnt) = in_flight.get_mut(item_id) {
+            if *cnt <= 1 {
+                in_flight.remove(item_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    pub async fn is_local_userdata_in_flight(&self, item_id: &str) -> bool {
+        self.in_flight_userdata
+            .read()
+            .await
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     pub async fn item_userdata_gen(&self, item_id: &str) -> u64 {
@@ -224,5 +264,20 @@ mod tests {
         // Actual Kodi restart (new PID) clears needs_restart.
         state.register_kodi_pid(200);
         assert!(!state.needs_restart.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn local_userdata_coordination_tracks_in_flight_and_completed_mutations() {
+        let state = AppState::new();
+        let gen0 = state.item_userdata_gen("ep1").await;
+        assert!(!state.is_local_userdata_in_flight("ep1").await);
+
+        state.begin_local_userdata("ep1").await;
+        assert!(state.is_local_userdata_in_flight("ep1").await);
+        assert_ne!(state.item_userdata_gen("ep1").await, gen0);
+
+        state.end_local_userdata("ep1").await;
+        assert!(!state.is_local_userdata_in_flight("ep1").await);
+        assert_ne!(state.item_userdata_gen("ep1").await, gen0);
     }
 }

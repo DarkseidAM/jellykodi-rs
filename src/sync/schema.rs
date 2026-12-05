@@ -1932,6 +1932,27 @@ pub fn apply_playback(
     pos_secs: f64,
     duration_secs: f64,
 ) -> Result<()> {
+    apply_playback_inner(videos, map_path, jellyfin_id, pos_secs, duration_secs, true)
+}
+
+pub fn apply_playback_without_increment(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    pos_secs: f64,
+    duration_secs: f64,
+) -> Result<()> {
+    apply_playback_inner(videos, map_path, jellyfin_id, pos_secs, duration_secs, false)
+}
+
+fn apply_playback_inner(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    pos_secs: f64,
+    duration_secs: f64,
+    allow_increment: bool,
+) -> Result<()> {
     let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
         return Ok(());
     };
@@ -1943,10 +1964,12 @@ pub fn apply_playback(
     let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
     if played {
-        tx.execute(
-            "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1",
-            params![row.file_id],
-        )?;
+        let sql = if allow_increment {
+            "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1"
+        } else {
+            "UPDATE files SET playCount = COALESCE(NULLIF(playCount,0),1), lastPlayed = datetime('now') WHERE idFile=?1"
+        };
+        tx.execute(sql, params![row.file_id])?;
         tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
             params![row.file_id],
@@ -3367,5 +3390,32 @@ mod tests {
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(play_count, Some(1), "replayed delta must not double-count");
+
+        // Post-report IPC fallback (when get_item failed after reporting_stopped) must not increment to 2.
+        apply_playback_without_increment(&videos, &map_path, "m1", 950.0, 1000.0).unwrap();
+        let play_count_after_ipc: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count_after_ipc, Some(1));
+
+        // Intentional unwatch from Jellyfin clears playCount and bookmark when no local mutation intervened.
+        let unwatched = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(0),
+                played: false,
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        apply_item_userdata(&videos, &map_path, "m1", &unwatched).unwrap();
+        let play_count_unwatched: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count_unwatched, None);
     }
 }
