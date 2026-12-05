@@ -54,13 +54,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         .or_else(|| MapDb::get_meta(&cfg.map_db_path, "last_full_sync").ok().flatten())
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     if !map_empty {
-        if MapDb::get_meta(&cfg.map_db_path, "sibling_map_v")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("1")
-            && let Err(e) = backfill_sibling_map(&client, &cfg.map_db_path).await
-        {
+        if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
             warn!("startup sibling_map backfill failed: {e}");
         }
         let now = Utc::now().to_rfc3339();
@@ -91,6 +85,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
+                if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
+                    warn!("delta sibling_map backfill failed: {e}");
+                }
                 let now = Utc::now().to_rfc3339();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
                     warn!("delta sync failed: {e}");
@@ -103,6 +100,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             _ = tokio::time::sleep(poll) => {
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
+                }
+                if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
+                    warn!("poll sibling_map backfill failed: {e}");
                 }
                 let now = Utc::now().to_rfc3339();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
@@ -211,7 +211,8 @@ async fn full_sync_inner(
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
             let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map)
-                .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows));
+                .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
+                .and_then(|()| MapDb::set_meta(&map_path, "sibling_map_v", "1"));
             Ok((live, map_result))
         })
         .await
@@ -985,6 +986,24 @@ where
         }
     }
     Ok(())
+}
+
+pub async fn ensure_sibling_map_backfilled(
+    client: &JellyfinClient,
+    map_path: &std::path::Path,
+) -> Result<()> {
+    if !map_path.exists() || MapDb::count(map_path).unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    if MapDb::get_meta(map_path, "sibling_map_v")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+    {
+        return Ok(());
+    }
+    backfill_sibling_map(client, map_path).await
 }
 
 /// Backfill `sibling_map` for existing `jellykodi_map.db` databases upgraded from before v0.5.3.
@@ -1922,6 +1941,107 @@ mod tests {
             .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, Some(1));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sibling_map_backfill_retries_after_failure_and_rebuild_defers_marker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+
+        let fail_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_srv = std::sync::Arc::clone(&fail_server);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let fail = std::sync::Arc::clone(&fail_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = if first_line.contains("Ids=ep-1080") {
+                        serde_json::json!({
+                            "Items": [{
+                                "Id": "ep-1080",
+                                "Name": "Episode 1",
+                                "Type": "Episode",
+                                "MediaSources": [
+                                    {"Id": "ep-1080", "Name": "1080p"},
+                                    {"Id": "sib-uhd", "Name": "2160p"}
+                                ]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "Items": [{
+                                "Id": "ep-1080",
+                                "Name": "Episode 1",
+                                "Type": "Episode",
+                                "MediaSourceCount": 2
+                            }],
+                            "TotalRecordCount": 1
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let ep = JellyfinItem {
+            id: "ep-1080".into(),
+            name: "Episode 1".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        // Simulate interruption right after rebuild_from_pass before sibling rows are persisted.
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
+        drop(conn);
+
+        // First attempt (startup) fails -> marker remains unset so next poll/delta retries.
+        assert!(ensure_sibling_map_backfilled(&client, &map_path).await.is_err());
+        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
+
+        // Subsequent retry succeeds -> sibling_map populated and marker set to "1".
+        fail_server.store(false, std::sync::atomic::Ordering::SeqCst);
+        ensure_sibling_map_backfilled(&client, &map_path).await.unwrap();
+        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap().as_deref(), Some("1"));
+        assert_eq!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().as_deref(), Some("ep-1080"));
 
         server_task.abort();
     }
