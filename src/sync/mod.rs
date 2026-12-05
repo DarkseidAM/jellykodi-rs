@@ -165,7 +165,7 @@ async fn full_sync_inner(
     };
 
     // Pass 1: library roots with full People/Studios/Genres and MediaSources.
-    let (conn, cache, n1) = sync_pass(SyncPass {
+    let (conn, cache, n1, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
         concurrency,
@@ -177,8 +177,9 @@ async fn full_sync_inner(
         cache,
     })
     .await?;
+    let mut sibling_sources_complete = sources_ok;
     // Pass 2: seasons (lean fields) — cache.shows populated from pass 1.
-    let (conn, cache, n2) = sync_pass(SyncPass {
+    let (conn, cache, n2, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
         concurrency,
@@ -190,8 +191,9 @@ async fn full_sync_inner(
         cache,
     })
     .await?;
+    sibling_sources_complete &= sources_ok;
     // Pass 3: episodes with the same fields and cast budget as movies.
-    let (mut conn, cache, n3) = sync_pass(SyncPass {
+    let (mut conn, cache, n3, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
         concurrency,
@@ -203,6 +205,7 @@ async fn full_sync_inner(
         cache,
     })
     .await?;
+    sibling_sources_complete &= sources_ok;
 
     link_boxset_membership(client, &mut conn, &cache, concurrency).await?;
     let (map_rows, sibling_rows) = {
@@ -221,10 +224,23 @@ async fn full_sync_inner(
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
-            let map_result =
-                MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map)
-                    .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
-                    .and_then(|()| MapDb::set_meta(&map_path, "sibling_map_v", "1"));
+            let map_result = MapDb::rebuild_from_pass(
+                &map_path,
+                total_seen,
+                &map_rows,
+                &boundary_for_map,
+            )
+            .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
+            .and_then(|()| {
+                if sibling_sources_complete {
+                    MapDb::set_meta(&map_path, "sibling_map_v", "1")
+                } else {
+                    warn!(
+                        "full sync left sibling_map_v unset; media source coverage was incomplete"
+                    );
+                    Ok(())
+                }
+            });
             Ok((live, map_result))
         })
         .await
@@ -262,7 +278,7 @@ struct SyncPass<'a> {
 }
 
 /// Fetch one IncludeItemTypes set with overlapping HTTP + single-threaded SQLite writer.
-async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache, u64)> {
+async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache, u64, bool)> {
     let SyncPass {
         client,
         cfg,
@@ -276,6 +292,7 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
     } = pass;
     let page = cfg.sync_page_size;
     let t_pass = Instant::now();
+    let sources_complete = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     let first = client.items_page(include_types, 0, page, fields).await?;
     let total = first.total_record_count.unwrap_or(first.items.len() as u64);
@@ -322,7 +339,11 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
         });
 
     // Page 0
-    let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await?;
+    let (first_items, page_complete) =
+        attach_movie_versions(client, filter_primary_versions(first.items)).await?;
+    if !page_complete {
+        sources_complete.store(false, Ordering::Relaxed);
+    }
     if !first_items.is_empty() {
         tx.send(first_items)
             .await
@@ -337,17 +358,23 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
     let client_f = client.clone();
     let include = include_types.to_string();
     let fields_s = fields.to_string();
+    let sources_complete_pages = Arc::clone(&sources_complete);
 
     let fetched = stream::iter(offsets)
         .map(|offset| {
             let c = client_f.clone();
             let inc = include.clone();
             let f = fields_s.clone();
+            let coverage = Arc::clone(&sources_complete_pages);
             async move {
                 let t0 = Instant::now();
                 let env = c.items_page(&inc, offset, page, &f).await?;
                 let fetch_ms = t0.elapsed().as_millis() as u64;
-                let items = attach_movie_versions(&c, filter_primary_versions(env.items)).await?;
+                let (items, page_complete) =
+                    attach_movie_versions(&c, filter_primary_versions(env.items)).await?;
+                if !page_complete {
+                    coverage.store(false, Ordering::Relaxed);
+                }
                 Ok::<_, JellyError>((offset, items, fetch_ms))
             }
         })
@@ -388,7 +415,12 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
         pass_ms = t_pass.elapsed().as_millis() as u64,
         "sync pass complete"
     );
-    Ok((conn, cache, written))
+    Ok((
+        conn,
+        cache,
+        written,
+        sources_complete.load(Ordering::Relaxed),
+    ))
 }
 
 async fn fetch_media_sources_with_retry(
@@ -415,10 +447,20 @@ async fn fetch_media_sources_with_retry(
 }
 
 /// Library queries hide alternate version items. Batch-pull MediaSources for items with >1 version.
+fn multi_version_sources_covered(requested: &[String], fetched: &[(String, usize)]) -> bool {
+    let counts: std::collections::HashMap<&str, usize> = fetched
+        .iter()
+        .map(|(id, count)| (id.as_str(), *count))
+        .collect();
+    requested
+        .iter()
+        .all(|id| counts.get(id.as_str()).copied().unwrap_or(0) > 1)
+}
+
 async fn attach_movie_versions(
     client: &JellyfinClient,
     mut items: Vec<JellyfinItem>,
-) -> Result<Vec<JellyfinItem>> {
+) -> Result<(Vec<JellyfinItem>, bool)> {
     const BATCH: usize = 50;
     let ids: Vec<String> = items
         .iter()
@@ -430,7 +472,7 @@ async fn attach_movie_versions(
         .map(|it| it.id.clone())
         .collect();
     if ids.is_empty() {
-        return Ok(items);
+        return Ok((items, true));
     }
     let chunks: Vec<Vec<String>> = ids.chunks(BATCH).map(|c| c.to_vec()).collect();
     let fetched: Vec<Vec<(String, Vec<crate::jellyfin::types::MediaSource>)>> = stream::iter(chunks)
@@ -480,7 +522,12 @@ async fn attach_movie_versions(
             item.media_sources = Some(sources.clone());
         }
     }
-    Ok(items)
+    let fetched_counts: Vec<(String, usize)> = by_id
+        .iter()
+        .map(|(id, sources)| (id.clone(), sources.len()))
+        .collect();
+    let complete = multi_version_sources_covered(&ids, &fetched_counts);
+    Ok((items, complete))
 }
 
 /// Keep alternate movie files (stored as extra videoversions). Drop alternate
@@ -1276,6 +1323,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(alternate_primary_id(&primary), None);
+    }
+
+    #[test]
+    fn multi_version_coverage_requires_every_requested_item() {
+        let requested = vec!["a".into(), "b".into()];
+        assert!(multi_version_sources_covered(
+            &requested,
+            &[("a".into(), 2), ("b".into(), 3)]
+        ));
+        assert!(!multi_version_sources_covered(
+            &requested,
+            &[("a".into(), 2)]
+        ));
+        assert!(!multi_version_sources_covered(
+            &requested,
+            &[("a".into(), 2), ("b".into(), 1)]
+        ));
+        assert!(multi_version_sources_covered(&[], &[]));
     }
 
     #[test]

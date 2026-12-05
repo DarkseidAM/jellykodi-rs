@@ -35,7 +35,7 @@ pub struct FkCache {
     tags: FxHashMap<String, i64>,
     countries: FxHashMap<String, i64>,
     shows: FxHashMap<String, i64>, // jellyfin series id -> idShow
-    shows_by_title: FxHashMap<String, i64>, // lowercased series title -> idShow (merges alternate series IDs)
+    shows_by_title: FxHashMap<String, Vec<i64>>, // lowercased series title -> every idShow with that name
     show_identity: FxHashMap<i64, ShowIdentity>,
     seasons: FxHashMap<String, i64>,
     seasons_by_show_and_num: FxHashMap<(i64, i32), i64>, // (idShow, season_num) -> idSeason
@@ -218,7 +218,7 @@ impl FkCache {
             let (show_id, title, premiered) = row?;
             let key = title.trim().to_lowercase();
             if !key.is_empty() {
-                cache.shows_by_title.entry(key).or_insert(show_id);
+                remember_show_title(&mut cache, &key, show_id);
             }
             if let Some(year) = year_from_premiered(&premiered) {
                 cache.show_identity.entry(show_id).or_default().year = Some(year);
@@ -598,18 +598,16 @@ fn insert_series(
         if title_key.is_empty() {
             return None;
         }
-        cache
-            .shows_by_title
-            .get(&title_key)
-            .copied()
-            .filter(|show_id| !show_identity_conflicts(cache, *show_id, item))
+        cache.shows_by_title.get(&title_key).and_then(|ids| {
+            ids.iter()
+                .copied()
+                .find(|show_id| !show_identity_conflicts(cache, *show_id, item))
+        })
     });
 
     if let Some(show_id) = existing_show_id {
         cache.shows.insert(item.id.clone(), show_id);
-        if !title_key.is_empty() {
-            cache.shows_by_title.entry(title_key).or_insert(show_id);
-        }
+        remember_show_title(cache, &title_key, show_id);
         remember_show_identity(cache, show_id, item);
         tx.execute(
             "DELETE FROM rating WHERE media_id=?1 AND media_type='tvshow'",
@@ -694,9 +692,7 @@ fn insert_series(
     let show_id = cache.next_show;
     cache.next_show += 1;
     cache.shows.insert(item.id.clone(), show_id);
-    if !title_key.is_empty() {
-        cache.shows_by_title.entry(title_key).or_insert(show_id);
-    }
+    remember_show_title(cache, &title_key, show_id);
     remember_show_identity(cache, show_id, item);
     let rating_id = insert_rating(tx, cache, show_id, "tvshow", item)?;
     let uniqueid_id = insert_uniqueid(tx, cache, show_id, "tvshow", item)?;
@@ -752,7 +748,7 @@ fn insert_season(
                 cache
                     .shows_by_title
                     .get(&name.trim().to_lowercase())
-                    .copied()
+                    .and_then(|ids| ids.first().copied())
             });
             if let Some(existing_id) = matched {
                 cache.shows.insert(series_id.clone(), existing_id);
@@ -763,7 +759,7 @@ fn insert_season(
                 cache.next_show += 1;
                 cache.shows.insert(series_id.clone(), id);
                 if let Some(name) = &item.series_name {
-                    cache.shows_by_title.insert(name.trim().to_lowercase(), id);
+                    remember_show_title(cache, &name.trim().to_lowercase(), id);
                 }
                 {
                     let mut stmt = tx.prepare_cached(
@@ -848,7 +844,7 @@ fn insert_episode(
                     cache
                         .shows_by_title
                         .get(&name.trim().to_lowercase())
-                        .copied()
+                        .and_then(|ids| ids.first().copied())
                 })
             })
         })
@@ -1000,6 +996,19 @@ fn insert_rating(
 
 fn normalize_imdb(raw: &str) -> String {
     crate::jellyfin::types::normalize_imdb_id(raw)
+}
+
+fn remember_show_title(cache: &mut FkCache, title_key: &str, show_id: i64) {
+    if title_key.is_empty() {
+        return;
+    }
+    let ids = cache
+        .shows_by_title
+        .entry(title_key.to_string())
+        .or_default();
+    if !ids.contains(&show_id) {
+        ids.push(show_id);
+    }
 }
 
 fn item_show_year(item: &JellyfinItem) -> Option<i32> {
@@ -3576,6 +3585,29 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
             .unwrap();
         assert_eq!(split, 2);
+
+        let who_path = temp.path().join("who.db");
+        let mut who = rusqlite::Connection::open(&who_path).unwrap();
+        let mut cache = FkCache::resume(&who).unwrap();
+        bulk_insert_items(
+            &mut who,
+            &mut cache,
+            &client,
+            &[series("who-2005-again", "Doctor Who", 2005, "78804")],
+            0,
+        )
+        .unwrap();
+        let still_two: i64 = who
+            .query_row(
+                "SELECT COUNT(*) FROM tvshow WHERE c00='Doctor Who'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            still_two, 2,
+            "a later 2005 copy must join the 2005 row, not the 1963 row"
+        );
     }
 
     #[test]
