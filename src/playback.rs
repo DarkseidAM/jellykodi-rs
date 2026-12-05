@@ -99,6 +99,7 @@ pub async fn resolve_play(
     item_id: &str,
     source_id: Option<&str>,
 ) -> Result<PlayResolve> {
+    let started = std::time::Instant::now();
     let (info_res, item_res, intro_res) = tokio::join!(
         client.playback_info(item_id),
         client.get_item(item_id),
@@ -164,15 +165,17 @@ pub async fn resolve_play(
         &info.media_sources,
     );
     let (series_item, next_item) = if is_episode && !series_id.is_empty() {
-        let next_fut = tokio::time::timeout(
+        let budget = optional_episode_budget(
+            started.elapsed(),
+            std::time::Duration::from_secs(24),
             std::time::Duration::from_secs(5),
-            client.adjacent_next_with_alternates(&series_id, item_id, &alternate_ids),
         );
-        let (series_res, next_res) = tokio::join!(
+        resolve_optional_episode_context(
+            budget,
             client.get_item(&series_id),
-            next_fut,
-        );
-        (series_res.ok(), next_res.ok().and_then(|r| r.ok()).flatten())
+            client.adjacent_next_with_alternates(&series_id, item_id, &alternate_ids),
+        )
+        .await
     } else {
         (None, None)
     };
@@ -251,6 +254,35 @@ pub async fn resolve_play(
         next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
+}
+
+fn optional_episode_budget(
+    elapsed: std::time::Duration,
+    caller_budget: std::time::Duration,
+    per_step_cap: std::time::Duration,
+) -> std::time::Duration {
+    caller_budget.saturating_sub(elapsed).min(per_step_cap)
+}
+
+async fn resolve_optional_episode_context<FSeries, FNext>(
+    budget: std::time::Duration,
+    series_fut: FSeries,
+    next_fut: FNext,
+) -> (
+    Option<crate::jellyfin::types::JellyfinItem>,
+    Option<crate::jellyfin::types::JellyfinItem>,
+)
+where
+    FSeries: std::future::Future<Output = Result<crate::jellyfin::types::JellyfinItem>>,
+    FNext: std::future::Future<Output = Result<Option<crate::jellyfin::types::JellyfinItem>>>,
+{
+    if budget.is_zero() {
+        return (None, None);
+    }
+    match tokio::time::timeout(budget, async { tokio::join!(series_fut, next_fut) }).await {
+        Ok((series_res, next_res)) => (series_res.ok(), next_res.ok().flatten()),
+        Err(_) => (None, None),
+    }
 }
 
 fn next_episode_info(
@@ -916,5 +948,50 @@ mod tests {
         assert_eq!(ids.get("imdb").map(String::as_str), Some("tt0944947"));
         assert_eq!(ids.get("tvdb").map(String::as_str), Some("555"));
         assert_eq!(ids.get("tmdb").map(String::as_str), Some("4"));
+    }
+
+    #[tokio::test]
+    async fn optional_episode_context_respects_remaining_caller_budget() {
+        use std::time::Duration;
+
+        assert_eq!(
+            optional_episode_budget(Duration::from_secs(27), Duration::from_secs(24), Duration::from_secs(5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            optional_episode_budget(Duration::from_secs(22), Duration::from_secs(24), Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+
+        let ep = JellyfinItem {
+            id: "next-ep".into(),
+            ..Default::default()
+        };
+        let show = JellyfinItem {
+            id: "show".into(),
+            ..Default::default()
+        };
+
+        // Delayed request exceeding budget returns (None, None) promptly.
+        let (s_slow, n_slow) = resolve_optional_episode_context(
+            Duration::from_millis(20),
+            async { Ok(show.clone()) },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(Some(ep.clone()))
+            },
+        )
+        .await;
+        assert!(s_slow.is_none() && n_slow.is_none());
+
+        // Fast request within budget returns both.
+        let (s_fast, n_fast) = resolve_optional_episode_context(
+            Duration::from_millis(200),
+            async { Ok(show) },
+            async { Ok(Some(ep)) },
+        )
+        .await;
+        assert_eq!(s_fast.unwrap().id, "show");
+        assert_eq!(n_fast.unwrap().id, "next-ep");
     }
 }

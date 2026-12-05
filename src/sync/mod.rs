@@ -660,8 +660,7 @@ async fn apply_kodisync(
                         continue;
                     }
                     Err(e) => {
-                        warn!("delta get_item {id} failed: {e}");
-                        continue;
+                        return Err(JellyError::Other(format!("delta get_item {id} failed: {e}")));
                     }
                 };
                 if let Some(pid) = alternate_primary_id(&item) {
