@@ -2192,6 +2192,10 @@ impl MapDb {
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
             params![delta_boundary],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES ('sibling_map_v', '1')",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }

@@ -54,6 +54,15 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         .or_else(|| MapDb::get_meta(&cfg.map_db_path, "last_full_sync").ok().flatten())
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     if !map_empty {
+        if MapDb::get_meta(&cfg.map_db_path, "sibling_map_v")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("1")
+            && let Err(e) = backfill_sibling_map(&client, &cfg.map_db_path).await
+        {
+            warn!("startup sibling_map backfill failed: {e}");
+        }
         let now = Utc::now().to_rfc3339();
         if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
             warn!("startup delta sync failed: {e}");
@@ -978,6 +987,46 @@ where
     Ok(())
 }
 
+/// Backfill `sibling_map` for existing `jellykodi_map.db` databases upgraded from before v0.5.3.
+pub async fn backfill_sibling_map(client: &JellyfinClient, map_path: &std::path::Path) -> Result<()> {
+    const PAGE: u32 = 500;
+    let mut start = 0u32;
+    let mut multi_ids = Vec::new();
+    loop {
+        let env = client
+            .items_page("Movie,Episode", start, PAGE, "MediaSourceCount,PrimaryVersionId")
+            .await?;
+        let n = env.items.len() as u32;
+        for it in env.items {
+            if it.media_source_count.unwrap_or(0) > 1
+                && alternate_primary_id(&it).is_none()
+                && MapDb::lookup(map_path, &it.id).unwrap_or(None).is_some()
+            {
+                multi_ids.push(it.id);
+            }
+        }
+        if n < PAGE {
+            break;
+        }
+        start += PAGE;
+    }
+    let mut pairs = Vec::new();
+    for chunk in multi_ids.chunks(50) {
+        let fetched = fetch_media_sources_with_retry(client, chunk).await?;
+        for (primary_id, sources) in fetched {
+            for src in sources {
+                if !src.id.is_empty() && src.id != primary_id {
+                    pairs.push((src.id, primary_id.clone()));
+                }
+            }
+        }
+    }
+    MapDb::upsert_siblings(map_path, &pairs)?;
+    MapDb::set_meta(map_path, "sibling_map_v", "1")?;
+    info!(siblings = pairs.len(), "backfilled sibling_map for existing map db");
+    Ok(())
+}
+
 pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
     std::fs::create_dir_all(db_dir)?;
     let mut candidates: Vec<_> = std::fs::read_dir(db_dir)?
@@ -1775,5 +1824,105 @@ mod tests {
             .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, Some(1), "highest-ranked unmapped default sibling must update mapped primary row");
+    }
+
+    #[tokio::test]
+    async fn upgrade_map_db_backfills_sibling_map_before_failed_fetch_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().to_path_buf();
+        let videos = db_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.contains("Ids=ep-1080") {
+                        serde_json::json!({
+                            "Items": [{
+                                "Id": "ep-1080",
+                                "Name": "Episode 1",
+                                "Type": "Episode",
+                                "MediaSources": [
+                                    {"Id": "ep-1080", "Name": "1080p"},
+                                    {"Id": "sib-uhd", "Name": "2160p"}
+                                ]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "Items": [{
+                                "Id": "ep-1080",
+                                "Name": "Episode 1",
+                                "Type": "Episode",
+                                "MediaSourceCount": 2
+                            }],
+                            "TotalRecordCount": 1
+                        })
+                        .to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let ep = JellyfinItem {
+            id: "ep-1080".into(),
+            name: "Episode 1".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        drop(conn);
+
+        // Simulate legacy pre-v0.5.3 map DB: no sibling_map table and no sibling_map_v meta key.
+        {
+            let mconn = rusqlite::Connection::open(&map_path).unwrap();
+            mconn.execute_batch("DROP TABLE IF EXISTS sibling_map; DELETE FROM meta WHERE k='sibling_map_v';").unwrap();
+        }
+        assert!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().is_none());
+
+        backfill_sibling_map(&client, &map_path).await.unwrap();
+        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap().as_deref(), Some("1"));
+        assert_eq!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().as_deref(), Some("ep-1080"));
+
+        // Failed-fetch fallback on unmapped sib-uhd now updates ep-1080 without any item refresh.
+        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None).await;
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count: Option<i64> = conn
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, Some(1));
+
+        server_task.abort();
     }
 }
