@@ -37,8 +37,8 @@ pub struct AppState {
     pub resync_notify: Notify,
     pub delta_notify: Notify,
     pub library_paths: RwLock<Option<LibraryPaths>>,
-    pub item_userdata_gen: RwLock<HashMap<String, u64>>,
     pub in_flight_userdata: RwLock<HashMap<String, usize>>,
+    pub userdata_epoch: AtomicU64,
     pub userdata_lock: tokio::sync::Mutex<()>,
 }
 
@@ -58,10 +58,14 @@ impl AppState {
             resync_notify: Notify::new(),
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
-            item_userdata_gen: RwLock::new(HashMap::new()),
             in_flight_userdata: RwLock::new(HashMap::new()),
+            userdata_epoch: AtomicU64::new(0),
             userdata_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    pub fn userdata_epoch(&self) -> u64 {
+        self.userdata_epoch.load(Ordering::SeqCst)
     }
 
     pub async fn begin_local_userdata(&self, item_id: &str) {
@@ -72,14 +76,14 @@ impl AppState {
             let mut in_flight = self.in_flight_userdata.write().await;
             *in_flight.entry(item_id.to_string()).or_insert(0) += 1;
         }
-        self.bump_item_userdata_gen(item_id).await;
+        self.userdata_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub async fn end_local_userdata(&self, item_id: &str) {
         if item_id.is_empty() {
             return;
         }
-        self.bump_item_userdata_gen(item_id).await;
+        self.userdata_epoch.fetch_add(1, Ordering::SeqCst);
         let mut in_flight = self.in_flight_userdata.write().await;
         if let Some(cnt) = in_flight.get_mut(item_id) {
             if *cnt <= 1 {
@@ -98,24 +102,6 @@ impl AppState {
             .copied()
             .unwrap_or(0)
             > 0
-    }
-
-    pub async fn item_userdata_gen(&self, item_id: &str) -> u64 {
-        self.item_userdata_gen
-            .read()
-            .await
-            .get(item_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    pub async fn bump_item_userdata_gen(&self, item_id: &str) {
-        if item_id.is_empty() {
-            return;
-        }
-        let mut map = self.item_userdata_gen.write().await;
-        let entry = map.entry(item_id.to_string()).or_insert(0);
-        *entry += 1;
     }
 
     pub fn bump_library_gen(&self) {
@@ -269,15 +255,15 @@ mod tests {
     #[tokio::test]
     async fn local_userdata_coordination_tracks_in_flight_and_completed_mutations() {
         let state = AppState::new();
-        let gen0 = state.item_userdata_gen("ep1").await;
+        let gen0 = state.userdata_epoch();
         assert!(!state.is_local_userdata_in_flight("ep1").await);
 
         state.begin_local_userdata("ep1").await;
         assert!(state.is_local_userdata_in_flight("ep1").await);
-        assert_ne!(state.item_userdata_gen("ep1").await, gen0);
+        assert_ne!(state.userdata_epoch(), gen0);
 
         state.end_local_userdata("ep1").await;
         assert!(!state.is_local_userdata_in_flight("ep1").await);
-        assert_ne!(state.item_userdata_gen("ep1").await, gen0);
+        assert_ne!(state.userdata_epoch(), gen0);
     }
 }

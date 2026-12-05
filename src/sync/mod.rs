@@ -653,7 +653,7 @@ async fn apply_kodisync(
                     .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
             }
             _ => {
-                let item_gen = state.item_userdata_gen(id).await;
+                let ud_epoch = state.userdata_epoch();
                 let item = match client.get_item(id).await {
                     Ok(item) => item,
                     Err(e) if is_missing_item(&e) => {
@@ -671,12 +671,12 @@ async fn apply_kodisync(
                 };
                 if let Some(pid) = alternate_primary_id(&item) {
                     if !rebuilt.contains(pid) && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some() {
-                        let pid_gen = state.item_userdata_gen(pid).await;
                         match client.get_item(pid).await {
                             Ok(primary) => {
                                 let _guard = state.userdata_lock.lock().await;
                                 if state.is_local_userdata_in_flight(pid).await
-                                    || state.item_userdata_gen(pid).await != pid_gen
+                                    || state.is_local_userdata_in_flight(id).await
+                                    || state.userdata_epoch() != ud_epoch
                                 {
                                     return Err(JellyError::Other(format!(
                                         "delta primary {pid} userdata superseded by local playback"
@@ -705,25 +705,7 @@ async fn apply_kodisync(
                     }
                     continue;
                 }
-                {
-                    let _guard = state.userdata_lock.lock().await;
-                    if state.is_local_userdata_in_flight(id).await
-                        || state.item_userdata_gen(id).await != item_gen
-                    {
-                        return Err(JellyError::Other(format!(
-                            "delta item {id} userdata superseded by local playback"
-                        )));
-                    }
-                    let videos_pb = videos.clone();
-                    let map_pb = map_path.clone();
-                    let id_owned = id.to_string();
-                    let item_pb = item.clone();
-                    tokio::task::spawn_blocking(move || {
-                        apply_item_userdata(&videos_pb, &map_pb, &id_owned, &item_pb)
-                    })
-                    .await
-                    .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
-                }
+                apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await?;
                 let known = MapDb::lookup(&map_path, id).unwrap_or(None).is_some();
                 if known && matches!(item.item_type.as_str(), "Movie" | "Episode") && !rebuilt.contains(id) {
                     let videos_v = videos.clone();
@@ -747,14 +729,12 @@ async fn apply_kodisync(
                         {
                             let mut sib_gone = false;
                             if !rebuilt.contains(mapped_sib.as_str()) {
-                                let sib_gen = state.item_userdata_gen(mapped_sib).await;
                                 match client.get_item(mapped_sib).await {
                                     Ok(primary) => {
                                         let _guard = state.userdata_lock.lock().await;
                                         if state.is_local_userdata_in_flight(mapped_sib).await
-                                            || state.item_userdata_gen(mapped_sib).await != sib_gen
                                             || state.is_local_userdata_in_flight(id).await
-                                            || state.item_userdata_gen(id).await != item_gen
+                                            || state.userdata_epoch() != ud_epoch
                                         {
                                             return Err(JellyError::Other(format!(
                                                 "delta sibling {mapped_sib} userdata superseded by local playback"
@@ -796,24 +776,15 @@ async fn apply_kodisync(
                                     }
                                 }
                             } else {
-                                let _guard = state.userdata_lock.lock().await;
-                                if state.is_local_userdata_in_flight(mapped_sib).await
-                                    || state.is_local_userdata_in_flight(id).await
-                                    || state.item_userdata_gen(id).await != item_gen
-                                {
-                                    return Err(JellyError::Other(format!(
-                                        "delta sibling {mapped_sib} userdata superseded by local playback"
-                                    )));
-                                }
-                                let videos_pb = videos.clone();
-                                let map_pb = map_path.clone();
-                                let sib_id = mapped_sib.clone();
-                                let item_ud = item.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    apply_item_userdata(&videos_pb, &map_pb, &sib_id, &item_ud)
-                                })
-                                .await
-                                .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
+                                apply_userdata_guarded(
+                                    state,
+                                    &videos,
+                                    &map_path,
+                                    mapped_sib,
+                                    &item,
+                                    ud_epoch,
+                                )
+                                .await?;
                             }
                             if !sib_gone {
                                 continue;
@@ -859,6 +830,34 @@ async fn apply_kodisync(
         .await
         .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
     }
+    Ok(())
+}
+
+async fn apply_userdata_guarded(
+    state: &Arc<AppState>,
+    videos: &std::path::Path,
+    map_path: &std::path::Path,
+    target_id: &str,
+    item: &JellyfinItem,
+    expected_epoch: u64,
+) -> Result<()> {
+    let _guard = state.userdata_lock.lock().await;
+    if state.is_local_userdata_in_flight(target_id).await
+        || state.userdata_epoch() != expected_epoch
+    {
+        return Err(JellyError::Other(format!(
+            "delta userdata for {target_id} superseded by local playback"
+        )));
+    }
+    let videos_pb = videos.to_path_buf();
+    let map_pb = map_path.to_path_buf();
+    let id_owned = target_id.to_string();
+    let item_pb = item.clone();
+    tokio::task::spawn_blocking(move || {
+        apply_item_userdata(&videos_pb, &map_pb, &id_owned, &item_pb)
+    })
+    .await
+    .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
     Ok(())
 }
 
@@ -1071,5 +1070,81 @@ mod tests {
         })
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_userdata_guarded_rejects_stale_sibling_snapshot_and_allows_clean_unwatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let state = AppState::new();
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let ep = JellyfinItem {
+            id: "sib-1".into(),
+            name: "Ep".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(1),
+                played: true,
+                position_ticks: Some(0),
+                last_played: Some("2026-12-05T11:00:00Z".into()),
+            }),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        drop(conn);
+
+        let stale_unwatched = JellyfinItem {
+            id: "sib-2".into(),
+            name: "Ep".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(0),
+                played: false,
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+
+        // Case 1: delta captured epoch before IPC completed on mapped sibling sib-1 -> rejected.
+        let epoch_before = state.userdata_epoch();
+        state.begin_local_userdata("sib-1").await;
+        assert!(
+            apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, epoch_before)
+                .await
+                .is_err()
+        );
+        state.end_local_userdata("sib-1").await;
+        assert!(
+            apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, epoch_before)
+                .await
+                .is_err()
+        );
+
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let play_count: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count, Some(1), "stale sibling snapshot must not clear watched state");
+        drop(conn);
+
+        // Case 2: fresh epoch with no intervening local mutation -> intentional unwatch succeeds.
+        let fresh_epoch = state.userdata_epoch();
+        apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, fresh_epoch)
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let play_count_after: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count_after, None);
     }
 }
