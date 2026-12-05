@@ -792,41 +792,89 @@ async fn apply_kodisync(
         }
     }
     // Ensure parent seasons exist before inserting new episodes in a delta batch.
-    let missing_seasons: Vec<String> = to_insert
+    ensure_parent_seasons(
+        &mut to_insert,
+        &mut queued_ids,
+        &map_path,
+        |id| async move { client.get_item(&id).await },
+    )
+    .await?;
+    to_insert.sort_by_key(|it| match it.item_type.as_str() {
+        "Movie" | "Series" | "BoxSet" => 0u8,
+        "Season" => 1u8,
+        "Episode" => 2u8,
+        _ => 3u8,
+    });
+    if !to_insert.is_empty() {
+        let client_db = client.clone();
+        let cast_limit = cfg.cast_limit;
+        tokio::task::spawn_blocking(move || {
+            insert_live_items(&videos, &map_path, &client_db, &to_insert, cast_limit)
+        })
+        .await
+        .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
+    }
+    Ok(())
+}
+
+async fn ensure_parent_seasons<F, Fut>(
+    to_insert: &mut Vec<JellyfinItem>,
+    queued_ids: &mut std::collections::HashSet<String>,
+    map_path: &std::path::Path,
+    mut fetch_item: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<JellyfinItem>>,
+{
+    let mut season_queue: std::collections::VecDeque<String> = to_insert
         .iter()
         .filter(|it| it.item_type == "Episode")
         .filter_map(|it| it.season_id.clone())
         .filter(|sid| {
             !sid.is_empty()
                 && !queued_ids.contains(sid)
-                && MapDb::lookup(&map_path, sid).unwrap_or(None).is_none()
+                && MapDb::lookup(map_path, sid).unwrap_or(None).is_none()
         })
         .collect();
-    for sid in missing_seasons {
+    let mut gone_seasons = std::collections::HashSet::new();
+    while let Some(sid) = season_queue.pop_front() {
         if !queued_ids.insert(sid.clone()) {
             continue;
         }
-        match client.get_item(&sid).await {
+        match fetch_item(sid.clone()).await {
             Ok(season_item) => {
                 if season_item.item_type == "Season" {
                     to_insert.push(season_item);
                 }
             }
             Err(e) if is_missing_item(&e) => {
+                gone_seasons.insert(sid.clone());
                 warn!("delta season {sid} returned 404; rechecking dependent episodes");
                 let ep_ids: Vec<String> = to_insert
                     .iter()
-                    .filter(|it| it.item_type == "Episode" && it.season_id.as_deref() == Some(sid.as_str()))
+                    .filter(|it| {
+                        it.item_type == "Episode" && it.season_id.as_deref() == Some(sid.as_str())
+                    })
                     .map(|it| it.id.clone())
                     .collect();
                 let mut vanished = std::collections::HashSet::new();
                 for eid in ep_ids {
-                    match client.get_item(&eid).await {
+                    match fetch_item(eid.clone()).await {
                         Ok(refreshed) => {
-                            if refreshed.season_id.as_deref() == Some(sid.as_str()) {
-                                return Err(JellyError::Other(format!(
-                                    "delta season {sid} missing for active episode {eid}"
-                                )));
+                            if let Some(new_sid) = refreshed.season_id.as_deref()
+                                && !new_sid.is_empty()
+                            {
+                                if gone_seasons.contains(new_sid) {
+                                    return Err(JellyError::Other(format!(
+                                        "delta season {new_sid} missing for active episode {eid}"
+                                    )));
+                                }
+                                if !queued_ids.contains(new_sid)
+                                    && MapDb::lookup(map_path, new_sid).unwrap_or(None).is_none()
+                                {
+                                    season_queue.push_back(new_sid.to_string());
+                                }
                             }
                             if let Some(slot) = to_insert.iter_mut().find(|it| it.id == eid) {
                                 *slot = refreshed;
@@ -850,21 +898,6 @@ async fn apply_kodisync(
                 return Err(JellyError::Other(format!("delta season {sid} failed: {e}")));
             }
         }
-    }
-    to_insert.sort_by_key(|it| match it.item_type.as_str() {
-        "Movie" | "Series" | "BoxSet" => 0u8,
-        "Season" => 1u8,
-        "Episode" => 2u8,
-        _ => 3u8,
-    });
-    if !to_insert.is_empty() {
-        let client_db = client.clone();
-        let cast_limit = cfg.cast_limit;
-        tokio::task::spawn_blocking(move || {
-            insert_live_items(&videos, &map_path, &client_db, &to_insert, cast_limit)
-        })
-        .await
-        .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
     }
     Ok(())
 }
@@ -928,5 +961,70 @@ mod tests {
         assert!(!is_transient_error(&JellyError::Api("404 Not Found".into())));
         assert!(!is_transient_error(&JellyError::Api("400 Bad Request".into())));
         assert!(!is_transient_error(&JellyError::Other("parse failure".into())));
+    }
+
+    #[tokio::test]
+    async fn ensure_parent_seasons_fetches_reassigned_season_and_errors_if_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+
+        // Case 1: episode moves from 404 old-season to valid new-season.
+        let mut to_insert = vec![JellyfinItem {
+            id: "ep1".into(),
+            name: "Ep 1".into(),
+            item_type: "Episode".into(),
+            season_id: Some("old-season".into()),
+            ..Default::default()
+        }];
+        let mut queued = std::collections::HashSet::from(["ep1".to_string()]);
+        ensure_parent_seasons(&mut to_insert, &mut queued, &map_path, |id| async move {
+            match id.as_str() {
+                "old-season" => Err(JellyError::Api("404 Not Found".into())),
+                "ep1" => Ok(JellyfinItem {
+                    id: "ep1".into(),
+                    name: "Ep 1".into(),
+                    item_type: "Episode".into(),
+                    season_id: Some("new-season".into()),
+                    ..Default::default()
+                }),
+                "new-season" => Ok(JellyfinItem {
+                    id: "new-season".into(),
+                    name: "Season 2".into(),
+                    item_type: "Season".into(),
+                    ..Default::default()
+                }),
+                other => Err(JellyError::Api(format!("unexpected {other}"))),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(to_insert.len(), 2);
+        assert!(to_insert.iter().any(|it| it.id == "new-season"));
+        assert_eq!(to_insert[0].season_id.as_deref(), Some("new-season"));
+
+        // Case 2: episode moves to a new season that also returns 404 -> must error.
+        let mut to_insert_err = vec![JellyfinItem {
+            id: "ep2".into(),
+            name: "Ep 2".into(),
+            item_type: "Episode".into(),
+            season_id: Some("old-season".into()),
+            ..Default::default()
+        }];
+        let mut queued_err = std::collections::HashSet::from(["ep2".to_string()]);
+        let res = ensure_parent_seasons(&mut to_insert_err, &mut queued_err, &map_path, |id| async move {
+            match id.as_str() {
+                "old-season" | "missing-new-season" => Err(JellyError::Api("404 Not Found".into())),
+                "ep2" => Ok(JellyfinItem {
+                    id: "ep2".into(),
+                    name: "Ep 2".into(),
+                    item_type: "Episode".into(),
+                    season_id: Some("missing-new-season".into()),
+                    ..Default::default()
+                }),
+                other => Err(JellyError::Api(format!("unexpected {other}"))),
+            }
+        })
+        .await;
+        assert!(res.is_err());
     }
 }
