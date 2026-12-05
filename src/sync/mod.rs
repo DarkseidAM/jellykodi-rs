@@ -2028,7 +2028,9 @@ mod tests {
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
         finalize_staging_db(&mut conn).unwrap();
-        // Simulate interruption right after rebuild_from_pass before sibling rows are persisted.
+        // Simulate an existing map that already had sibling_map_v='1' before manual resync,
+        // interrupted right after rebuild_from_pass before sibling rows are persisted.
+        MapDb::set_meta(&map_path, "sibling_map_v", "1").unwrap();
         MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
         assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
         drop(conn);

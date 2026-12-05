@@ -2155,8 +2155,11 @@ impl MapDb {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS map;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+             DELETE FROM meta WHERE k='sibling_map_v';
+             DROP TABLE IF EXISTS map;
              CREATE TABLE map (
                jellyfin_id TEXT PRIMARY KEY,
                kind TEXT NOT NULL,
@@ -2167,10 +2170,8 @@ impl MapDb {
              CREATE TABLE sibling_map (
                sibling_id TEXT PRIMARY KEY,
                primary_id TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
+             );",
         )?;
-        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES (?1,?2,?3,?4)",
