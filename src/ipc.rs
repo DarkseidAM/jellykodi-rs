@@ -225,47 +225,15 @@ async fn handle_event(
                     {
                         let _guard = s.userdata_lock.lock().await;
                         if let Some(paths) = s.library_paths.read().await.clone() {
-                            let iid_db = iid.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let videos = match crate::sync::find_or_create_myvideos_path(
-                                    &paths.kodi_db_dir,
-                                ) {
-                                    Ok(p) => p,
-                                    Err(e) => {
-                                        warn!("myvideos path: {e}");
-                                        return;
-                                    }
-                                };
-                                let res = if let Some(ref item) = fetched_item
-                                    && item.user_data.is_some()
-                                {
-                                    crate::sync::schema::apply_item_userdata(
-                                        &videos,
-                                        &paths.map_db_path,
-                                        &iid_db,
-                                        item,
-                                    )
-                                } else if stopped_ok {
-                                    crate::sync::schema::apply_playback_without_increment(
-                                        &videos,
-                                        &paths.map_db_path,
-                                        &iid_db,
-                                        pos,
-                                        duration,
-                                    )
-                                } else {
-                                    crate::sync::schema::apply_playback(
-                                        &videos,
-                                        &paths.map_db_path,
-                                        &iid_db,
-                                        pos,
-                                        duration,
-                                    )
-                                };
-                                if let Err(e) = res {
-                                    warn!("local playback update failed: {e}");
-                                }
-                            })
+                            apply_stop_local_update(
+                                &paths.kodi_db_dir,
+                                &paths.map_db_path,
+                                &iid,
+                                pos,
+                                duration,
+                                stopped_ok,
+                                fetched_item,
+                            )
                             .await;
                         }
                         s.end_local_userdata(&iid).await;
@@ -280,4 +248,46 @@ async fn handle_event(
         _ => {}
     }
     Ok(json!({"ok": true}))
+}
+
+pub async fn apply_stop_local_update(
+    kodi_db_dir: &Path,
+    map_db_path: &Path,
+    item_id: &str,
+    pos: f64,
+    duration: f64,
+    stopped_ok: bool,
+    fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
+) {
+    let db_dir = kodi_db_dir.to_path_buf();
+    let map_path = map_db_path.to_path_buf();
+    let iid_db = item_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let videos = match crate::sync::find_or_create_myvideos_path(&db_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("myvideos path: {e}");
+                return;
+            }
+        };
+        let res = if let Some(ref item) = fetched_item
+            && item.user_data.is_some()
+        {
+            crate::sync::schema::apply_item_userdata(&videos, &map_path, &iid_db, item)
+        } else if stopped_ok {
+            crate::sync::schema::apply_playback_without_increment(
+                &videos,
+                &map_path,
+                &iid_db,
+                pos,
+                duration,
+            )
+        } else {
+            crate::sync::schema::apply_playback(&videos, &map_path, &iid_db, pos, duration)
+        };
+        if let Err(e) = res {
+            warn!("local playback update failed: {e}");
+        }
+    })
+    .await;
 }

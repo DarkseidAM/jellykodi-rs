@@ -633,6 +633,7 @@ async fn apply_kodisync(
 ) -> Result<()> {
     let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
     let map_path = cfg.map_db_path.clone();
+    let batch_epoch = state.userdata_epoch();
     let mut to_insert = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
     let mut queued_ids = std::collections::HashSet::new();
@@ -822,14 +823,44 @@ async fn apply_kodisync(
         _ => 3u8,
     });
     if !to_insert.is_empty() {
-        let client_db = client.clone();
-        let cast_limit = cfg.cast_limit;
-        tokio::task::spawn_blocking(move || {
-            insert_live_items(&videos, &map_path, &client_db, &to_insert, cast_limit)
-        })
-        .await
-        .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
+        insert_live_items_guarded(
+            state,
+            &videos,
+            &map_path,
+            client,
+            &to_insert,
+            cfg.cast_limit,
+            batch_epoch,
+        )
+        .await?;
     }
+    Ok(())
+}
+
+async fn insert_live_items_guarded(
+    state: &Arc<AppState>,
+    videos: &std::path::Path,
+    map_path: &std::path::Path,
+    client: &JellyfinClient,
+    to_insert: &[JellyfinItem],
+    cast_limit: usize,
+    expected_epoch: u64,
+) -> Result<()> {
+    let _guard = state.userdata_lock.lock().await;
+    if state.has_any_in_flight_userdata().await || state.userdata_epoch() != expected_epoch {
+        return Err(JellyError::Other(
+            "delta insert superseded by local playback".into(),
+        ));
+    }
+    let videos_db = videos.to_path_buf();
+    let map_db = map_path.to_path_buf();
+    let client_db = client.clone();
+    let items_db = to_insert.to_vec();
+    tokio::task::spawn_blocking(move || {
+        insert_live_items(&videos_db, &map_db, &client_db, &items_db, cast_limit)
+    })
+    .await
+    .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
     Ok(())
 }
 
@@ -1146,5 +1177,113 @@ mod tests {
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(play_count_after, None);
+    }
+
+    #[tokio::test]
+    async fn ipc_and_delta_write_orders_and_queued_insert_race_are_safe() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().to_path_buf();
+        let videos = db_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let state = AppState::new();
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let movie = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie 1".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[movie], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        drop(conn);
+
+        let watched_snap = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie 1".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(1),
+                played: true,
+                position_ticks: Some(0),
+                last_played: Some("2026-12-05T11:00:00Z".into()),
+            }),
+            ..Default::default()
+        };
+
+        // Write Order A: delta writes watched=1 first, then IPC stop (stopped_ok=true, get_item=None) runs.
+        let ep_a = state.userdata_epoch();
+        apply_userdata_guarded(&state, &videos, &map_path, "m1", &watched_snap, ep_a)
+            .await
+            .unwrap();
+        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "m1", 950.0, 1000.0, true, None).await;
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count_a: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_a, Some(1), "delta-first then IPC post-report must not double-count");
+        drop(conn);
+
+        // Write Order B: delta captures epoch, IPC completes playback, then stale unwatched delta arrives.
+        let ep_b = state.userdata_epoch();
+        state.begin_local_userdata("m1").await;
+        crate::ipc::apply_stop_local_update(
+            &db_dir,
+            &map_path,
+            "m1",
+            950.0,
+            1000.0,
+            true,
+            Some(watched_snap.clone()),
+        )
+        .await;
+        state.end_local_userdata("m1").await;
+        let stale_unwatched = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie 1".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(0),
+                played: false,
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            apply_userdata_guarded(&state, &videos, &map_path, "m1", &stale_unwatched, ep_b)
+                .await
+                .is_err()
+        );
+
+        // Queued-insertion race: unmapped item queued at batch_epoch, local playback intervenes before insert.
+        let batch_epoch = state.userdata_epoch();
+        let new_movie = JellyfinItem {
+            id: "m-new".into(),
+            name: "New Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(0),
+                played: false,
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        state.begin_local_userdata("m-new").await;
+        state.end_local_userdata("m-new").await;
+        assert!(
+            insert_live_items_guarded(&state, &videos, &map_path, &client, &[new_movie], 0, batch_epoch)
+                .await
+                .is_err()
+        );
+        assert!(MapDb::lookup(&map_path, "m-new").unwrap().is_none());
     }
 }

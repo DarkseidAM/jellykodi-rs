@@ -104,6 +104,10 @@ impl AppState {
             > 0
     }
 
+    pub async fn has_any_in_flight_userdata(&self) -> bool {
+        !self.in_flight_userdata.read().await.is_empty()
+    }
+
     pub fn bump_library_gen(&self) {
         self.library_gen.fetch_add(1, Ordering::SeqCst);
     }
