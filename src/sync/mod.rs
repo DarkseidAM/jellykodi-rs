@@ -2,19 +2,19 @@ pub mod schema;
 
 use crate::config::Config;
 use crate::error::{JellyError, Result};
-use crate::jellyfin::types::JellyfinItem;
 use crate::jellyfin::JellyfinClient;
+use crate::jellyfin::types::JellyfinItem;
 use crate::state::AppState;
 use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
-    apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db, insert_live_items,
-    open_fresh_db, refresh_item_versions, swap_into_place, FkCache, MapDb,
+    FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
+    insert_live_items, open_fresh_db, refresh_item_versions, swap_into_place,
 };
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -32,14 +32,21 @@ const SYNC_FIELDS_LEAN: &str = "DateCreated,PremiereDate,CommunityRating,Officia
 /// Commit SQLite every N items inside a pass (fewer fsyncs on eMMC).
 const SQLITE_COMMIT_EVERY: usize = 4500;
 
+/// KodiSyncQueue stamps an add when it is queued, then publishes after this inactivity delay.
+/// A checkpoint taken at request time can sit past an item that is not visible yet.
+const KODISYNC_PUBLISH_DELAY_SECS: i64 = 5;
+
+fn delta_checkpoint_at(started: chrono::DateTime<Utc>) -> String {
+    (started - chrono::Duration::seconds(KODISYNC_PUBLISH_DELAY_SECS)).to_rfc3339()
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_all_widgets(&client, &state).await {
         warn!("initial widget refresh failed: {e}");
         *state.last_error.write().await = Some(e.to_string());
     }
 
-    let map_empty =
-        !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
+    let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
     if map_empty {
         info!("map db empty — starting initial full sync");
         if let Err(e) = full_sync(&client, &cfg, &state).await {
@@ -51,17 +58,21 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
         .ok()
         .flatten()
-        .or_else(|| MapDb::get_meta(&cfg.map_db_path, "last_full_sync").ok().flatten())
+        .or_else(|| {
+            MapDb::get_meta(&cfg.map_db_path, "last_full_sync")
+                .ok()
+                .flatten()
+        })
         .unwrap_or_else(|| Utc::now().to_rfc3339());
     if !map_empty {
         if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
             warn!("startup sibling_map backfill failed: {e}");
         }
-        let now = Utc::now().to_rfc3339();
+        let started = Utc::now();
         if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
             warn!("startup delta sync failed: {e}");
         } else {
-            last_delta = now;
+            last_delta = delta_checkpoint_at(started);
             let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
         }
     }
@@ -88,11 +99,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("delta sibling_map backfill failed: {e}");
                 }
-                let now = Utc::now().to_rfc3339();
+                let started = Utc::now();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
                     warn!("delta sync failed: {e}");
                 } else {
-                    last_delta = now;
+                    last_delta = delta_checkpoint_at(started);
                     let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 }
                 let _ = widgets::refresh_all_widgets(&client, &state).await;
@@ -104,11 +115,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("poll sibling_map backfill failed: {e}");
                 }
-                let now = Utc::now().to_rfc3339();
+                let started = Utc::now();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
                     warn!("kodisync poll failed: {e}");
                 } else {
-                    last_delta = now;
+                    last_delta = delta_checkpoint_at(started);
                     let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 }
                 let _ = widgets::refresh_all_widgets(&client, &state).await;
@@ -210,9 +221,10 @@ async fn full_sync_inner(
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
-            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map)
-                .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
-                .and_then(|()| MapDb::set_meta(&map_path, "sibling_map_v", "1"));
+            let map_result =
+                MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map)
+                    .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
+                    .and_then(|()| MapDb::set_meta(&map_path, "sibling_map_v", "1"));
             Ok((live, map_result))
         })
         .await
@@ -250,9 +262,7 @@ struct SyncPass<'a> {
 }
 
 /// Fetch one IncludeItemTypes set with overlapping HTTP + single-threaded SQLite writer.
-async fn sync_pass(
-    pass: SyncPass<'_>,
-) -> Result<(rusqlite::Connection, FkCache, u64)> {
+async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache, u64)> {
     let SyncPass {
         client,
         cfg,
@@ -267,54 +277,49 @@ async fn sync_pass(
     let page = cfg.sync_page_size;
     let t_pass = Instant::now();
 
-    let first = client
-        .items_page(include_types, 0, page, fields)
-        .await?;
-    let total = first
-        .total_record_count
-        .unwrap_or(first.items.len() as u64);
+    let first = client.items_page(include_types, 0, page, fields).await?;
+    let total = first.total_record_count.unwrap_or(first.items.len() as u64);
     info!(pass = pass_name, total, "sync pass begin");
 
     let (tx, rx) = mpsc::channel::<Vec<JellyfinItem>>(8);
     let client_db = client.clone();
 
-    let writer = tokio::task::spawn_blocking(move || -> Result<(rusqlite::Connection, FkCache, u64)> {
-        let mut conn = conn;
-        let mut cache = cache;
-        let mut buf: Vec<JellyfinItem> = Vec::with_capacity(SQLITE_COMMIT_EVERY);
-        let mut written = 0u64;
-        let mut rx = rx;
+    let writer =
+        tokio::task::spawn_blocking(move || -> Result<(rusqlite::Connection, FkCache, u64)> {
+            let mut conn = conn;
+            let mut cache = cache;
+            let mut buf: Vec<JellyfinItem> = Vec::with_capacity(SQLITE_COMMIT_EVERY);
+            let mut written = 0u64;
+            let mut rx = rx;
 
-        let mut flush = |buf: &mut Vec<JellyfinItem>,
-                         conn: &mut rusqlite::Connection,
-                         cache: &mut FkCache|
-         -> Result<()> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            let t0 = Instant::now();
-            let n = buf.len();
-            bulk_insert_items(conn, cache, &client_db, buf, cast_limit)?;
-            written += n as u64;
-            info!(
-                db_ms = t0.elapsed().as_millis() as u64,
-                n,
-                written,
-                "sqlite flush"
-            );
-            buf.clear();
-            Ok(())
-        };
+            let mut flush = |buf: &mut Vec<JellyfinItem>,
+                             conn: &mut rusqlite::Connection,
+                             cache: &mut FkCache|
+             -> Result<()> {
+                if buf.is_empty() {
+                    return Ok(());
+                }
+                let t0 = Instant::now();
+                let n = buf.len();
+                bulk_insert_items(conn, cache, &client_db, buf, cast_limit)?;
+                written += n as u64;
+                info!(
+                    db_ms = t0.elapsed().as_millis() as u64,
+                    n, written, "sqlite flush"
+                );
+                buf.clear();
+                Ok(())
+            };
 
-        while let Some(batch) = rx.blocking_recv() {
-            buf.extend(batch);
-            if buf.len() >= SQLITE_COMMIT_EVERY {
-                flush(&mut buf, &mut conn, &mut cache)?;
+            while let Some(batch) = rx.blocking_recv() {
+                buf.extend(batch);
+                if buf.len() >= SQLITE_COMMIT_EVERY {
+                    flush(&mut buf, &mut conn, &mut cache)?;
+                }
             }
-        }
-        flush(&mut buf, &mut conn, &mut cache)?;
-        Ok((conn, cache, written))
-    });
+            flush(&mut buf, &mut conn, &mut cache)?;
+            Ok((conn, cache, written))
+        });
 
     // Page 0
     let first_items = attach_movie_versions(client, filter_primary_versions(first.items)).await?;
@@ -401,10 +406,8 @@ async fn fetch_media_sources_with_retry(
                     n = ids.len(),
                     "transient error fetching media sources ({e}); retrying"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    500 * u64::from(attempts),
-                ))
-                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempts)))
+                    .await;
             }
             Err(e) => return Err(e),
         }
@@ -636,6 +639,61 @@ async fn delta_sync(
     }
 }
 
+/// Remembers sibling versions skipped in a delta batch until parent reconciliation finishes.
+#[derive(Default)]
+struct SiblingQueue {
+    selected_for: std::collections::HashMap<String, String>,
+    fallbacks: std::collections::HashMap<String, Vec<JellyfinItem>>,
+    promoted: std::collections::HashMap<String, String>,
+}
+
+impl SiblingQueue {
+    fn represented(&self, item_id: &str, siblings: &[String]) -> Option<String> {
+        std::iter::once(item_id)
+            .chain(siblings.iter().map(String::as_str))
+            .find_map(|id| self.selected_for.get(id).cloned())
+    }
+
+    fn defer(&mut self, selected: String, item: JellyfinItem) {
+        self.fallbacks.entry(selected).or_default().push(item);
+    }
+
+    fn mark_selected(&mut self, item_id: &str, siblings: &[String]) {
+        self.selected_for
+            .insert(item_id.to_string(), item_id.to_string());
+        for sib in siblings {
+            self.selected_for.insert(sib.clone(), item_id.to_string());
+        }
+    }
+
+    /// One fallback whose selected item is no longer queued. A survivor stays the only insert.
+    fn promote_one(&mut self, present: &std::collections::HashSet<String>) -> Option<JellyfinItem> {
+        let keys: Vec<String> = self.fallbacks.keys().cloned().collect();
+        for selected in keys {
+            if present.contains(&selected) {
+                self.fallbacks.remove(&selected);
+                continue;
+            }
+            if let Some(prev) = self.promoted.get(&selected)
+                && present.contains(prev)
+            {
+                self.fallbacks.remove(&selected);
+                continue;
+            }
+            let Some(alts) = self.fallbacks.get_mut(&selected) else {
+                continue;
+            };
+            if alts.is_empty() {
+                continue;
+            }
+            let alt = alts.remove(0);
+            self.promoted.insert(selected, alt.id.clone());
+            return Some(alt);
+        }
+        None
+    }
+}
+
 async fn apply_kodisync(
     client: &JellyfinClient,
     cfg: &Config,
@@ -648,6 +706,7 @@ async fn apply_kodisync(
     let mut to_insert = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
     let mut queued_ids = std::collections::HashSet::new();
+    let mut sibling_queue = SiblingQueue::default();
     for it in items {
         let Some(id) = it.item_id.as_deref() else {
             continue;
@@ -672,17 +731,23 @@ async fn apply_kodisync(
                         let videos_del = videos.clone();
                         let map_del = map_path.clone();
                         let id_del = id.to_string();
-                        tokio::task::spawn_blocking(move || delete_mapped(&videos_del, &map_del, &id_del))
-                            .await
-                            .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                        tokio::task::spawn_blocking(move || {
+                            delete_mapped(&videos_del, &map_del, &id_del)
+                        })
+                        .await
+                        .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
                         continue;
                     }
                     Err(e) => {
-                        return Err(JellyError::Other(format!("delta get_item {id} failed: {e}")));
+                        return Err(JellyError::Other(format!(
+                            "delta get_item {id} failed: {e}"
+                        )));
                     }
                 };
                 if let Some(pid) = alternate_primary_id(&item) {
-                    if !rebuilt.contains(pid) && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some() {
+                    if !rebuilt.contains(pid)
+                        && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some()
+                    {
                         match client.get_item(pid).await {
                             Ok(primary) => {
                                 let _guard = state.userdata_lock.lock().await;
@@ -719,7 +784,10 @@ async fn apply_kodisync(
                 }
                 apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await?;
                 let known = MapDb::lookup(&map_path, id).unwrap_or(None).is_some();
-                if known && matches!(item.item_type.as_str(), "Movie" | "Episode") && !rebuilt.contains(id) {
+                if known
+                    && matches!(item.item_type.as_str(), "Movie" | "Episode")
+                    && !rebuilt.contains(id)
+                {
                     let videos_v = videos.clone();
                     let map_v = map_path.clone();
                     let item_v = item.clone();
@@ -734,7 +802,8 @@ async fn apply_kodisync(
                 let keep = matches!(kind, "Movie" | "Series" | "Season" | "Episode" | "BoxSet");
                 if !known && keep && it.change_type.as_deref() != Some("Removed") {
                     if matches!(kind, "Episode" | "Movie") {
-                        let siblings = crate::jellyfin::sibling_version_ids(&item.id, Some(&item), &[]);
+                        let siblings =
+                            crate::jellyfin::sibling_version_ids(&item.id, Some(&item), &[]);
                         if let Some(mapped_sib) = siblings
                             .iter()
                             .find(|sib| MapDb::lookup(&map_path, sib).unwrap_or(None).is_some())
@@ -766,11 +835,15 @@ async fn apply_kodisync(
                                             apply_item_userdata(&videos_v, &map_v, &sib_id, ud_src)
                                         })
                                         .await
-                                        .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
+                                        .map_err(
+                                            |e| JellyError::Other(format!("version join: {e}")),
+                                        )??;
                                         rebuilt.insert(mapped_sib.clone());
                                     }
                                     Err(e) if is_missing_item(&e) => {
-                                        warn!("delta sibling {mapped_sib} is gone: {e}; reconciling stale mapping");
+                                        warn!(
+                                            "delta sibling {mapped_sib} is gone: {e}; reconciling stale mapping"
+                                        );
                                         let videos_del = videos.clone();
                                         let map_del = map_path.clone();
                                         let sib_del = mapped_sib.clone();
@@ -778,7 +851,9 @@ async fn apply_kodisync(
                                             delete_mapped(&videos_del, &map_del, &sib_del)
                                         })
                                         .await
-                                        .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                                        .map_err(
+                                            |e| JellyError::Other(format!("delete join: {e}")),
+                                        )??;
                                         sib_gone = true;
                                     }
                                     Err(e) => {
@@ -789,12 +864,7 @@ async fn apply_kodisync(
                                 }
                             } else {
                                 apply_userdata_guarded(
-                                    state,
-                                    &videos,
-                                    &map_path,
-                                    mapped_sib,
-                                    &item,
-                                    ud_epoch,
+                                    state, &videos, &map_path, mapped_sib, &item, ud_epoch,
                                 )
                                 .await?;
                             }
@@ -802,11 +872,11 @@ async fn apply_kodisync(
                                 continue;
                             }
                         }
-                        if queued_ids.contains(&item.id)
-                            || siblings.iter().any(|sib| queued_ids.contains(sib))
-                        {
+                        if let Some(selected) = sibling_queue.represented(&item.id, &siblings) {
+                            sibling_queue.defer(selected, item);
                             continue;
                         }
+                        sibling_queue.mark_selected(&item.id, &siblings);
                         for sib in siblings {
                             queued_ids.insert(sib);
                         }
@@ -827,6 +897,22 @@ async fn apply_kodisync(
         |id| async move { client.get_item(&id).await },
     )
     .await?;
+    loop {
+        let present: std::collections::HashSet<String> =
+            to_insert.iter().map(|it| it.id.clone()).collect();
+        let Some(alt) = sibling_queue.promote_one(&present) else {
+            break;
+        };
+        queued_ids.insert(alt.id.clone());
+        to_insert.push(alt);
+        ensure_parent_seasons(
+            &mut to_insert,
+            &mut queued_ids,
+            &map_path,
+            |id| async move { client.get_item(&id).await },
+        )
+        .await?;
+    }
     to_insert.sort_by_key(|it| match it.item_type.as_str() {
         "Movie" | "Series" | "BoxSet" => 0u8,
         "Season" => 1u8,
@@ -858,7 +944,7 @@ async fn insert_live_items_guarded(
     expected_epoch: u64,
 ) -> Result<()> {
     let _guard = state.userdata_lock.lock().await;
-    if state.has_any_in_flight_userdata().await || state.userdata_epoch() != expected_epoch {
+    if queued_insert_blocked(state, to_insert, expected_epoch).await {
         return Err(JellyError::Other(
             "delta insert superseded by local playback".into(),
         ));
@@ -875,6 +961,53 @@ async fn insert_live_items_guarded(
     Ok(())
 }
 
+async fn queued_insert_blocked(
+    state: &Arc<AppState>,
+    to_insert: &[JellyfinItem],
+    expected_epoch: u64,
+) -> bool {
+    for item in to_insert {
+        let mut ids = crate::jellyfin::sibling_version_ids(&item.id, Some(item), &[]);
+        ids.push(item.id.clone());
+        for id in ids {
+            if state.userdata_begun_epoch(&id) > expected_epoch
+                || state.is_local_userdata_in_flight(&id).await
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn related_userdata_ids(
+    map_path: &std::path::Path,
+    target_id: &str,
+    item: &JellyfinItem,
+) -> Vec<String> {
+    let mut ids = crate::jellyfin::sibling_version_ids(target_id, Some(item), &[]);
+    let mut push = |id: String| {
+        if !id.is_empty() && !ids.iter().any(|existing| existing == &id) {
+            ids.push(id);
+        }
+    };
+    push(target_id.to_string());
+    if let Ok(Some(primary)) = MapDb::lookup_sibling(map_path, target_id) {
+        if let Ok(siblings) = MapDb::sibling_ids(map_path, &primary) {
+            for sib in siblings {
+                push(sib);
+            }
+        }
+        push(primary);
+    }
+    if let Ok(siblings) = MapDb::sibling_ids(map_path, target_id) {
+        for sib in siblings {
+            push(sib);
+        }
+    }
+    ids
+}
+
 async fn apply_userdata_guarded(
     state: &Arc<AppState>,
     videos: &std::path::Path,
@@ -883,10 +1016,16 @@ async fn apply_userdata_guarded(
     item: &JellyfinItem,
     expected_epoch: u64,
 ) -> Result<()> {
+    let related = related_userdata_ids(map_path, target_id, item);
     let _guard = state.userdata_lock.lock().await;
-    if state.is_local_userdata_in_flight(target_id).await
-        || state.userdata_epoch() != expected_epoch
-    {
+    let mut alias_in_flight = false;
+    for id in &related {
+        if state.is_local_userdata_in_flight(id).await {
+            alias_in_flight = true;
+            break;
+        }
+    }
+    if alias_in_flight || state.userdata_epoch() != expected_epoch {
         return Err(JellyError::Other(format!(
             "delta userdata for {target_id} superseded by local playback"
         )));
@@ -1007,20 +1146,28 @@ pub async fn ensure_sibling_map_backfilled(
 }
 
 /// Backfill `sibling_map` for existing `jellykodi_map.db` databases upgraded from before v0.5.3.
-pub async fn backfill_sibling_map(client: &JellyfinClient, map_path: &std::path::Path) -> Result<()> {
+pub async fn backfill_sibling_map(
+    client: &JellyfinClient,
+    map_path: &std::path::Path,
+) -> Result<()> {
     const PAGE: u32 = 500;
     let mut start = 0u32;
     let mut multi_ids = Vec::new();
     loop {
         let env = client
-            .items_page("Movie,Episode", start, PAGE, "MediaSourceCount,PrimaryVersionId")
+            .items_page(
+                "Movie,Episode",
+                start,
+                PAGE,
+                "MediaSourceCount,PrimaryVersionId",
+            )
             .await?;
         let n = env.items.len() as u32;
         for it in env.items {
-            if it.media_source_count.unwrap_or(0) > 1
-                && alternate_primary_id(&it).is_none()
-                && MapDb::lookup(map_path, &it.id).unwrap_or(None).is_some()
-            {
+            if it.media_source_count.unwrap_or(0) <= 1 || alternate_primary_id(&it).is_some() {
+                continue;
+            }
+            if MapDb::lookup(map_path, &it.id)?.is_some() {
                 multi_ids.push(it.id);
             }
         }
@@ -1030,19 +1177,54 @@ pub async fn backfill_sibling_map(client: &JellyfinClient, map_path: &std::path:
         start += PAGE;
     }
     let mut pairs = Vec::new();
+    let mut missing = Vec::new();
     for chunk in multi_ids.chunks(50) {
         let fetched = fetch_media_sources_with_retry(client, chunk).await?;
+        let mut covered = std::collections::HashSet::new();
         for (primary_id, sources) in fetched {
+            covered.insert(primary_id.clone());
             for src in sources {
                 if !src.id.is_empty() && src.id != primary_id {
                     pairs.push((src.id, primary_id.clone()));
                 }
             }
         }
+        for id in chunk {
+            if !covered.contains(id) {
+                missing.push(id.clone());
+            }
+        }
+    }
+    for id in missing {
+        match client.get_item(&id).await {
+            Err(e) if is_missing_item(&e) => {}
+            Ok(item) if alternate_primary_id(&item).is_some() => {}
+            Ok(item) if item.media_source_count.is_some_and(|count| count <= 1) => {}
+            Ok(item) => {
+                let Some(sources) = item
+                    .media_sources
+                    .clone()
+                    .filter(|sources| !sources.is_empty())
+                else {
+                    return Err(JellyError::Other(format!(
+                        "sibling backfill missing media sources for {id}"
+                    )));
+                };
+                for src in sources {
+                    if !src.id.is_empty() && src.id != id {
+                        pairs.push((src.id, id.clone()));
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
     MapDb::upsert_siblings(map_path, &pairs)?;
     MapDb::set_meta(map_path, "sibling_map_v", "1")?;
-    info!(siblings = pairs.len(), "backfilled sibling_map for existing map db");
+    info!(
+        siblings = pairs.len(),
+        "backfilled sibling_map for existing map db"
+    );
     Ok(())
 }
 
@@ -1097,14 +1279,82 @@ mod tests {
     }
 
     #[test]
+    fn delta_checkpoint_lags_the_queue_publish_delay() {
+        let started = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let saved = chrono::DateTime::parse_from_rfc3339(&delta_checkpoint_at(started)).unwrap();
+        assert_eq!(
+            saved.timestamp(),
+            (started - chrono::Duration::seconds(KODISYNC_PUBLISH_DELAY_SECS)).timestamp()
+        );
+    }
+
+    #[test]
+    fn vanished_selected_sibling_promotes_one_deferred_copy() {
+        let episode = |id: &str| JellyfinItem {
+            id: id.into(),
+            name: "Episode".into(),
+            item_type: "Episode".into(),
+            ..Default::default()
+        };
+        let mut queue = SiblingQueue::default();
+        queue.mark_selected("a", &["b".into(), "c".into()]);
+        let selected = queue
+            .represented("b", &["a".into()])
+            .expect("b is deferred behind a");
+        queue.defer(selected.clone(), episode("b"));
+        queue.defer(selected, episode("c"));
+
+        let promoted = queue
+            .promote_one(&std::collections::HashSet::new())
+            .expect("b replaces vanished a");
+        assert_eq!(promoted.id, "b");
+        let mut survived = std::collections::HashSet::new();
+        survived.insert(promoted.id);
+        assert!(queue.promote_one(&survived).is_none());
+
+        let mut dropped = SiblingQueue::default();
+        dropped.mark_selected("a", &["b".into(), "c".into()]);
+        dropped.defer("a".into(), episode("b"));
+        dropped.defer("a".into(), episode("c"));
+        assert_eq!(
+            dropped
+                .promote_one(&std::collections::HashSet::new())
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert_eq!(
+            dropped
+                .promote_one(&std::collections::HashSet::new())
+                .unwrap()
+                .id,
+            "c"
+        );
+    }
+
+    #[test]
     fn transient_error_classifies_retryable_statuses_only() {
         assert!(is_transient_error(&JellyError::Offline));
-        assert!(is_transient_error(&JellyError::Api("503 Service Unavailable".into())));
-        assert!(is_transient_error(&JellyError::Api("429 Too Many Requests".into())));
-        assert!(is_transient_error(&JellyError::Api("408 Request Timeout".into())));
-        assert!(!is_transient_error(&JellyError::Api("404 Not Found".into())));
-        assert!(!is_transient_error(&JellyError::Api("400 Bad Request".into())));
-        assert!(!is_transient_error(&JellyError::Other("parse failure".into())));
+        assert!(is_transient_error(&JellyError::Api(
+            "503 Service Unavailable".into()
+        )));
+        assert!(is_transient_error(&JellyError::Api(
+            "429 Too Many Requests".into()
+        )));
+        assert!(is_transient_error(&JellyError::Api(
+            "408 Request Timeout".into()
+        )));
+        assert!(!is_transient_error(&JellyError::Api(
+            "404 Not Found".into()
+        )));
+        assert!(!is_transient_error(&JellyError::Api(
+            "400 Bad Request".into()
+        )));
+        assert!(!is_transient_error(&JellyError::Other(
+            "parse failure".into()
+        )));
     }
 
     #[tokio::test]
@@ -1155,19 +1405,26 @@ mod tests {
             ..Default::default()
         }];
         let mut queued_err = std::collections::HashSet::from(["ep2".to_string()]);
-        let res = ensure_parent_seasons(&mut to_insert_err, &mut queued_err, &map_path, |id| async move {
-            match id.as_str() {
-                "old-season" | "missing-new-season" => Err(JellyError::Api("404 Not Found".into())),
-                "ep2" => Ok(JellyfinItem {
-                    id: "ep2".into(),
-                    name: "Ep 2".into(),
-                    item_type: "Episode".into(),
-                    season_id: Some("missing-new-season".into()),
-                    ..Default::default()
-                }),
-                other => Err(JellyError::Api(format!("unexpected {other}"))),
-            }
-        })
+        let res = ensure_parent_seasons(
+            &mut to_insert_err,
+            &mut queued_err,
+            &map_path,
+            |id| async move {
+                match id.as_str() {
+                    "old-season" | "missing-new-season" => {
+                        Err(JellyError::Api("404 Not Found".into()))
+                    }
+                    "ep2" => Ok(JellyfinItem {
+                        id: "ep2".into(),
+                        name: "Ep 2".into(),
+                        item_type: "Episode".into(),
+                        season_id: Some("missing-new-season".into()),
+                        ..Default::default()
+                    }),
+                    other => Err(JellyError::Api(format!("unexpected {other}"))),
+                }
+            },
+        )
         .await;
         assert!(res.is_err());
     }
@@ -1218,32 +1475,57 @@ mod tests {
         let epoch_before = state.userdata_epoch();
         state.begin_local_userdata("sib-1").await;
         assert!(
-            apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, epoch_before)
-                .await
-                .is_err()
+            apply_userdata_guarded(
+                &state,
+                &videos,
+                &map_path,
+                "sib-1",
+                &stale_unwatched,
+                epoch_before
+            )
+            .await
+            .is_err()
         );
         {
             let _guard = state.userdata_lock.lock().await;
             state.end_local_userdata_locked("sib-1").await;
         }
         assert!(
-            apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, epoch_before)
-                .await
-                .is_err()
+            apply_userdata_guarded(
+                &state,
+                &videos,
+                &map_path,
+                "sib-1",
+                &stale_unwatched,
+                epoch_before
+            )
+            .await
+            .is_err()
         );
 
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let play_count: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(play_count, Some(1), "stale sibling snapshot must not clear watched state");
+        assert_eq!(
+            play_count,
+            Some(1),
+            "stale sibling snapshot must not clear watched state"
+        );
         drop(conn);
 
         // Case 2: fresh epoch with no intervening local mutation -> intentional unwatch succeeds.
         let fresh_epoch = state.userdata_epoch();
-        apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, fresh_epoch)
-            .await
-            .unwrap();
+        apply_userdata_guarded(
+            &state,
+            &videos,
+            &map_path,
+            "sib-1",
+            &stale_unwatched,
+            fresh_epoch,
+        )
+        .await
+        .unwrap();
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let play_count_after: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
@@ -1293,12 +1575,17 @@ mod tests {
         apply_userdata_guarded(&state, &videos, &map_path, "m1", &watched_snap, ep_a)
             .await
             .unwrap();
-        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "m1", 950.0, 1000.0, true, None).await;
+        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "m1", 950.0, 1000.0, true, None)
+            .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_a: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count_a, Some(1), "delta-first then IPC post-report must not double-count");
+        assert_eq!(
+            count_a,
+            Some(1),
+            "delta-first then IPC post-report must not double-count"
+        );
         drop(conn);
 
         // Write Order B: delta captures epoch, IPC completes playback, then stale unwatched delta arrives.
@@ -1358,11 +1645,46 @@ mod tests {
             state.end_local_userdata_locked("m-new").await;
         }
         assert!(
-            insert_live_items_guarded(&state, &videos, &map_path, &client, &[new_movie], 0, batch_epoch)
-                .await
-                .is_err()
+            insert_live_items_guarded(
+                &state,
+                &videos,
+                &map_path,
+                &client,
+                &[new_movie],
+                0,
+                batch_epoch
+            )
+            .await
+            .is_err()
         );
         assert!(MapDb::lookup(&map_path, "m-new").unwrap().is_none());
+
+        // Playback of a different title must not reject an unrelated queued insert.
+        let other_epoch = state.userdata_epoch();
+        state.begin_local_userdata("someone-else").await;
+        {
+            let _guard = state.userdata_lock.lock().await;
+            state.end_local_userdata_locked("someone-else").await;
+        }
+        let unrelated = JellyfinItem {
+            id: "m-other".into(),
+            name: "Other Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        insert_live_items_guarded(
+            &state,
+            &videos,
+            &map_path,
+            &client,
+            &[unrelated],
+            0,
+            other_epoch,
+        )
+        .await
+        .unwrap();
+        assert!(MapDb::lookup(&map_path, "m-other").unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1481,7 +1803,9 @@ mod tests {
             "duration": 1000.0
         })
         .to_string();
-        crate::ipc::handle_event(&ev, &client, &state).await.unwrap();
+        crate::ipc::handle_event(&ev, &client, &state)
+            .await
+            .unwrap();
 
         // Wait for the spawned IPC stop task to finish updating MyVideos.
         let mut count = None;
@@ -1497,7 +1821,11 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert_eq!(count, Some(1), "IPC stop on unmapped sib-alt must mark mapped sib-primary watched");
+        assert_eq!(
+            count,
+            Some(1),
+            "IPC stop on unmapped sib-alt must mark mapped sib-primary watched"
+        );
 
         // 2. Now run full apply_kodisync on sib-alt; it refreshes sib-primary and stays idempotent at 1.
         let delta_items = vec![crate::jellyfin::types::KodiSyncQueueItem {
@@ -1505,7 +1833,9 @@ mod tests {
             item_type: Some("Episode".into()),
             change_type: Some("Updated".into()),
         }];
-        apply_kodisync(&client, &cfg, &state, &delta_items).await.unwrap();
+        apply_kodisync(&client, &cfg, &state, &delta_items)
+            .await
+            .unwrap();
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_after_delta: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
@@ -1545,13 +1875,29 @@ mod tests {
                 let fgi = std::sync::Arc::clone(&fgi_srv);
                 let played = std::sync::Arc::clone(&played_srv);
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut buf = Vec::new();
+                    loop {
+                        let mut tmp = [0u8; 1024];
+                        let n = match tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            sock.read(&mut tmp),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
                     let first_line = req.lines().next().unwrap_or("");
                     if first_line.starts_with("POST /Sessions/Playing/Stopped") {
                         played.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                         let _ = sock.write_all(resp.as_bytes()).await;
                         return;
                     }
@@ -1688,7 +2034,7 @@ mod tests {
         let delta_client = client.clone();
         let delta_cfg = cfg.clone();
         let delta_state = Arc::clone(&state);
-        let delta_task = tokio::spawn(async move {
+        let mut delta_task = tokio::spawn(async move {
             let items = vec![crate::jellyfin::types::KodiSyncQueueItem {
                 item_id: Some("sib-alt".into()),
                 item_type: Some("Episode".into()),
@@ -1697,7 +2043,13 @@ mod tests {
             apply_kodisync(&delta_client, &delta_cfg, &delta_state, &items).await
         });
 
-        primary_fetched.notified().await;
+        tokio::select! {
+            _ = primary_fetched.notified() => {}
+            res = &mut delta_task => panic!("delta finished before sib-primary request: {res:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                panic!("timed out waiting for sib-primary request");
+            }
+        }
 
         // 2. While delta is paused mid-flight, IPC stop runs for unmapped sib-alt with get_item returning 500.
         fail_get_item.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1710,12 +2062,18 @@ mod tests {
             "duration": 1000.0
         })
         .to_string();
-        crate::ipc::handle_event(&ev, &client, &state).await.unwrap();
+        crate::ipc::handle_event(&ev, &client, &state)
+            .await
+            .unwrap();
         for _ in 0..40 {
-            if !state.has_any_in_flight_userdata().await && played_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            if !state.has_any_in_flight_userdata().await
+                && played_flag.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 let conn = rusqlite::Connection::open(&videos).unwrap();
                 let c: Option<i64> = conn
-                    .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+                    .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| {
+                        r.get(0)
+                    })
                     .unwrap();
                 if c == Some(1) {
                     break;
@@ -1727,7 +2085,9 @@ mod tests {
         // Verify fallback updated the mapped primary row even though get_item failed.
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_after_ipc: Option<i64> = conn
-            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(count_after_ipc, Some(1));
         drop(conn);
@@ -1739,7 +2099,9 @@ mod tests {
 
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_after_stale_delta: Option<i64> = conn
-            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(count_after_stale_delta, Some(1));
 
@@ -1836,13 +2198,22 @@ mod tests {
         drop(conn);
 
         // Simulate IPC stop on highest-ranked unmapped sibling sib-uhd with get_item returning None (500).
-        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None).await;
+        crate::ipc::apply_stop_local_update(
+            &db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None,
+        )
+        .await;
 
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count: Option<i64> = conn
-            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(count, Some(1), "highest-ranked unmapped default sibling must update mapped primary row");
+        assert_eq!(
+            count,
+            Some(1),
+            "highest-ranked unmapped default sibling must update mapped primary row"
+        );
     }
 
     #[tokio::test]
@@ -1926,19 +2297,42 @@ mod tests {
         // Simulate legacy pre-v0.5.3 map DB: no sibling_map table and no sibling_map_v meta key.
         {
             let mconn = rusqlite::Connection::open(&map_path).unwrap();
-            mconn.execute_batch("DROP TABLE IF EXISTS sibling_map; DELETE FROM meta WHERE k='sibling_map_v';").unwrap();
+            mconn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS sibling_map; DELETE FROM meta WHERE k='sibling_map_v';",
+                )
+                .unwrap();
         }
-        assert!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().is_none());
+        assert!(
+            MapDb::lookup_sibling(&map_path, "sib-uhd")
+                .unwrap()
+                .is_none()
+        );
 
         backfill_sibling_map(&client, &map_path).await.unwrap();
-        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap().as_deref(), Some("1"));
-        assert_eq!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().as_deref(), Some("ep-1080"));
+        assert_eq!(
+            MapDb::get_meta(&map_path, "sibling_map_v")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            MapDb::lookup_sibling(&map_path, "sib-uhd")
+                .unwrap()
+                .as_deref(),
+            Some("ep-1080")
+        );
 
         // Failed-fetch fallback on unmapped sib-uhd now updates ep-1080 without any item refresh.
-        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None).await;
+        crate::ipc::apply_stop_local_update(
+            &db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None,
+        )
+        .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count: Option<i64> = conn
-            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(count, Some(1));
 
@@ -2036,14 +2430,30 @@ mod tests {
         drop(conn);
 
         // First attempt (startup) fails -> marker remains unset so next poll/delta retries.
-        assert!(ensure_sibling_map_backfilled(&client, &map_path).await.is_err());
+        assert!(
+            ensure_sibling_map_backfilled(&client, &map_path)
+                .await
+                .is_err()
+        );
         assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
 
         // Subsequent retry succeeds -> sibling_map populated and marker set to "1".
         fail_server.store(false, std::sync::atomic::Ordering::SeqCst);
-        ensure_sibling_map_backfilled(&client, &map_path).await.unwrap();
-        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap().as_deref(), Some("1"));
-        assert_eq!(MapDb::lookup_sibling(&map_path, "sib-uhd").unwrap().as_deref(), Some("ep-1080"));
+        ensure_sibling_map_backfilled(&client, &map_path)
+            .await
+            .unwrap();
+        assert_eq!(
+            MapDb::get_meta(&map_path, "sibling_map_v")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            MapDb::lookup_sibling(&map_path, "sib-uhd")
+                .unwrap()
+                .as_deref(),
+            Some("ep-1080")
+        );
 
         server_task.abort();
     }

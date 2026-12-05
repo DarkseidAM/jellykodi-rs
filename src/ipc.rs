@@ -10,11 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
-pub async fn serve_socket(
-    path: &Path,
-    client: JellyfinClient,
-    state: Arc<AppState>,
-) -> Result<()> {
+pub async fn serve_socket(path: &Path, client: JellyfinClient, state: Arc<AppState>) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -201,14 +197,18 @@ pub(crate) async fn handle_event(
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
+                let gate = s.stop_gate(&iid).await;
                 tokio::spawn(async move {
+                    let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
                     let stopped_ok = match c
                         .reporting_stopped(&iid, &msid, &psid, position_ticks, duration_ticks)
                         .await
                     {
                         Ok(()) => {
-                            info!("reporting_stopped confirmed for {iid} at {position_ticks} ticks ({pos:.1}s)");
+                            info!(
+                                "reporting_stopped confirmed for {iid} at {position_ticks} ticks ({pos:.1}s)"
+                            );
                             true
                         }
                         Err(e) => {
@@ -238,6 +238,8 @@ pub(crate) async fn handle_event(
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
+                    drop(_stop);
+                    s.release_stop_gate(&iid, &gate).await;
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
                     }
@@ -295,11 +297,7 @@ pub async fn apply_stop_local_update(
             crate::sync::schema::apply_item_userdata(&videos, &map_path, &target_id, item)
         } else if stopped_ok {
             crate::sync::schema::apply_playback_without_increment(
-                &videos,
-                &map_path,
-                &target_id,
-                pos,
-                duration,
+                &videos, &map_path, &target_id, pos, duration,
             )
         } else {
             crate::sync::schema::apply_playback(&videos, &map_path, &target_id, pos, duration)
