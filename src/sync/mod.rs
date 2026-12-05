@@ -185,9 +185,9 @@ async fn full_sync_inner(
     .await?;
 
     link_boxset_membership(client, &mut conn, &cache, concurrency).await?;
-    let map_rows = {
+    let (map_rows, sibling_rows) = {
         let mut cache = cache;
-        cache.take_map()
+        (cache.take_map(), cache.take_siblings())
     };
     let total_seen = n1 + n2 + n3;
     finalize_staging_db(&mut conn)?;
@@ -201,7 +201,8 @@ async fn full_sync_inner(
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
-            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map);
+            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map)
+                .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows));
             Ok((live, map_result))
         })
         .await
@@ -1675,5 +1676,104 @@ mod tests {
         assert_eq!(count_after_stale_delta, Some(1));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_fetch_fallback_updates_mapped_row_for_highest_ranked_unmapped_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().to_path_buf();
+        let videos = db_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        // Mapped primary item is 1080p, while highest-ranked default source is unmapped 2160p sib-uhd.
+        let ep = JellyfinItem {
+            id: "ep-1080".into(),
+            name: "Episode 1".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            media_sources: Some(vec![
+                crate::jellyfin::types::MediaSource {
+                    id: "ep-1080".into(),
+                    path: None,
+                    container: None,
+                    size: None,
+                    bitrate: None,
+                    name: Some("1080p".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![crate::jellyfin::types::MediaStream {
+                        stream_type: "Video".into(),
+                        index: 0,
+                        language: None,
+                        codec: Some("hevc".into()),
+                        is_external: false,
+                        is_text_subtitle: false,
+                        supports_external_stream: false,
+                        delivery_url: None,
+                        is_default: true,
+                        is_forced: false,
+                        width: Some(1920),
+                        height: Some(1080),
+                        channels: None,
+                        aspect_ratio: None,
+                        profile: None,
+                        video_range_type: None,
+                        dv_profile: None,
+                    }]),
+                },
+                crate::jellyfin::types::MediaSource {
+                    id: "sib-uhd".into(),
+                    path: None,
+                    container: None,
+                    size: None,
+                    bitrate: None,
+                    name: Some("2160p".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![crate::jellyfin::types::MediaStream {
+                        stream_type: "Video".into(),
+                        index: 0,
+                        language: None,
+                        codec: Some("hevc".into()),
+                        is_external: false,
+                        is_text_subtitle: false,
+                        supports_external_stream: false,
+                        delivery_url: None,
+                        is_default: true,
+                        is_forced: false,
+                        width: Some(3840),
+                        height: Some(2160),
+                        channels: None,
+                        aspect_ratio: None,
+                        profile: None,
+                        video_range_type: None,
+                        dv_profile: None,
+                    }]),
+                },
+            ]),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        let siblings = cache.take_siblings();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        MapDb::upsert_siblings(&map_path, &siblings).unwrap();
+        drop(conn);
+
+        // Simulate IPC stop on highest-ranked unmapped sibling sib-uhd with get_item returning None (500).
+        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None).await;
+
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count: Option<i64> = conn
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, Some(1), "highest-ranked unmapped default sibling must update mapped primary row");
     }
 }

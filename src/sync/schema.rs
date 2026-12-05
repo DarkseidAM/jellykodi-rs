@@ -37,6 +37,7 @@ pub struct FkCache {
     /// Kodi idShow -> series IMDB (`tt…`). Episodes inherit this even on delta sync.
     show_imdb: FxHashMap<i64, String>,
     map_rows: Vec<MapEntry>,
+    sibling_rows: Vec<(String, String)>,
     pending_versions: Vec<JellyfinItem>,
     next_actor: i64,
     next_genre: i64,
@@ -112,6 +113,7 @@ impl FkCache {
             boxsets: FxHashMap::default(),
             show_imdb: FxHashMap::default(),
             map_rows: Vec::new(),
+            sibling_rows: Vec::new(),
             pending_versions: Vec::new(),
             next_actor: 1,
             next_genre: 1,
@@ -141,6 +143,10 @@ impl FkCache {
 
     pub fn take_map(&mut self) -> Vec<MapEntry> {
         std::mem::take(&mut self.map_rows)
+    }
+
+    pub fn take_siblings(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.sibling_rows)
     }
 
     /// Continue numbering and name tables on a database Kodi already has open.
@@ -447,6 +453,7 @@ fn insert_movie(
     link_names(tx, cache, item.production_locations.as_deref().unwrap_or(&[]), "country", "country_id", "country_link", movie_id, "movie")?;
     cache.movies.insert(item.id.clone(), movie_id);
     remember(cache, &item.id, "movie", movie_id, file_id);
+    remember_siblings(cache, item);
     Ok(())
 }
 
@@ -785,6 +792,7 @@ fn insert_episode(
     }
     link_crew(tx, cache, item, ep_id, "episode")?;
     remember(cache, &item.id, "episode", ep_id, file_id);
+    remember_siblings(cache, item);
     Ok(())
 }
 
@@ -1091,6 +1099,21 @@ fn remember(cache: &mut FkCache, jellyfin_id: &str, kind: &str, kodi_id: i64, fi
         kodi_id,
         file_id,
     });
+}
+
+fn item_sibling_pairs(item: &JellyfinItem) -> Vec<(String, String)> {
+    let Some(sources) = item.media_sources.as_deref() else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .filter(|s| !s.id.is_empty() && s.id != item.id)
+        .map(|s| (s.id.clone(), item.id.clone()))
+        .collect()
+}
+
+fn remember_siblings(cache: &mut FkCache, item: &JellyfinItem) {
+    cache.sibling_rows.extend(item_sibling_pairs(item));
 }
 
 fn actor_id(tx: &rusqlite::Transaction<'_>, cache: &mut FkCache, name: &str) -> Result<i64> {
@@ -1705,6 +1728,7 @@ pub fn insert_live_items(
     hydrate_parents(&mut cache, map_path)?;
     bulk_insert_items(&mut conn, &mut cache, client, items, cast_limit)?;
     MapDb::upsert_rows(map_path, &cache.take_map())?;
+    MapDb::upsert_siblings(map_path, &cache.take_siblings())?;
     Ok(())
 }
 
@@ -1884,11 +1908,17 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     }
     tx.commit()?;
     MapDb::release_version_files(map_path, &removed)?;
+    MapDb::upsert_siblings(map_path, &item_sibling_pairs(item))?;
     Ok(())
 }
 
 fn resolve_file_id(conn: &Connection, map_path: &Path, jellyfin_id: &str) -> Result<Option<i64>> {
     if let Some(row) = MapDb::lookup(map_path, jellyfin_id)? {
+        return Ok((row.file_id > 0).then_some(row.file_id));
+    }
+    if let Some(primary_id) = MapDb::lookup_sibling(map_path, jellyfin_id)?
+        && let Some(row) = MapDb::lookup(map_path, &primary_id)?
+    {
         return Ok((row.file_id > 0).then_some(row.file_id));
     }
     let pattern = format!("%{jellyfin_id}%");
@@ -2133,6 +2163,11 @@ impl MapDb {
                kodi_id INTEGER NOT NULL,
                file_id INTEGER NOT NULL
              );
+             DROP TABLE IF EXISTS sibling_map;
+             CREATE TABLE sibling_map (
+               sibling_id TEXT PRIMARY KEY,
+               primary_id TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
         )?;
         let tx = conn.transaction()?;
@@ -2212,6 +2247,49 @@ impl MapDb {
         Ok(None)
     }
 
+    pub fn lookup_sibling(path: &Path, sibling_id: &str) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(path)?;
+        let mut stmt = match conn.prepare("SELECT primary_id FROM sibling_map WHERE sibling_id=?1") {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut rows = stmt.query(params![sibling_id])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn upsert_siblings(path: &Path, siblings: &[(String, String)]) -> Result<()> {
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sibling_map (
+               sibling_id TEXT PRIMARY KEY,
+               primary_id TEXT NOT NULL
+             );",
+        )?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sibling_map (sibling_id, primary_id) VALUES (?1, ?2)",
+            )?;
+            for (sib_id, primary_id) in siblings {
+                stmt.execute(params![sib_id, primary_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_rows(path: &Path, rows: &[MapEntry]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -2261,6 +2339,10 @@ impl MapDb {
         }
         let conn = Connection::open(path)?;
         conn.execute("DELETE FROM map WHERE jellyfin_id=?1", params![jellyfin_id])?;
+        let _ = conn.execute(
+            "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
+            params![jellyfin_id],
+        );
         Ok(())
     }
 }
