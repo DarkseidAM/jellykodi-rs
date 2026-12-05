@@ -1887,6 +1887,50 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     Ok(())
 }
 
+fn resolve_file_id(conn: &Connection, map_path: &Path, jellyfin_id: &str) -> Result<Option<i64>> {
+    if let Some(row) = MapDb::lookup(map_path, jellyfin_id)? {
+        return Ok((row.file_id > 0).then_some(row.file_id));
+    }
+    let pattern = format!("%{jellyfin_id}%");
+    let mut stmt = conn.prepare("SELECT idFile, strFilename FROM files WHERE strFilename LIKE ?1")?;
+    let rows = stmt.query_map(params![pattern], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (fid, fname) = row?;
+        if filename_owns(&fname, jellyfin_id)
+            || source_id_from_filename(&fname).as_deref() == Some(jellyfin_id)
+        {
+            if let Ok((id_media, media_type)) = conn.query_row(
+                "SELECT idMedia, media_type FROM videoversion WHERE idFile=?1 LIMIT 1",
+                params![fid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                let primary_fid: std::result::Result<i64, _> = if media_type == "movie" {
+                    conn.query_row(
+                        "SELECT idFile FROM movie WHERE idMovie=?1",
+                        params![id_media],
+                        |r| r.get(0),
+                    )
+                } else {
+                    conn.query_row(
+                        "SELECT idFile FROM episode WHERE idEpisode=?1",
+                        params![id_media],
+                        |r| r.get(0),
+                    )
+                };
+                if let Ok(pfid) = primary_fid
+                    && pfid > 0
+                {
+                    return Ok(Some(pfid));
+                }
+            }
+            return Ok((fid > 0).then_some(fid));
+        }
+    }
+    Ok(None)
+}
+
 pub fn apply_item_userdata(
     videos: &Path,
     map_path: &Path,
@@ -1896,29 +1940,26 @@ pub fn apply_item_userdata(
     if item.user_data.is_none() || !videos.exists() {
         return Ok(());
     }
-    let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
-        return Ok(());
-    };
-    if row.file_id <= 0 {
-        return Ok(());
-    }
-    let (play_count, last_played, pos) = userdata(item);
-    let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
+        return Ok(());
+    };
+    let (play_count, last_played, pos) = userdata(item);
+    let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let tx = conn.transaction()?;
     tx.execute(
         "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
-        params![play_count, last_played, row.file_id],
+        params![play_count, last_played, file_id],
     )?;
     tx.execute(
         "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-        params![row.file_id],
+        params![file_id],
     )?;
     if pos > 0 {
         tx.execute(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
-            params![row.file_id, pos as f64, dur as f64],
+            params![file_id, pos as f64, dur as f64],
         )?;
     }
     tx.commit()?;
@@ -1953,14 +1994,14 @@ fn apply_playback_inner(
     duration_secs: f64,
     allow_increment: bool,
 ) -> Result<()> {
-    let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
-        return Ok(());
-    };
-    if row.file_id <= 0 || !videos.exists() {
+    if !videos.exists() {
         return Ok(());
     }
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
+        return Ok(());
+    };
     let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
     if played {
@@ -1969,23 +2010,23 @@ fn apply_playback_inner(
         } else {
             "UPDATE files SET playCount = COALESCE(NULLIF(playCount,0),1), lastPlayed = datetime('now') WHERE idFile=?1"
         };
-        tx.execute(sql, params![row.file_id])?;
+        tx.execute(sql, params![file_id])?;
         tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![row.file_id],
+            params![file_id],
         )?;
     } else if pos_secs > 0.0 {
         tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
-            params![row.file_id],
+            params![file_id],
         )?;
         tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![row.file_id],
+            params![file_id],
         )?;
         tx.execute(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
-            params![row.file_id, pos_secs, duration_secs],
+            params![file_id, pos_secs, duration_secs],
         )?;
     }
     tx.commit()?;

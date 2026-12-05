@@ -1445,4 +1445,235 @@ mod tests {
 
         server_task.abort();
     }
+
+    #[tokio::test]
+    async fn forced_mid_delta_interleaving_and_failed_fetch_fallback_on_unmapped_sibling() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().to_path_buf();
+        let videos = db_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let primary_fetched = std::sync::Arc::new(tokio::sync::Notify::new());
+        let allow_primary_reply = std::sync::Arc::new(tokio::sync::Notify::new());
+        let fail_get_item = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let played_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let pf_srv = std::sync::Arc::clone(&primary_fetched);
+        let apr_srv = std::sync::Arc::clone(&allow_primary_reply);
+        let fgi_srv = std::sync::Arc::clone(&fail_get_item);
+        let played_srv = std::sync::Arc::clone(&played_flag);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let pf = std::sync::Arc::clone(&pf_srv);
+                let apr = std::sync::Arc::clone(&apr_srv);
+                let fgi = std::sync::Arc::clone(&fgi_srv);
+                let played = std::sync::Arc::clone(&played_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                        played.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if fgi.load(std::sync::atomic::Ordering::SeqCst) {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    if first_line.contains("/Items/sib-primary") {
+                        // Signal that delta fetched sib-primary (unwatched), then wait until IPC completes.
+                        pf.notify_one();
+                        apr.notified().await;
+                    }
+                    let body = serde_json::json!({
+                        "Id": if first_line.contains("/Items/sib-alt") { "sib-alt" } else { "sib-primary" },
+                        "Name": "Episode 1",
+                        "Type": "Episode",
+                        "RunTimeTicks": 10_000_000_000i64,
+                        "MediaSources": [
+                            {"Id": "sib-primary", "Name": "2160p"},
+                            {"Id": "sib-alt", "Name": "1080p"}
+                        ],
+                        "UserData": {
+                            "Played": false,
+                            "PlayCount": 0,
+                            "PlaybackPositionTicks": 0
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: db_dir.clone(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let ep = JellyfinItem {
+            id: "sib-primary".into(),
+            name: "Episode 1".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            media_sources: Some(vec![
+                crate::jellyfin::types::MediaSource {
+                    id: "sib-primary".into(),
+                    path: None,
+                    container: None,
+                    size: None,
+                    bitrate: None,
+                    name: Some("2160p".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![crate::jellyfin::types::MediaStream {
+                        stream_type: "Video".into(),
+                        index: 0,
+                        language: None,
+                        codec: Some("hevc".into()),
+                        is_external: false,
+                        is_text_subtitle: false,
+                        supports_external_stream: false,
+                        delivery_url: None,
+                        is_default: true,
+                        is_forced: false,
+                        width: Some(3840),
+                        height: Some(2160),
+                        channels: None,
+                        aspect_ratio: None,
+                        profile: None,
+                        video_range_type: None,
+                        dv_profile: None,
+                    }]),
+                },
+                crate::jellyfin::types::MediaSource {
+                    id: "sib-alt".into(),
+                    path: None,
+                    container: None,
+                    size: None,
+                    bitrate: None,
+                    name: Some("1080p".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![crate::jellyfin::types::MediaStream {
+                        stream_type: "Video".into(),
+                        index: 0,
+                        language: None,
+                        codec: Some("hevc".into()),
+                        is_external: false,
+                        is_text_subtitle: false,
+                        supports_external_stream: false,
+                        delivery_url: None,
+                        is_default: true,
+                        is_forced: false,
+                        width: Some(1920),
+                        height: Some(1080),
+                        channels: None,
+                        aspect_ratio: None,
+                        profile: None,
+                        video_range_type: None,
+                        dv_profile: None,
+                    }]),
+                },
+            ]),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        drop(conn);
+
+        // 1. Start delta on sib-alt; pause inside server while sib-primary is fetched.
+        let delta_client = client.clone();
+        let delta_cfg = cfg.clone();
+        let delta_state = Arc::clone(&state);
+        let delta_task = tokio::spawn(async move {
+            let items = vec![crate::jellyfin::types::KodiSyncQueueItem {
+                item_id: Some("sib-alt".into()),
+                item_type: Some("Episode".into()),
+                change_type: Some("Updated".into()),
+            }];
+            apply_kodisync(&delta_client, &delta_cfg, &delta_state, &items).await
+        });
+
+        primary_fetched.notified().await;
+
+        // 2. While delta is paused mid-flight, IPC stop runs for unmapped sib-alt with get_item returning 500.
+        fail_get_item.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ev = serde_json::json!({
+            "event": "ended",
+            "item_id": "sib-alt",
+            "media_source_id": "sib-alt",
+            "play_session_id": "s1",
+            "pos": 950.0,
+            "duration": 1000.0
+        })
+        .to_string();
+        crate::ipc::handle_event(&ev, &client, &state).await.unwrap();
+        for _ in 0..40 {
+            if !state.has_any_in_flight_userdata().await && played_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let conn = rusqlite::Connection::open(&videos).unwrap();
+                let c: Option<i64> = conn
+                    .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+                    .unwrap();
+                if c == Some(1) {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        // Verify fallback updated the mapped primary row even though get_item failed.
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count_after_ipc: Option<i64> = conn
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after_ipc, Some(1));
+        drop(conn);
+
+        // 3. Resume delta; it must reject its stale unwatched snapshot so playCount stays 1.
+        fail_get_item.store(false, std::sync::atomic::Ordering::SeqCst);
+        allow_primary_reply.notify_one();
+        assert!(delta_task.await.unwrap().is_err());
+
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count_after_stale_delta: Option<i64> = conn
+            .query_row("SELECT playCount FROM files WHERE idFile=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after_stale_delta, Some(1));
+
+        server_task.abort();
+    }
 }
