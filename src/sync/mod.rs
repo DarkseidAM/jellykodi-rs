@@ -806,10 +806,18 @@ async fn apply_kodisync(
         if !queued_ids.insert(sid.clone()) {
             continue;
         }
-        if let Ok(season_item) = client.get_item(&sid).await
-            && season_item.item_type == "Season"
-        {
-            to_insert.push(season_item);
+        match client.get_item(&sid).await {
+            Ok(season_item) => {
+                if season_item.item_type == "Season" {
+                    to_insert.push(season_item);
+                }
+            }
+            Err(e) if is_missing_item(&e) => {
+                warn!("delta season {sid} is gone: {e}");
+            }
+            Err(e) => {
+                return Err(JellyError::Other(format!("delta season {sid} failed: {e}")));
+            }
         }
     }
     to_insert.sort_by_key(|it| match it.item_type.as_str() {

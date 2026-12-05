@@ -279,10 +279,14 @@ where
     if budget.is_zero() {
         return (None, None);
     }
-    match tokio::time::timeout(budget, async { tokio::join!(series_fut, next_fut) }).await {
-        Ok((series_res, next_res)) => (series_res.ok(), next_res.ok().flatten()),
-        Err(_) => (None, None),
-    }
+    let (series_res, next_res) = tokio::join!(
+        tokio::time::timeout(budget, series_fut),
+        tokio::time::timeout(budget, next_fut),
+    );
+    (
+        series_res.ok().and_then(|r| r.ok()),
+        next_res.ok().and_then(|r| r.ok()).flatten(),
+    )
 }
 
 fn next_episode_info(
@@ -972,7 +976,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Delayed request exceeding budget returns (None, None) promptly.
+        // Delayed next-episode request exceeding budget returns None while fast series survives.
         let (s_slow, n_slow) = resolve_optional_episode_context(
             Duration::from_millis(20),
             async { Ok(show.clone()) },
@@ -982,7 +986,20 @@ mod tests {
             },
         )
         .await;
-        assert!(s_slow.is_none() && n_slow.is_none());
+        assert!(s_slow.is_some() && n_slow.is_none());
+
+        // Fast next-episode lookup survives a stalled series request.
+        let (s_stalled, n_fast) = resolve_optional_episode_context(
+            Duration::from_millis(20),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(show.clone())
+            },
+            async { Ok(Some(ep.clone())) },
+        )
+        .await;
+        assert!(s_stalled.is_none());
+        assert_eq!(n_fast.unwrap().id, "next-ep");
 
         // Fast request within budget returns both.
         let (s_fast, n_fast) = resolve_optional_episode_context(
