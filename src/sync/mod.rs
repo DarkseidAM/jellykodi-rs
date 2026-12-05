@@ -1153,7 +1153,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        state.end_local_userdata("sib-1").await;
+        {
+            let _guard = state.userdata_lock.lock().await;
+            state.end_local_userdata_locked("sib-1").await;
+        }
         assert!(
             apply_userdata_guarded(&state, &videos, &map_path, "sib-1", &stale_unwatched, epoch_before)
                 .await
@@ -1242,7 +1245,10 @@ mod tests {
             Some(watched_snap.clone()),
         )
         .await;
-        state.end_local_userdata("m1").await;
+        {
+            let _guard = state.userdata_lock.lock().await;
+            state.end_local_userdata_locked("m1").await;
+        }
         let stale_unwatched = JellyfinItem {
             id: "m1".into(),
             name: "Movie 1".into(),
@@ -1278,12 +1284,165 @@ mod tests {
             ..Default::default()
         };
         state.begin_local_userdata("m-new").await;
-        state.end_local_userdata("m-new").await;
+        {
+            let _guard = state.userdata_lock.lock().await;
+            state.end_local_userdata_locked("m-new").await;
+        }
         assert!(
             insert_live_items_guarded(&state, &videos, &map_path, &client, &[new_movie], 0, batch_epoch)
                 .await
                 .is_err()
         );
         assert!(MapDb::lookup(&map_path, "m-new").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn full_ipc_and_delta_sibling_interleaving_preserves_watched_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().to_path_buf();
+        let videos = db_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+
+        // Spin up a local mock Jellyfin HTTP server.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let played_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let played_srv = std::sync::Arc::clone(&played_flag);
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let played_req = std::sync::Arc::clone(&played_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                        played_req.store(true, std::sync::atomic::Ordering::SeqCst);
+                        "{}".to_string()
+                    } else if first_line.contains("/Items/sib-alt") {
+                        let is_played = played_req.load(std::sync::atomic::Ordering::SeqCst);
+                        serde_json::json!({
+                            "Id": "sib-alt",
+                            "Name": "Episode 1",
+                            "Type": "Episode",
+                            "RunTimeTicks": 10_000_000_000i64,
+                            "MediaSources": [
+                                {"Id": "sib-primary", "Name": "2160p"},
+                                {"Id": "sib-alt", "Name": "1080p"}
+                            ],
+                            "UserData": {
+                                "Played": is_played,
+                                "PlayCount": if is_played { 1 } else { 0 },
+                                "PlaybackPositionTicks": 0
+                            }
+                        })
+                        .to_string()
+                    } else if first_line.contains("/Items/sib-primary") {
+                        let is_played = played_req.load(std::sync::atomic::Ordering::SeqCst);
+                        serde_json::json!({
+                            "Id": "sib-primary",
+                            "Name": "Episode 1",
+                            "Type": "Episode",
+                            "RunTimeTicks": 10_000_000_000i64,
+                            "MediaSources": [
+                                {"Id": "sib-primary", "Name": "2160p"},
+                                {"Id": "sib-alt", "Name": "1080p"}
+                            ],
+                            "UserData": {
+                                "Played": is_played,
+                                "PlayCount": if is_played { 1 } else { 0 },
+                                "PlaybackPositionTicks": 0
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: db_dir.clone(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        let mut conn = schema::open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let ep = JellyfinItem {
+            id: "sib-primary".into(),
+            name: "Episode 1".into(),
+            item_type: "Episode".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[ep], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-05T10:00:00Z").unwrap();
+        drop(conn);
+
+        // 1. IPC stop event for unmapped source sibling sib-alt updates mapped sib-primary.
+        let ev = serde_json::json!({
+            "event": "ended",
+            "item_id": "sib-alt",
+            "media_source_id": "sib-alt",
+            "play_session_id": "s1",
+            "pos": 950.0,
+            "duration": 1000.0
+        })
+        .to_string();
+        crate::ipc::handle_event(&ev, &client, &state).await.unwrap();
+
+        // Wait for the spawned IPC stop task to finish updating MyVideos.
+        let mut count = None;
+        for _ in 0..40 {
+            if !state.has_any_in_flight_userdata().await {
+                let conn = rusqlite::Connection::open(&videos).unwrap();
+                count = conn
+                    .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+                    .unwrap();
+                if count == Some(1) {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(count, Some(1), "IPC stop on unmapped sib-alt must mark mapped sib-primary watched");
+
+        // 2. Now run full apply_kodisync on sib-alt; it refreshes sib-primary and stays idempotent at 1.
+        let delta_items = vec![crate::jellyfin::types::KodiSyncQueueItem {
+            item_id: Some("sib-alt".into()),
+            item_type: Some("Episode".into()),
+            change_type: Some("Updated".into()),
+        }];
+        apply_kodisync(&client, &cfg, &state, &delta_items).await.unwrap();
+        let conn = rusqlite::Connection::open(&videos).unwrap();
+        let count_after_delta: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_after_delta, Some(1));
+
+        server_task.abort();
     }
 }

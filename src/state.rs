@@ -72,6 +72,7 @@ impl AppState {
         if item_id.is_empty() {
             return;
         }
+        let _guard = self.userdata_lock.lock().await;
         {
             let mut in_flight = self.in_flight_userdata.write().await;
             *in_flight.entry(item_id.to_string()).or_insert(0) += 1;
@@ -79,7 +80,7 @@ impl AppState {
         self.userdata_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub async fn end_local_userdata(&self, item_id: &str) {
+    pub async fn end_local_userdata_locked(&self, item_id: &str) {
         if item_id.is_empty() {
             return;
         }
@@ -266,7 +267,8 @@ mod tests {
         assert!(state.is_local_userdata_in_flight("ep1").await);
         assert_ne!(state.userdata_epoch(), gen0);
 
-        state.end_local_userdata("ep1").await;
+        let _guard = state.userdata_lock.lock().await;
+        state.end_local_userdata_locked("ep1").await;
         assert!(!state.is_local_userdata_in_flight("ep1").await);
         assert_ne!(state.userdata_epoch(), gen0);
     }

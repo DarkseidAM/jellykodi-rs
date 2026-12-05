@@ -136,7 +136,7 @@ async fn dispatch(
     Err(JellyError::Other(format!("unknown command: {line}")))
 }
 
-async fn handle_event(
+pub(crate) async fn handle_event(
     raw: &str,
     client: &JellyfinClient,
     state: &Arc<AppState>,
@@ -236,7 +236,7 @@ async fn handle_event(
                             )
                             .await;
                         }
-                        s.end_local_userdata(&iid).await;
+                        s.end_local_userdata_locked(&iid).await;
                     }
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
@@ -270,20 +270,39 @@ pub async fn apply_stop_local_update(
                 return;
             }
         };
+        let target_id = if crate::sync::schema::MapDb::lookup(&map_path, &iid_db)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            iid_db
+        } else if let Some(ref item) = fetched_item {
+            crate::jellyfin::sibling_version_ids(&iid_db, Some(item), &[])
+                .into_iter()
+                .find(|sib| {
+                    crate::sync::schema::MapDb::lookup(&map_path, sib)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                })
+                .unwrap_or(iid_db)
+        } else {
+            iid_db
+        };
         let res = if let Some(ref item) = fetched_item
             && item.user_data.is_some()
         {
-            crate::sync::schema::apply_item_userdata(&videos, &map_path, &iid_db, item)
+            crate::sync::schema::apply_item_userdata(&videos, &map_path, &target_id, item)
         } else if stopped_ok {
             crate::sync::schema::apply_playback_without_increment(
                 &videos,
                 &map_path,
-                &iid_db,
+                &target_id,
                 pos,
                 duration,
             )
         } else {
-            crate::sync::schema::apply_playback(&videos, &map_path, &iid_db, pos, duration)
+            crate::sync::schema::apply_playback(&videos, &map_path, &target_id, pos, duration)
         };
         if let Err(e) = res {
             warn!("local playback update failed: {e}");
