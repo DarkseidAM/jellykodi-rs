@@ -1887,6 +1887,42 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     Ok(())
 }
 
+pub fn apply_item_userdata(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    item: &JellyfinItem,
+) -> Result<()> {
+    if item.user_data.is_none() || !videos.exists() {
+        return Ok(());
+    }
+    let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
+        return Ok(());
+    };
+    if row.file_id <= 0 {
+        return Ok(());
+    }
+    let (play_count, last_played, pos) = userdata(item);
+    let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
+    let conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    conn.execute(
+        "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
+        params![play_count, last_played, row.file_id],
+    )?;
+    conn.execute(
+        "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+        params![row.file_id],
+    )?;
+    if pos > 0 {
+        conn.execute(
+            "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
+            params![row.file_id, pos as f64, dur as f64],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn apply_playback(
     videos: &Path,
     map_path: &Path,
@@ -3277,5 +3313,50 @@ mod tests {
         assert_eq!(ep_show, 1);
         assert_eq!(ep_season, "5");
         assert_eq!(ep_num, "2");
+    }
+
+    #[test]
+    fn apply_item_userdata_is_idempotent_across_replays() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+
+        let mut conn = open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let movie = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[movie], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        drop(conn);
+
+        let replayed = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(1),
+                played: true,
+                position_ticks: Some(950 * 10_000_000),
+                last_played: Some("2026-12-05T11:00:00Z".into()),
+            }),
+            ..Default::default()
+        };
+
+        apply_item_userdata(&videos, &map_path, "m1", &replayed).unwrap();
+        apply_item_userdata(&videos, &map_path, "m1", &replayed).unwrap();
+
+        let conn = Connection::open(&videos).unwrap();
+        let play_count: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count, Some(1), "replayed delta must not double-count");
     }
 }

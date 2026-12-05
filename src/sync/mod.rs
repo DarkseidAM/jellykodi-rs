@@ -9,9 +9,8 @@ use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
-    apply_playback, bulk_insert_items, delete_mapped, finalize_staging_db, insert_live_items,
-    refresh_item_versions,
-    open_fresh_db, swap_into_place, FkCache, MapDb,
+    apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db, insert_live_items,
+    open_fresh_db, refresh_item_versions, swap_into_place, FkCache, MapDb,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -616,7 +615,8 @@ async fn delta_sync(
         }
         Err(e) => {
             warn!("kodisync unavailable ({e}); widget refresh only");
-            widgets::refresh_all_widgets(client, state).await
+            let _ = widgets::refresh_all_widgets(client, state).await;
+            Err(e)
         }
     }
 }
@@ -650,6 +650,15 @@ async fn apply_kodisync(
             _ => {
                 let item = match client.get_item(id).await {
                     Ok(item) => item,
+                    Err(e) if is_missing_item(&e) => {
+                        let videos_del = videos.clone();
+                        let map_del = map_path.clone();
+                        let id_del = id.to_string();
+                        tokio::task::spawn_blocking(move || delete_mapped(&videos_del, &map_del, &id_del))
+                            .await
+                            .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                        continue;
+                    }
                     Err(e) => {
                         warn!("delta get_item {id} failed: {e}");
                         continue;
@@ -661,8 +670,10 @@ async fn apply_kodisync(
                             Ok(primary) => {
                                 let videos_v = videos.clone();
                                 let map_v = map_path.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    refresh_item_versions(&videos_v, &map_v, &primary)
+                                let pid_owned = pid.to_string();
+                                tokio::task::spawn_blocking(move || -> Result<()> {
+                                    refresh_item_versions(&videos_v, &map_v, &primary)?;
+                                    apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
                                 })
                                 .await
                                 .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
@@ -683,10 +694,10 @@ async fn apply_kodisync(
                 let videos_pb = videos.clone();
                 let map_pb = map_path.clone();
                 let id_owned = id.to_string();
-                let (pos, dur) = playback_secs(&item);
+                let item_pb = item.clone();
                 let known = MapDb::lookup(&map_path, id).unwrap_or(None).is_some();
                 tokio::task::spawn_blocking(move || {
-                    apply_playback(&videos_pb, &map_pb, &id_owned, pos, dur)
+                    apply_item_userdata(&videos_pb, &map_pb, &id_owned, &item_pb)
                 })
                 .await
                 .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
@@ -710,20 +721,38 @@ async fn apply_kodisync(
                             .iter()
                             .find(|sib| MapDb::lookup(&map_path, sib).unwrap_or(None).is_some())
                         {
+                            let mut sib_gone = false;
                             if !rebuilt.contains(mapped_sib.as_str()) {
                                 match client.get_item(mapped_sib).await {
                                     Ok(primary) => {
                                         let videos_v = videos.clone();
                                         let map_v = map_path.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            refresh_item_versions(&videos_v, &map_v, &primary)
+                                        let sib_id = mapped_sib.clone();
+                                        let item_ud = item.clone();
+                                        tokio::task::spawn_blocking(move || -> Result<()> {
+                                            refresh_item_versions(&videos_v, &map_v, &primary)?;
+                                            let ud_src = if item_ud.user_data.is_some() {
+                                                &item_ud
+                                            } else {
+                                                &primary
+                                            };
+                                            apply_item_userdata(&videos_v, &map_v, &sib_id, ud_src)
                                         })
                                         .await
                                         .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
                                         rebuilt.insert(mapped_sib.clone());
                                     }
                                     Err(e) if is_missing_item(&e) => {
-                                        warn!("delta sibling {mapped_sib} is gone: {e}");
+                                        warn!("delta sibling {mapped_sib} is gone: {e}; reconciling stale mapping");
+                                        let videos_del = videos.clone();
+                                        let map_del = map_path.clone();
+                                        let sib_del = mapped_sib.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            delete_mapped(&videos_del, &map_del, &sib_del)
+                                        })
+                                        .await
+                                        .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                                        sib_gone = true;
                                     }
                                     Err(e) => {
                                         return Err(JellyError::Other(format!(
@@ -731,8 +760,20 @@ async fn apply_kodisync(
                                         )));
                                     }
                                 }
+                            } else {
+                                let videos_pb = videos.clone();
+                                let map_pb = map_path.clone();
+                                let sib_id = mapped_sib.clone();
+                                let item_ud = item.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    apply_item_userdata(&videos_pb, &map_pb, &sib_id, &item_ud)
+                                })
+                                .await
+                                .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
                             }
-                            continue;
+                            if !sib_gone {
+                                continue;
+                            }
                         }
                         if queued_ids.contains(&item.id)
                             || siblings.iter().any(|sib| queued_ids.contains(sib))
@@ -788,17 +829,6 @@ async fn apply_kodisync(
         .map_err(|e| JellyError::Other(format!("insert join: {e}")))??;
     }
     Ok(())
-}
-
-fn playback_secs(item: &JellyfinItem) -> (f64, f64) {
-    let pos = item
-        .user_data
-        .as_ref()
-        .and_then(|u| u.position_ticks)
-        .unwrap_or(0) as f64
-        / 10_000_000.0;
-    let dur = item.runtime_ticks.unwrap_or(0) as f64 / 10_000_000.0;
-    (pos, dur)
 }
 
 pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {

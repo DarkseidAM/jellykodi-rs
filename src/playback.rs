@@ -164,11 +164,15 @@ pub async fn resolve_play(
         &info.media_sources,
     );
     let (series_item, next_item) = if is_episode && !series_id.is_empty() {
-        let (series_res, next_res) = tokio::join!(
-            client.get_item(&series_id),
+        let next_fut = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
             client.adjacent_next_with_alternates(&series_id, item_id, &alternate_ids),
         );
-        (series_res.ok(), next_res.ok().flatten())
+        let (series_res, next_res) = tokio::join!(
+            client.get_item(&series_id),
+            next_fut,
+        );
+        (series_res.ok(), next_res.ok().and_then(|r| r.ok()).flatten())
     } else {
         (None, None)
     };
