@@ -68,13 +68,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         tokio::select! {
             _ = state.resync_notify.notified() => {
                 wait_until_idle(&state).await;
-                let now = Utc::now().to_rfc3339();
                 if let Err(e) = full_sync(&client, &cfg, &state).await {
                     warn!("manual full sync failed: {e}");
                     *state.last_error.write().await = Some(e.to_string());
                 } else {
-                    last_delta = now;
-                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+                    last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| Utc::now().to_rfc3339());
                 }
             }
             _ = state.delta_notify.notified() => {
@@ -127,6 +128,8 @@ async fn full_sync_inner(
     state: &Arc<AppState>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
+    // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
+    let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
     std::fs::create_dir_all(&cfg.staging_dir)?;
     std::fs::create_dir_all(&cfg.kodi_db_dir)?;
 
@@ -194,10 +197,11 @@ async fn full_sync_inner(
     let staging_swap = staging.clone();
     let target_swap = target.clone();
     let map_path = cfg.map_db_path.clone();
+    let boundary_for_map = sync_boundary.clone();
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
-            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows);
+            let map_result = MapDb::rebuild_from_pass(&map_path, total_seen, &map_rows, &boundary_for_map);
             Ok((live, map_result))
         })
         .await
@@ -606,7 +610,7 @@ async fn delta_sync(
                 items.len()
             );
             if !items.is_empty() {
-                let applied = apply_kodisync(client, cfg, &items).await;
+                let applied = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
                 applied?;
                 let _ = widgets::refresh_all_widgets(client, state).await;
@@ -624,6 +628,7 @@ async fn delta_sync(
 async fn apply_kodisync(
     client: &JellyfinClient,
     cfg: &Config,
+    state: &Arc<AppState>,
     items: &[crate::jellyfin::types::KodiSyncQueueItem],
 ) -> Result<()> {
     let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
@@ -648,6 +653,7 @@ async fn apply_kodisync(
                     .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
             }
             _ => {
+                let item_gen = state.item_userdata_gen(id).await;
                 let item = match client.get_item(id).await {
                     Ok(item) => item,
                     Err(e) if is_missing_item(&e) => {
@@ -665,8 +671,14 @@ async fn apply_kodisync(
                 };
                 if let Some(pid) = alternate_primary_id(&item) {
                     if !rebuilt.contains(pid) && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some() {
+                        let pid_gen = state.item_userdata_gen(pid).await;
                         match client.get_item(pid).await {
                             Ok(primary) => {
+                                if state.item_userdata_gen(pid).await != pid_gen {
+                                    return Err(JellyError::Other(format!(
+                                        "delta primary {pid} userdata superseded by local playback"
+                                    )));
+                                }
                                 let videos_v = videos.clone();
                                 let map_v = map_path.clone();
                                 let pid_owned = pid.to_string();
@@ -689,6 +701,11 @@ async fn apply_kodisync(
                         }
                     }
                     continue;
+                }
+                if state.item_userdata_gen(id).await != item_gen {
+                    return Err(JellyError::Other(format!(
+                        "delta item {id} userdata superseded by local playback"
+                    )));
                 }
                 let videos_pb = videos.clone();
                 let map_pb = map_path.clone();
@@ -722,8 +739,16 @@ async fn apply_kodisync(
                         {
                             let mut sib_gone = false;
                             if !rebuilt.contains(mapped_sib.as_str()) {
+                                let sib_gen = state.item_userdata_gen(mapped_sib).await;
                                 match client.get_item(mapped_sib).await {
                                     Ok(primary) => {
+                                        if state.item_userdata_gen(mapped_sib).await != sib_gen
+                                            || state.item_userdata_gen(id).await != item_gen
+                                        {
+                                            return Err(JellyError::Other(format!(
+                                                "delta sibling {mapped_sib} userdata superseded by local playback"
+                                            )));
+                                        }
                                         let videos_v = videos.clone();
                                         let map_v = map_path.clone();
                                         let sib_id = mapped_sib.clone();

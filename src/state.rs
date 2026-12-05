@@ -37,6 +37,7 @@ pub struct AppState {
     pub resync_notify: Notify,
     pub delta_notify: Notify,
     pub library_paths: RwLock<Option<LibraryPaths>>,
+    pub item_userdata_gen: RwLock<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -55,7 +56,26 @@ impl AppState {
             resync_notify: Notify::new(),
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
+            item_userdata_gen: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub async fn item_userdata_gen(&self, item_id: &str) -> u64 {
+        self.item_userdata_gen
+            .read()
+            .await
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub async fn bump_item_userdata_gen(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        let mut map = self.item_userdata_gen.write().await;
+        let entry = map.entry(item_id.to_string()).or_insert(0);
+        *entry += 1;
     }
 
     pub fn bump_library_gen(&self) {

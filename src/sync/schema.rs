@@ -1904,22 +1904,24 @@ pub fn apply_item_userdata(
     }
     let (play_count, last_played, pos) = userdata(item);
     let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
-    let conn = Connection::open(videos)?;
+    let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
         params![play_count, last_played, row.file_id],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
         params![row.file_id],
     )?;
     if pos > 0 {
-        conn.execute(
+        tx.execute(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
             params![row.file_id, pos as f64, dur as f64],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1936,32 +1938,34 @@ pub fn apply_playback(
     if row.file_id <= 0 || !videos.exists() {
         return Ok(());
     }
-    let conn = Connection::open(videos)?;
+    let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
     if played {
-        conn.execute(
+        tx.execute(
             "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1",
             params![row.file_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
             params![row.file_id],
         )?;
     } else if pos_secs > 0.0 {
-        conn.execute(
+        tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
             params![row.file_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
             params![row.file_id],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
             params![row.file_id, pos_secs, duration_secs],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2047,7 +2051,12 @@ impl MapDb {
         Ok(n as u64)
     }
 
-    pub fn rebuild_from_pass(path: &Path, count: u64, rows: &[MapEntry]) -> Result<()> {
+    pub fn rebuild_from_pass(
+        path: &Path,
+        count: u64,
+        rows: &[MapEntry],
+        delta_boundary: &str,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -2082,7 +2091,7 @@ impl MapDb {
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
-            params![&now],
+            params![delta_boundary],
         )?;
         tx.commit()?;
         Ok(())
@@ -2319,7 +2328,7 @@ mod tests {
 
         let map_path = temp.path().join("map.db");
         let rows = cache.take_map();
-        MapDb::rebuild_from_pass(&map_path, 1, &rows).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &rows, "2026-01-01T00:00:00Z").unwrap();
         finalize_staging_db(&mut conn).unwrap();
         drop(conn);
         let hits = search_local(&db_path, &map_path, "Test Movie", 10).unwrap();
@@ -2434,7 +2443,7 @@ mod tests {
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[item], 0).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
 
         delete_mapped(&db_path, &map_path, "m_del").unwrap();
@@ -2988,7 +2997,7 @@ mod tests {
             [],
         )
         .unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
         refresh_item_versions(&db_path, &map_path, &movie).unwrap();
         let kept: i64 = rusqlite::Connection::open(&db_path)
@@ -3130,7 +3139,7 @@ mod tests {
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[series, episode], 0).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
         delete_mapped(&db_path, &map_path, "ep").unwrap();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3266,7 +3275,7 @@ mod tests {
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[show], 0).unwrap();
         finalize_staging_db(&mut conn).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
 
         assert!(MapDb::get_meta(&map_path, "last_delta").unwrap().is_some());
@@ -3333,7 +3342,7 @@ mod tests {
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[movie], 0).unwrap();
         finalize_staging_db(&mut conn).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
 
         let replayed = JellyfinItem {

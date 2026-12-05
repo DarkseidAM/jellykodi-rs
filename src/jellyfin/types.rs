@@ -460,23 +460,10 @@ pub struct KodiSyncQueueResponse {
 impl KodiSyncQueueResponse {
     /// Normalize both legacy `Items` arrays and Jellyfin's `KodiSyncQueue` response
     /// (`ItemsAdded`, `ItemsUpdated`, `UserDataChanged`, `ItemsRemoved`) into a deduplicated list.
-    /// Removals take precedence when an ID appears in both upserts and `ItemsRemoved`.
+    /// When an ID appears in both an upsert and `ItemsRemoved`, keep the upsert so
+    /// `apply_kodisync` reconciles against the server's live state (`get_item` -> 200 updates, 404 deletes).
     pub fn into_items(self) -> Vec<KodiSyncQueueItem> {
         let mut out = self.items;
-        let removed_ids: std::collections::HashSet<String> = self
-            .items_removed
-            .iter()
-            .filter(|id| !id.is_empty())
-            .cloned()
-            .collect();
-        if !removed_ids.is_empty() {
-            out.retain(|i| {
-                i.change_type.as_deref() == Some("Removed")
-                    || i.item_id
-                        .as_deref()
-                        .is_none_or(|id| !removed_ids.contains(id))
-            });
-        }
         let mut seen_upserts: std::collections::HashSet<String> = out
             .iter()
             .filter(|i| i.change_type.as_deref() != Some("Removed"))
@@ -489,7 +476,7 @@ impl KodiSyncQueueResponse {
             .collect();
 
         let mut push_upsert = |id: String, kind: &'static str| {
-            if !id.is_empty() && !removed_ids.contains(&id) && seen_upserts.insert(id.clone()) {
+            if !id.is_empty() && seen_upserts.insert(id.clone()) {
                 out.push(KodiSyncQueueItem {
                     item_id: Some(id),
                     item_type: None,
@@ -510,7 +497,7 @@ impl KodiSyncQueueResponse {
             }
         }
         for id in self.items_removed {
-            if !id.is_empty() && seen_removed.insert(id.clone()) {
+            if !id.is_empty() && !seen_upserts.contains(&id) && seen_removed.insert(id.clone()) {
                 out.push(KodiSyncQueueItem {
                     item_id: Some(id),
                     item_type: None,

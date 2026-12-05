@@ -954,9 +954,9 @@ mod tests {
             summary,
             vec![
                 ("ep1".into(), "Added".into()),
+                ("ep2".into(), "Added".into()),
                 ("ep3".into(), "Updated".into()),
                 ("ep4".into(), "UserDataChanged".into()),
-                ("ep2".into(), "Removed".into()),
                 ("ep5".into(), "Removed".into()),
             ]
         );
