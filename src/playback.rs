@@ -158,10 +158,15 @@ pub async fn resolve_play(
         .and_then(|i| i.series_id.clone())
         .unwrap_or_default();
     let is_episode = item.as_ref().is_some_and(|i| i.item_type.eq_ignore_ascii_case("episode"));
+    let alternate_ids = crate::jellyfin::sibling_version_ids(
+        item_id,
+        item.as_ref(),
+        &info.media_sources,
+    );
     let (series_item, next_item) = if is_episode && !series_id.is_empty() {
         let (series_res, next_res) = tokio::join!(
             client.get_item(&series_id),
-            client.adjacent_next(&series_id, item_id),
+            client.adjacent_next_with_alternates(&series_id, item_id, &alternate_ids),
         );
         (series_res.ok(), next_res.ok().flatten())
     } else {

@@ -167,6 +167,26 @@ impl FkCache {
             let (show_id, imdb) = row?;
             cache.show_imdb.insert(show_id, imdb);
         }
+        let mut stmt = conn.prepare("SELECT idShow, c00 FROM tvshow")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (show_id, title) = row?;
+            let key = title.trim().to_lowercase();
+            if !key.is_empty() {
+                cache.shows_by_title.entry(key).or_insert(show_id);
+            }
+        }
+        let mut stmt = conn.prepare("SELECT idSeason, idShow, season FROM seasons")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i32>(2)?))
+        })?;
+        for row in rows {
+            let (season_id, show_id, num) = row?;
+            cache
+                .seasons_by_show_and_num
+                .entry((show_id, num))
+                .or_insert(season_id);
+        }
         Ok(cache)
     }
 }
@@ -2019,11 +2039,48 @@ impl MapDb {
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_count', ?1)",
             params![count.to_string()],
         )?;
+        let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_full_sync', ?1)",
-            params![chrono::Utc::now().to_rfc3339()],
+            params![&now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
+            params![&now],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta(path: &Path, key: &str) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(path)?;
+        let mut stmt = match conn.prepare("SELECT v FROM meta WHERE k=?1") {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn set_meta(path: &Path, key: &str, value: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
         Ok(())
     }
 
@@ -3154,5 +3211,71 @@ mod tests {
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(new_bak_movie, "New Movie");
+    }
+
+    #[test]
+    fn delta_insert_links_new_season_and_episode_to_existing_show_across_merged_series_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+
+        let mut conn = open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let show = JellyfinItem {
+            id: "show-uhd".into(),
+            name: "Panchayat".into(),
+            item_type: "Series".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[show], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        drop(conn);
+
+        assert!(MapDb::get_meta(&map_path, "last_delta").unwrap().is_some());
+        MapDb::set_meta(&map_path, "last_delta", "2026-12-05T10:00:00Z").unwrap();
+        assert_eq!(
+            MapDb::get_meta(&map_path, "last_delta").unwrap().as_deref(),
+            Some("2026-12-05T10:00:00Z")
+        );
+
+        let s5 = JellyfinItem {
+            id: "season-5".into(),
+            name: "Season 5".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-1080".into()),
+            series_name: Some("Panchayat".into()),
+            index_number: Some(5),
+            ..Default::default()
+        };
+        let s5e2 = JellyfinItem {
+            id: "ep-s5e2".into(),
+            name: "Thetharai".into(),
+            item_type: "Episode".into(),
+            series_id: Some("show-1080".into()),
+            series_name: Some("Panchayat".into()),
+            season_id: Some("season-5".into()),
+            parent_index: Some(5),
+            index_number: Some(2),
+            ..Default::default()
+        };
+        insert_live_items(&videos, &map_path, &client, &[s5, s5e2], 0).unwrap();
+
+        let conn = Connection::open(&videos).unwrap();
+        let show_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(show_count, 1, "must reuse existing show instead of minting duplicate");
+        let (ep_show, ep_season, ep_num): (i64, String, String) = conn
+            .query_row(
+                "SELECT idShow, c12, c13 FROM episode WHERE c00='Thetharai'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ep_show, 1);
+        assert_eq!(ep_season, "5");
+        assert_eq!(ep_num, "2");
     }
 }

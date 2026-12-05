@@ -112,6 +112,13 @@ class ResolvePlaybackTest(KodiTest):
             "item_id": "next", "auto_resume": False, "force_transcode": False,
             "prefer_name": "1080p WEB-DL", "prefer_tier": 1080, "prefer_hdr": "",
         })
+        play_url = urlsplit(payload["play_url"])
+        self.assertEqual((play_url.scheme, play_url.netloc), ("plugin", "plugin.video.jellykodi"))
+        self.assertEqual(parse_qs(play_url.query, keep_blank_values=True), {
+            "mode": ["play"], "id": ["next"], "resume": ["false"],
+            "auto_version": ["true"], "prefer_name": ["1080p WEB-DL"],
+            "prefer_tier": ["1080"], "prefer_hdr": [""],
+        })
         current, nxt = payload["current_episode"], payload["next_episode"]
         self.assertEqual((current["episodeid"], current["runtime"]), ("current", 1800))
         self.assertEqual((nxt["episodeid"], nxt["season"], nxt["episode"]), ("next", 0, 3))

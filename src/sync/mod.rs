@@ -49,28 +49,45 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         }
     }
 
-    let mut last_delta = Utc::now().to_rfc3339();
+    let mut last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+        .ok()
+        .flatten()
+        .or_else(|| MapDb::get_meta(&cfg.map_db_path, "last_full_sync").ok().flatten())
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    if !map_empty {
+        let now = Utc::now().to_rfc3339();
+        if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
+            warn!("startup delta sync failed: {e}");
+        } else {
+            last_delta = now;
+            let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+        }
+    }
     let poll = tokio::time::Duration::from_secs(cfg.kodisync_poll_secs);
 
     loop {
         tokio::select! {
             _ = state.resync_notify.notified() => {
                 wait_until_idle(&state).await;
+                let now = Utc::now().to_rfc3339();
                 if let Err(e) = full_sync(&client, &cfg, &state).await {
                     warn!("manual full sync failed: {e}");
                     *state.last_error.write().await = Some(e.to_string());
                 } else {
-                    last_delta = Utc::now().to_rfc3339();
+                    last_delta = now;
+                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 }
             }
             _ = state.delta_notify.notified() => {
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
+                let now = Utc::now().to_rfc3339();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
                     warn!("delta sync failed: {e}");
                 } else {
-                    last_delta = Utc::now().to_rfc3339();
+                    last_delta = now;
+                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 }
                 let _ = widgets::refresh_all_widgets(&client, &state).await;
             }
@@ -78,10 +95,12 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
+                let now = Utc::now().to_rfc3339();
                 if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
                     warn!("kodisync poll failed: {e}");
                 } else {
-                    last_delta = Utc::now().to_rfc3339();
+                    last_delta = now;
+                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 }
                 let _ = widgets::refresh_all_widgets(&client, &state).await;
             }
@@ -566,10 +585,11 @@ async fn delta_sync(
 ) -> Result<()> {
     match client.kodisync_items(last_update).await {
         Ok(resp) => {
+            let items = resp.into_items();
             let mut added = 0u32;
             let mut removed = 0u32;
             let mut updated = 0u32;
-            for it in &resp.items {
+            for it in &items {
                 match it.change_type.as_deref() {
                     Some("Removed") => removed += 1,
                     Some("Added") => added += 1,
@@ -584,10 +604,10 @@ async fn delta_sync(
             }
             info!(
                 "kodisync delta items={} added={added} updated={updated} removed={removed}",
-                resp.items.len()
+                items.len()
             );
-            if !resp.items.is_empty() {
-                let applied = apply_kodisync(client, cfg, &resp.items).await;
+            if !items.is_empty() {
+                let applied = apply_kodisync(client, cfg, &items).await;
                 state.bump_library_gen();
                 applied?;
                 let _ = widgets::refresh_all_widgets(client, state).await;
@@ -610,6 +630,7 @@ async fn apply_kodisync(
     let map_path = cfg.map_db_path.clone();
     let mut to_insert = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
+    let mut queued_ids = std::collections::HashSet::new();
     for it in items {
         let Some(id) = it.item_id.as_deref() else {
             continue;
@@ -683,11 +704,80 @@ async fn apply_kodisync(
                 let kind = item.item_type.as_str();
                 let keep = matches!(kind, "Movie" | "Series" | "Season" | "Episode" | "BoxSet");
                 if !known && keep && it.change_type.as_deref() != Some("Removed") {
+                    if matches!(kind, "Episode" | "Movie") {
+                        let siblings = crate::jellyfin::sibling_version_ids(&item.id, Some(&item), &[]);
+                        if let Some(mapped_sib) = siblings
+                            .iter()
+                            .find(|sib| MapDb::lookup(&map_path, sib).unwrap_or(None).is_some())
+                        {
+                            if !rebuilt.contains(mapped_sib.as_str()) {
+                                match client.get_item(mapped_sib).await {
+                                    Ok(primary) => {
+                                        let videos_v = videos.clone();
+                                        let map_v = map_path.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            refresh_item_versions(&videos_v, &map_v, &primary)
+                                        })
+                                        .await
+                                        .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
+                                        rebuilt.insert(mapped_sib.clone());
+                                    }
+                                    Err(e) if is_missing_item(&e) => {
+                                        warn!("delta sibling {mapped_sib} is gone: {e}");
+                                    }
+                                    Err(e) => {
+                                        return Err(JellyError::Other(format!(
+                                            "delta sibling {mapped_sib} failed: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if queued_ids.contains(&item.id)
+                            || siblings.iter().any(|sib| queued_ids.contains(sib))
+                        {
+                            continue;
+                        }
+                        for sib in siblings {
+                            queued_ids.insert(sib);
+                        }
+                    } else if queued_ids.contains(&item.id) {
+                        continue;
+                    }
+                    queued_ids.insert(item.id.clone());
                     to_insert.push(item);
                 }
             }
         }
     }
+    // Ensure parent seasons exist before inserting new episodes in a delta batch.
+    let missing_seasons: Vec<String> = to_insert
+        .iter()
+        .filter(|it| it.item_type == "Episode")
+        .filter_map(|it| it.season_id.clone())
+        .filter(|sid| {
+            !sid.is_empty()
+                && !queued_ids.contains(sid)
+                && MapDb::lookup(&map_path, sid).unwrap_or(None).is_none()
+        })
+        .collect();
+    for sid in missing_seasons {
+        if !queued_ids.insert(sid.clone()) {
+            continue;
+        }
+        if let Ok(season_item) = client.get_item(&sid).await
+            && season_item.item_type == "Season"
+        {
+            to_insert.push(season_item);
+        }
+    }
+    to_insert.sort_by_key(|it| match it.item_type.as_str() {
+        "Movie" | "Series" | "BoxSet" => 0u8,
+        "Season" => 1u8,
+        "Episode" => 2u8,
+        _ => 3u8,
+    });
     if !to_insert.is_empty() {
         let client_db = client.clone();
         let cast_limit = cfg.cast_limit;

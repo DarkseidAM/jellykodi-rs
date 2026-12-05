@@ -115,7 +115,7 @@ async fn dispatch(
         let mut parts = rest.split_whitespace();
         let item_id = parts.next().unwrap_or("");
         let series_id = parts.next().unwrap_or("");
-        let next = client.adjacent_next(series_id, item_id).await?;
+        let next = client.adjacent_next_for_item(series_id, item_id).await?;
         return Ok(json!({
             "id": next.as_ref().map(|it| it.id.clone()),
             "title": next.as_ref().map(|it| it.name.clone()),
