@@ -813,7 +813,38 @@ async fn apply_kodisync(
                 }
             }
             Err(e) if is_missing_item(&e) => {
-                warn!("delta season {sid} is gone: {e}");
+                warn!("delta season {sid} returned 404; rechecking dependent episodes");
+                let ep_ids: Vec<String> = to_insert
+                    .iter()
+                    .filter(|it| it.item_type == "Episode" && it.season_id.as_deref() == Some(sid.as_str()))
+                    .map(|it| it.id.clone())
+                    .collect();
+                let mut vanished = std::collections::HashSet::new();
+                for eid in ep_ids {
+                    match client.get_item(&eid).await {
+                        Ok(refreshed) => {
+                            if refreshed.season_id.as_deref() == Some(sid.as_str()) {
+                                return Err(JellyError::Other(format!(
+                                    "delta season {sid} missing for active episode {eid}"
+                                )));
+                            }
+                            if let Some(slot) = to_insert.iter_mut().find(|it| it.id == eid) {
+                                *slot = refreshed;
+                            }
+                        }
+                        Err(e2) if is_missing_item(&e2) => {
+                            vanished.insert(eid);
+                        }
+                        Err(e2) => {
+                            return Err(JellyError::Other(format!(
+                                "delta episode recheck {eid} failed: {e2}"
+                            )));
+                        }
+                    }
+                }
+                if !vanished.is_empty() {
+                    to_insert.retain(|it| !vanished.contains(&it.id));
+                }
             }
             Err(e) => {
                 return Err(JellyError::Other(format!("delta season {sid} failed: {e}")));
