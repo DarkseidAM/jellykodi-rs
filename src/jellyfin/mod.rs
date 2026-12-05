@@ -48,15 +48,48 @@ impl AdjacentScan {
     }
 }
 
-/// Skip later copies of the current season/episode only when both indexes are known.
-pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
+fn scan_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> (bool, Option<JellyfinItem>) {
     let mut scan = AdjacentScan::default();
     for item in items {
         if let Some(next) = scan.observe(item, item_id) {
-            return Some(next);
+            return (true, Some(next));
         }
     }
-    None
+    (scan.seen, None)
+}
+
+/// Skip later copies of the current season/episode only when both indexes are known.
+#[cfg(test)]
+pub fn pick_adjacent_next(items: Vec<JellyfinItem>, item_id: &str) -> Option<JellyfinItem> {
+    scan_adjacent_next(items, item_id).1
+}
+
+/// Collect alternate merged version IDs for an item, excluding `item_id` itself.
+pub fn sibling_version_ids(
+    item_id: &str,
+    item: Option<&JellyfinItem>,
+    media_sources: &[types::MediaSource],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |id: &str| {
+        if !id.is_empty() && id != item_id && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    };
+    if let Some(it) = item {
+        if let Some(pid) = it.primary_version_id.as_deref() {
+            push(pid);
+        }
+        if let Some(sources) = it.media_sources.as_deref() {
+            for src in sources {
+                push(&src.id);
+            }
+        }
+    }
+    for src in media_sources {
+        push(&src.id);
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -220,7 +253,7 @@ impl JellyfinClient {
         Ok((0, 0))
     }
 
-    pub async fn adjacent_next(&self, series_id: &str, item_id: &str) -> Result<Option<JellyfinItem>> {
+    async fn adjacent_window(&self, series_id: &str, item_id: &str) -> Result<(bool, Option<JellyfinItem>)> {
         // AdjacentTo ignores Limit. With a user id it returns previous, current, and next.
         let adjacent = format!(
             "/Shows/{}/Episodes?UserId={}&AdjacentTo={}&IsMissing=false&IsVirtualUnaired=false&Fields=Overview,ProviderIds,ImageTags",
@@ -229,7 +262,56 @@ impl JellyfinClient {
             urlencoding(item_id)
         );
         let window: ItemsEnvelope = self.get_json(&adjacent).await?;
-        Ok(pick_adjacent_next(window.items, item_id))
+        Ok(scan_adjacent_next(window.items, item_id))
+    }
+
+    /// Look up the next episode, falling back to sibling version IDs when Jellyfin's
+    /// `/Shows/{id}/Episodes?AdjacentTo=` only indexes the canonical merged episode ID.
+    pub async fn adjacent_next_with_alternates(
+        &self,
+        series_id: &str,
+        item_id: &str,
+        alternate_ids: &[String],
+    ) -> Result<Option<JellyfinItem>> {
+        let mut tried = Vec::with_capacity(1 + alternate_ids.len());
+        for cand in std::iter::once(item_id).chain(alternate_ids.iter().map(String::as_str)) {
+            if cand.is_empty() || tried.contains(&cand) {
+                continue;
+            }
+            tried.push(cand);
+            let (found, next) = self.adjacent_window(series_id, cand).await?;
+            if found {
+                return Ok(next);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Look up the next episode for `item_id`, fetching the item's sibling MediaSource IDs
+    /// only if the direct `AdjacentTo` call did not find `item_id`.
+    pub async fn adjacent_next_for_item(
+        &self,
+        series_id: &str,
+        item_id: &str,
+    ) -> Result<Option<JellyfinItem>> {
+        let (found, next) = self.adjacent_window(series_id, item_id).await?;
+        if found {
+            return Ok(next);
+        }
+        let Ok(item) = self.get_item(item_id).await else {
+            return Ok(None);
+        };
+        let alts = sibling_version_ids(item_id, Some(&item), &[]);
+        if alts.is_empty() {
+            return Ok(None);
+        }
+        for alt in &alts {
+            let (alt_found, alt_next) = self.adjacent_window(series_id, alt).await?;
+            if alt_found {
+                return Ok(alt_next);
+            }
+        }
+        Ok(None)
     }
 
     pub async fn mark_played(&self, item_id: &str) -> Result<()> {
@@ -801,5 +883,82 @@ mod tests {
         assert_eq!(pick_adjacent_next(items, "ep_v1").unwrap().id, "real");
         let open = vec![item("cur", None, Some(1)), item("same-number", None, Some(1)), item("later", Some(1), Some(2))];
         assert_eq!(pick_adjacent_next(open, "cur").unwrap().id, "same-number");
+    }
+
+    #[test]
+    fn scan_adjacent_next_distinguishes_finale_from_missing_version_id() {
+        let ep = |id: &str, season: i32, num: i32| JellyfinItem {
+            id: id.into(),
+            parent_index: Some(season),
+            index_number: Some(num),
+            ..Default::default()
+        };
+        let (found_missing, next_missing) = scan_adjacent_next(vec![], "alt-1080p");
+        assert!(!found_missing);
+        assert!(next_missing.is_none());
+
+        let (found_finale, next_finale) =
+            scan_adjacent_next(vec![ep("prev", 5, 7), ep("last", 5, 8)], "last");
+        assert!(found_finale);
+        assert!(next_finale.is_none());
+
+        let (found_mid, next_mid) =
+            scan_adjacent_next(vec![ep("s5e1", 5, 1), ep("s5e2", 5, 2)], "s5e1");
+        assert!(found_mid);
+        assert_eq!(next_mid.unwrap().id, "s5e2");
+    }
+
+    #[test]
+    fn sibling_version_ids_dedupes_and_excludes_self() {
+        let src = |id: &str| types::MediaSource {
+            id: id.into(),
+            path: None,
+            container: None,
+            size: None,
+            bitrate: None,
+            name: None,
+            supports_direct_play: true,
+            supports_direct_stream: true,
+            direct_stream_url: None,
+            transcoding_url: None,
+            media_streams: None,
+        };
+        let item = JellyfinItem {
+            id: "v1080".into(),
+            primary_version_id: Some("v2160".into()),
+            media_sources: Some(vec![src("v1080"), src("v2160"), src("v720")]),
+            ..Default::default()
+        };
+        let info_sources = vec![src("v1080"), src("v2160"), src("vremux")];
+        assert_eq!(
+            sibling_version_ids("v1080", Some(&item), &info_sources),
+            vec!["v2160", "v720", "vremux"]
+        );
+    }
+
+    #[test]
+    fn kodisync_queue_response_normalizes_jellyfin_plugin_payload() {
+        let raw = serde_json::json!({
+            "ItemsAdded": ["ep1", "ep2"],
+            "ItemsUpdated": ["ep2", "ep3"],
+            "UserDataChanged": [{"ItemId": "ep3"}, {"ItemId": "ep4"}],
+            "ItemsRemoved": ["ep2", "ep5", "ep5"]
+        });
+        let parsed: types::KodiSyncQueueResponse = serde_json::from_value(raw).unwrap();
+        let items = parsed.into_items();
+        let summary: Vec<(String, String)> = items
+            .into_iter()
+            .map(|i| (i.item_id.unwrap(), i.change_type.unwrap()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("ep1".into(), "Added".into()),
+                ("ep2".into(), "Added".into()),
+                ("ep3".into(), "Updated".into()),
+                ("ep4".into(), "UserDataChanged".into()),
+                ("ep5".into(), "Removed".into()),
+            ]
+        );
     }
 }

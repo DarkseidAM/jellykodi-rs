@@ -99,6 +99,7 @@ pub async fn resolve_play(
     item_id: &str,
     source_id: Option<&str>,
 ) -> Result<PlayResolve> {
+    let started = std::time::Instant::now();
     let (info_res, item_res, intro_res) = tokio::join!(
         client.playback_info(item_id),
         client.get_item(item_id),
@@ -158,12 +159,23 @@ pub async fn resolve_play(
         .and_then(|i| i.series_id.clone())
         .unwrap_or_default();
     let is_episode = item.as_ref().is_some_and(|i| i.item_type.eq_ignore_ascii_case("episode"));
+    let alternate_ids = crate::jellyfin::sibling_version_ids(
+        item_id,
+        item.as_ref(),
+        &info.media_sources,
+    );
     let (series_item, next_item) = if is_episode && !series_id.is_empty() {
-        let (series_res, next_res) = tokio::join!(
-            client.get_item(&series_id),
-            client.adjacent_next(&series_id, item_id),
+        let budget = optional_episode_budget(
+            started.elapsed(),
+            std::time::Duration::from_secs(24),
+            std::time::Duration::from_secs(5),
         );
-        (series_res.ok(), next_res.ok().flatten())
+        resolve_optional_episode_context(
+            budget,
+            client.get_item(&series_id),
+            client.adjacent_next_with_alternates(&series_id, item_id, &alternate_ids),
+        )
+        .await
     } else {
         (None, None)
     };
@@ -242,6 +254,39 @@ pub async fn resolve_play(
         next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
+}
+
+fn optional_episode_budget(
+    elapsed: std::time::Duration,
+    caller_budget: std::time::Duration,
+    per_step_cap: std::time::Duration,
+) -> std::time::Duration {
+    caller_budget.saturating_sub(elapsed).min(per_step_cap)
+}
+
+async fn resolve_optional_episode_context<FSeries, FNext>(
+    budget: std::time::Duration,
+    series_fut: FSeries,
+    next_fut: FNext,
+) -> (
+    Option<crate::jellyfin::types::JellyfinItem>,
+    Option<crate::jellyfin::types::JellyfinItem>,
+)
+where
+    FSeries: std::future::Future<Output = Result<crate::jellyfin::types::JellyfinItem>>,
+    FNext: std::future::Future<Output = Result<Option<crate::jellyfin::types::JellyfinItem>>>,
+{
+    if budget.is_zero() {
+        return (None, None);
+    }
+    let (series_res, next_res) = tokio::join!(
+        tokio::time::timeout(budget, series_fut),
+        tokio::time::timeout(budget, next_fut),
+    );
+    (
+        series_res.ok().and_then(|r| r.ok()),
+        next_res.ok().and_then(|r| r.ok()).flatten(),
+    )
 }
 
 fn next_episode_info(
@@ -907,5 +952,63 @@ mod tests {
         assert_eq!(ids.get("imdb").map(String::as_str), Some("tt0944947"));
         assert_eq!(ids.get("tvdb").map(String::as_str), Some("555"));
         assert_eq!(ids.get("tmdb").map(String::as_str), Some("4"));
+    }
+
+    #[tokio::test]
+    async fn optional_episode_context_respects_remaining_caller_budget() {
+        use std::time::Duration;
+
+        assert_eq!(
+            optional_episode_budget(Duration::from_secs(27), Duration::from_secs(24), Duration::from_secs(5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            optional_episode_budget(Duration::from_secs(22), Duration::from_secs(24), Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+
+        let ep = JellyfinItem {
+            id: "next-ep".into(),
+            ..Default::default()
+        };
+        let show = JellyfinItem {
+            id: "show".into(),
+            ..Default::default()
+        };
+
+        // Delayed next-episode request exceeding budget returns None while fast series survives.
+        let (s_slow, n_slow) = resolve_optional_episode_context(
+            Duration::from_millis(20),
+            async { Ok(show.clone()) },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(Some(ep.clone()))
+            },
+        )
+        .await;
+        assert!(s_slow.is_some() && n_slow.is_none());
+
+        // Fast next-episode lookup survives a stalled series request.
+        let (s_stalled, n_fast) = resolve_optional_episode_context(
+            Duration::from_millis(20),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(show.clone())
+            },
+            async { Ok(Some(ep.clone())) },
+        )
+        .await;
+        assert!(s_stalled.is_none());
+        assert_eq!(n_fast.unwrap().id, "next-ep");
+
+        // Fast request within budget returns both.
+        let (s_fast, n_fast) = resolve_optional_episode_context(
+            Duration::from_millis(200),
+            async { Ok(show) },
+            async { Ok(Some(ep)) },
+        )
+        .await;
+        assert_eq!(s_fast.unwrap().id, "show");
+        assert_eq!(n_fast.unwrap().id, "next-ep");
     }
 }

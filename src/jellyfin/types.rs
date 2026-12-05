@@ -438,9 +438,75 @@ pub struct PlaybackInfoResponse {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct KodiSyncQueueUserData {
+    #[serde(rename = "ItemId")]
+    pub item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct KodiSyncQueueResponse {
     #[serde(rename = "Items", default)]
     pub items: Vec<KodiSyncQueueItem>,
+    #[serde(rename = "ItemsAdded", default)]
+    pub items_added: Vec<String>,
+    #[serde(rename = "ItemsRemoved", default)]
+    pub items_removed: Vec<String>,
+    #[serde(rename = "ItemsUpdated", default)]
+    pub items_updated: Vec<String>,
+    #[serde(rename = "UserDataChanged", default)]
+    pub user_data_changed: Vec<KodiSyncQueueUserData>,
+}
+
+impl KodiSyncQueueResponse {
+    /// Normalize both legacy `Items` arrays and Jellyfin's `KodiSyncQueue` response
+    /// (`ItemsAdded`, `ItemsUpdated`, `UserDataChanged`, `ItemsRemoved`) into a deduplicated list.
+    /// When an ID appears in both an upsert and `ItemsRemoved`, keep the upsert so
+    /// `apply_kodisync` reconciles against the server's live state (`get_item` -> 200 updates, 404 deletes).
+    pub fn into_items(self) -> Vec<KodiSyncQueueItem> {
+        let mut out = self.items;
+        let mut seen_upserts: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|i| i.change_type.as_deref() != Some("Removed"))
+            .filter_map(|i| i.item_id.clone())
+            .collect();
+        let mut seen_removed: std::collections::HashSet<String> = out
+            .iter()
+            .filter(|i| i.change_type.as_deref() == Some("Removed"))
+            .filter_map(|i| i.item_id.clone())
+            .collect();
+
+        let mut push_upsert = |id: String, kind: &'static str| {
+            if !id.is_empty() && seen_upserts.insert(id.clone()) {
+                out.push(KodiSyncQueueItem {
+                    item_id: Some(id),
+                    item_type: None,
+                    change_type: Some(kind.into()),
+                });
+            }
+        };
+
+        for id in self.items_added {
+            push_upsert(id, "Added");
+        }
+        for id in self.items_updated {
+            push_upsert(id, "Updated");
+        }
+        for ud in self.user_data_changed {
+            if let Some(id) = ud.item_id {
+                push_upsert(id, "UserDataChanged");
+            }
+        }
+        for id in self.items_removed {
+            if !id.is_empty() && !seen_upserts.contains(&id) && seen_removed.insert(id.clone()) {
+                out.push(KodiSyncQueueItem {
+                    item_id: Some(id),
+                    item_type: None,
+                    change_type: Some("Removed".into()),
+                });
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

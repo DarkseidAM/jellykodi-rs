@@ -8,7 +8,7 @@ import os
 import socket
 import sys
 import time
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 import xbmc
 import xbmcaddon
@@ -360,21 +360,40 @@ def _upnext_episode(obj: dict, episode_id: str = "") -> dict:
     }
 
 
+def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+    return (
+        "plugin://plugin.video.jellykodi/?mode=play"
+        f"&id={quote(item_id, safe='')}"
+        "&resume=false&auto_version=true"
+        f"&prefer_name={quote(str(name or ''), safe='')}"
+        f"&prefer_tier={quote(str(tier or ''), safe='')}"
+        f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+    )
+
+
 def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> str:
     nxt = play.get("next_episode") or {}
     if not isinstance(nxt, dict) or not nxt.get("id"):
         return ""
+    next_id = nxt.get("id")
+    tier_int = int(prefer_tier or 0)
     current = _upnext_episode(play, play.get("item_id") or "")
     current["runtime"] = int(play.get("duration_secs") or 0)
     payload = {
         "current_episode": current,
         "next_episode": _upnext_episode(nxt),
+        "play_url": _sticky_play_url(
+            next_id,
+            prefer_name or "",
+            tier_int if tier_int else "",
+            prefer_hdr or "",
+        ),
         "play_info": {
-            "item_id": nxt.get("id"),
+            "item_id": next_id,
             "auto_resume": False,
             "force_transcode": False,
             "prefer_name": prefer_name or "",
-            "prefer_tier": int(prefer_tier or 0),
+            "prefer_tier": tier_int,
             "prefer_hdr": prefer_hdr or "",
         },
     }

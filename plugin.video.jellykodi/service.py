@@ -252,6 +252,7 @@ class UpNextMonitor(xbmc.Monitor):
                 play_info.get("prefer_tier") or "",
                 play_info.get("prefer_hdr") or "",
             )
+            xbmc.log(f"[jellykodi] up next play_action item_id={item_id}", xbmc.LOGINFO)
             xbmc.executebuiltin(f"PlayMedia({url})")
         except Exception as exc:
             xbmc.log(f"[jellykodi] up next play skipped: {exc}", xbmc.LOGINFO)
@@ -345,9 +346,17 @@ class UnifiedJellyPlayer(xbmc.Player):
                 win.getProperty("jellykodi.item_id") != self.item_id
                 or win.getProperty("jellykodi.play_session_id") != self.play_session_id
             ):
+                xbmc.log(
+                    f"[jellykodi] up next notify skipped: session mismatch item={self.item_id}",
+                    xbmc.LOGINFO,
+                )
                 return
             blob = win.getProperty("jellykodi.upnext_payload")
             if not blob:
+                xbmc.log(
+                    f"[jellykodi] up next notify skipped: no next episode payload for item={self.item_id}",
+                    xbmc.LOGINFO,
+                )
                 return
             win.clearProperty("jellykodi.upnext_payload")
         except Exception as exc:

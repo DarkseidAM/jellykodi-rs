@@ -1,8 +1,8 @@
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Notify, RwLock};
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +37,13 @@ pub struct AppState {
     pub resync_notify: Notify,
     pub delta_notify: Notify,
     pub library_paths: RwLock<Option<LibraryPaths>>,
+    pub in_flight_userdata: RwLock<HashMap<String, usize>>,
+    pub userdata_epoch: AtomicU64,
+    pub userdata_lock: tokio::sync::Mutex<()>,
+    /// Serializes report-fetch-write for one item. Different items stay independent.
+    stop_gates: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Epoch at which a local userdata update began, keyed by item id.
+    userdata_begun: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -55,7 +62,87 @@ impl AppState {
             resync_notify: Notify::new(),
             delta_notify: Notify::new(),
             library_paths: RwLock::new(None),
+            in_flight_userdata: RwLock::new(HashMap::new()),
+            userdata_epoch: AtomicU64::new(0),
+            userdata_lock: tokio::sync::Mutex::new(()),
+            stop_gates: tokio::sync::Mutex::new(HashMap::new()),
+            userdata_begun: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Gate held across stop reporting, the follow-up item fetch, and the Kodi write.
+    pub async fn stop_gate(&self, item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.stop_gates.lock().await;
+        gates
+            .entry(item_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn release_stop_gate(&self, item_id: &str, gate: &Arc<tokio::sync::Mutex<()>>) {
+        let mut gates = self.stop_gates.lock().await;
+        if Arc::strong_count(gate) == 2 {
+            gates.remove(item_id);
+        }
+    }
+
+    pub fn userdata_begun_epoch(&self, item_id: &str) -> u64 {
+        self.userdata_begun
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn userdata_epoch(&self) -> u64 {
+        self.userdata_epoch.load(Ordering::SeqCst)
+    }
+
+    pub async fn begin_local_userdata(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        let _guard = self.userdata_lock.lock().await;
+        {
+            let mut in_flight = self.in_flight_userdata.write().await;
+            *in_flight.entry(item_id.to_string()).or_insert(0) += 1;
+        }
+        let epoch = self.userdata_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.userdata_begun
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(item_id.to_string(), epoch);
+    }
+
+    pub async fn end_local_userdata_locked(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        self.userdata_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut in_flight = self.in_flight_userdata.write().await;
+        if let Some(cnt) = in_flight.get_mut(item_id) {
+            if *cnt <= 1 {
+                in_flight.remove(item_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    pub async fn is_local_userdata_in_flight(&self, item_id: &str) -> bool {
+        self.in_flight_userdata
+            .read()
+            .await
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    #[cfg(test)]
+    pub async fn has_any_in_flight_userdata(&self) -> bool {
+        !self.in_flight_userdata.read().await.is_empty()
     }
 
     pub fn bump_library_gen(&self) {
@@ -165,7 +252,11 @@ mod tests {
             { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 100 },
             { "title": "Show B", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id2", "resume_pos": 50 }
         ]);
-        state.widgets.write().await.insert("continue_watching".into(), items);
+        state
+            .widgets
+            .write()
+            .await
+            .insert("continue_watching".into(), items);
 
         state.optimistic_update_cw("id2", 500.0, 1800.0).await;
 
@@ -182,7 +273,11 @@ mod tests {
         let items = serde_json::json!([
             { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 100 }
         ]);
-        state.widgets.write().await.insert("continue_watching".into(), items);
+        state
+            .widgets
+            .write()
+            .await
+            .insert("continue_watching".into(), items);
 
         state.optimistic_update_cw("id1", 1750.0, 1800.0).await;
 
@@ -204,5 +299,21 @@ mod tests {
         // Actual Kodi restart (new PID) clears needs_restart.
         state.register_kodi_pid(200);
         assert!(!state.needs_restart.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn local_userdata_coordination_tracks_in_flight_and_completed_mutations() {
+        let state = AppState::new();
+        let gen0 = state.userdata_epoch();
+        assert!(!state.is_local_userdata_in_flight("ep1").await);
+
+        state.begin_local_userdata("ep1").await;
+        assert!(state.is_local_userdata_in_flight("ep1").await);
+        assert_ne!(state.userdata_epoch(), gen0);
+
+        let _guard = state.userdata_lock.lock().await;
+        state.end_local_userdata_locked("ep1").await;
+        assert!(!state.is_local_userdata_in_flight("ep1").await);
+        assert_ne!(state.userdata_epoch(), gen0);
     }
 }

@@ -1,7 +1,7 @@
 use crate::error::Result;
-use crate::jellyfin::types::JellyfinItem;
 use crate::jellyfin::JellyfinClient;
-use rusqlite::{params, Connection};
+use crate::jellyfin::types::JellyfinItem;
+use rusqlite::{Connection, params};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 
@@ -13,6 +13,12 @@ const SCHEMA: &str = include_str!("myvideos149.sql");
 const VIDEO_VERSION_ID_DEFAULT: i64 = 40400;
 /// MyVideos150 (Piers): VideoAssetType::VERSION == 1 (was 0 on Omega).
 const VIDEO_ASSET_TYPE_VERSION: i64 = 1;
+
+#[derive(Debug, Clone, Default)]
+struct ShowIdentity {
+    year: Option<i32>,
+    providers: Vec<(String, String)>,
+}
 
 #[derive(Debug, Clone)]
 pub struct MapEntry {
@@ -29,7 +35,8 @@ pub struct FkCache {
     tags: FxHashMap<String, i64>,
     countries: FxHashMap<String, i64>,
     shows: FxHashMap<String, i64>, // jellyfin series id -> idShow
-    shows_by_title: FxHashMap<String, i64>, // lowercased series title -> idShow (merges alternate series IDs)
+    shows_by_title: FxHashMap<String, Vec<i64>>, // lowercased series title -> every idShow with that name
+    show_identity: FxHashMap<i64, ShowIdentity>,
     seasons: FxHashMap<String, i64>,
     seasons_by_show_and_num: FxHashMap<(i64, i32), i64>, // (idShow, season_num) -> idSeason
     movies: FxHashMap<String, i64>,
@@ -37,6 +44,7 @@ pub struct FkCache {
     /// Kodi idShow -> series IMDB (`tt…`). Episodes inherit this even on delta sync.
     show_imdb: FxHashMap<i64, String>,
     map_rows: Vec<MapEntry>,
+    sibling_rows: Vec<(String, String)>,
     pending_versions: Vec<JellyfinItem>,
     next_actor: i64,
     next_genre: i64,
@@ -106,12 +114,14 @@ impl FkCache {
             countries: FxHashMap::default(),
             shows: FxHashMap::default(),
             shows_by_title: FxHashMap::default(),
+            show_identity: FxHashMap::default(),
             seasons: FxHashMap::default(),
             seasons_by_show_and_num: FxHashMap::default(),
             movies: FxHashMap::default(),
             boxsets: FxHashMap::default(),
             show_imdb: FxHashMap::default(),
             map_rows: Vec::new(),
+            sibling_rows: Vec::new(),
             pending_versions: Vec::new(),
             next_actor: 1,
             next_genre: 1,
@@ -143,6 +153,10 @@ impl FkCache {
         std::mem::take(&mut self.map_rows)
     }
 
+    pub fn take_siblings(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.sibling_rows)
+    }
+
     /// Continue numbering and name tables on a database Kodi already has open.
     pub fn resume(conn: &Connection) -> Result<Self> {
         let mut cache = Self::init(conn)?;
@@ -154,11 +168,36 @@ impl FkCache {
         cache.next_set = max_plus(conn, "SELECT COALESCE(MAX(idSet),0) FROM sets")?;
         cache.next_rating = max_plus(conn, "SELECT COALESCE(MAX(rating_id),0) FROM rating")?;
         cache.next_uniqueid = max_plus(conn, "SELECT COALESCE(MAX(uniqueid_id),0) FROM uniqueid")?;
-        load_name_map(conn, "SELECT genre_id, name FROM genre", &mut cache.genres, &mut cache.next_genre)?;
-        load_name_map(conn, "SELECT studio_id, name FROM studio", &mut cache.studios, &mut cache.next_studio)?;
-        load_name_map(conn, "SELECT tag_id, name FROM tag", &mut cache.tags, &mut cache.next_tag)?;
-        load_name_map(conn, "SELECT country_id, name FROM country", &mut cache.countries, &mut cache.next_country)?;
-        load_name_map(conn, "SELECT actor_id, name FROM actor", &mut cache.actors, &mut cache.next_actor)?;
+        load_name_map(
+            conn,
+            "SELECT genre_id, name FROM genre",
+            &mut cache.genres,
+            &mut cache.next_genre,
+        )?;
+        load_name_map(
+            conn,
+            "SELECT studio_id, name FROM studio",
+            &mut cache.studios,
+            &mut cache.next_studio,
+        )?;
+        load_name_map(
+            conn,
+            "SELECT tag_id, name FROM tag",
+            &mut cache.tags,
+            &mut cache.next_tag,
+        )?;
+        load_name_map(
+            conn,
+            "SELECT country_id, name FROM country",
+            &mut cache.countries,
+            &mut cache.next_country,
+        )?;
+        load_name_map(
+            conn,
+            "SELECT actor_id, name FROM actor",
+            &mut cache.actors,
+            &mut cache.next_actor,
+        )?;
         let mut stmt = conn.prepare(
             "SELECT media_id, value FROM uniqueid WHERE media_type='tvshow' AND type='imdb'",
         )?;
@@ -166,6 +205,59 @@ impl FkCache {
         for row in rows {
             let (show_id, imdb) = row?;
             cache.show_imdb.insert(show_id, imdb);
+        }
+        let mut stmt = conn.prepare("SELECT idShow, c00, COALESCE(c05, '') FROM tvshow")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (show_id, title, premiered) = row?;
+            let key = title.trim().to_lowercase();
+            if !key.is_empty() {
+                remember_show_title(&mut cache, &key, show_id);
+            }
+            if let Some(year) = year_from_premiered(&premiered) {
+                cache.show_identity.entry(show_id).or_default().year = Some(year);
+            }
+        }
+        let mut stmt =
+            conn.prepare("SELECT media_id, type, value FROM uniqueid WHERE media_type='tvshow'")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (show_id, kind, value) = row?;
+            let kind = kind.to_ascii_lowercase();
+            if kind.is_empty() || value.is_empty() {
+                continue;
+            }
+            let ident = cache.show_identity.entry(show_id).or_default();
+            if !ident.providers.iter().any(|(k, _)| k == &kind) {
+                ident.providers.push((kind, value));
+            }
+        }
+        let mut stmt = conn.prepare("SELECT idSeason, idShow, season FROM seasons")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (season_id, show_id, num) = row?;
+            cache
+                .seasons_by_show_and_num
+                .entry((show_id, num))
+                .or_insert(season_id);
         }
         Ok(cache)
     }
@@ -231,7 +323,9 @@ fn filename_owns(filename: &str, jellyfin_id: &str) -> bool {
     let Some((_, query)) = filename.split_once('?') else {
         return false;
     };
-    query.split('&').any(|part| part == format!("id={jellyfin_id}"))
+    query
+        .split('&')
+        .any(|part| part == format!("id={jellyfin_id}"))
 }
 
 fn source_id_from_filename(filename: &str) -> Option<String> {
@@ -284,10 +378,7 @@ fn ensure_version_type(
     Ok(id)
 }
 
-fn ensure_custom_version_type(
-    tx: &rusqlite::Transaction<'_>,
-    label: &str,
-) -> Result<i64> {
+fn ensure_custom_version_type(tx: &rusqlite::Transaction<'_>, label: &str) -> Result<i64> {
     let id = version_type_id_for_label(label);
     tx.execute(
         "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
@@ -319,7 +410,12 @@ fn insert_movie(
     cache.next_movie += 1;
     let sources = item.media_sources.clone().unwrap_or_default();
     let default_source = sources.iter().max_by_key(|s| s.playback_rank());
-    let filename = play_url(&item.id, default_source.filter(|_| sources.len() > 1).map(|s| s.id.as_str()));
+    let filename = play_url(
+        &item.id,
+        default_source
+            .filter(|_| sources.len() > 1)
+            .map(|s| s.id.as_str()),
+    );
     let (play_count, last_played, pos) = userdata(item);
     let duration = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let date_added = item_date_added(item);
@@ -409,8 +505,21 @@ fn insert_movie(
     if sources.len() > 1 {
         let default_id = default_source.map(|s| s.id.as_str()).unwrap_or("");
         let path_id = cache.movie_path_id;
-        for source in sources.iter().filter(|s| !s.id.eq_ignore_ascii_case(default_id)) {
-            insert_source_file(tx, cache, &item.id, movie_id, source, duration, path_id, "movie", &date_added)?;
+        for source in sources
+            .iter()
+            .filter(|s| !s.id.eq_ignore_ascii_case(default_id))
+        {
+            insert_source_file(
+                tx,
+                cache,
+                &item.id,
+                movie_id,
+                source,
+                duration,
+                path_id,
+                "movie",
+                &date_added,
+            )?;
         }
     }
     if pos > 0 && duration > 0 {
@@ -421,12 +530,40 @@ fn insert_movie(
     }
     insert_cast(tx, cache, item, movie_id, "movie", cast_limit)?;
     link_crew(tx, cache, item, movie_id, "movie")?;
-    link_names(tx, cache, item.genres.as_deref().unwrap_or(&[]), "genre", "genre_id", "genre_link", movie_id, "movie")?;
+    link_names(
+        tx,
+        cache,
+        item.genres.as_deref().unwrap_or(&[]),
+        "genre",
+        "genre_id",
+        "genre_link",
+        movie_id,
+        "movie",
+    )?;
     link_named_rows(tx, cache, item.studios.as_deref(), movie_id, "movie")?;
-    link_names(tx, cache, item.tags.as_deref().unwrap_or(&[]), "tag", "tag_id", "tag_link", movie_id, "movie")?;
-    link_names(tx, cache, item.production_locations.as_deref().unwrap_or(&[]), "country", "country_id", "country_link", movie_id, "movie")?;
+    link_names(
+        tx,
+        cache,
+        item.tags.as_deref().unwrap_or(&[]),
+        "tag",
+        "tag_id",
+        "tag_link",
+        movie_id,
+        "movie",
+    )?;
+    link_names(
+        tx,
+        cache,
+        item.production_locations.as_deref().unwrap_or(&[]),
+        "country",
+        "country_id",
+        "country_link",
+        movie_id,
+        "movie",
+    )?;
     cache.movies.insert(item.id.clone(), movie_id);
     remember(cache, &item.id, "movie", movie_id, file_id);
+    remember_siblings(cache, item);
     Ok(())
 }
 
@@ -445,19 +582,33 @@ fn insert_series(
     let studios = item
         .studios
         .as_ref()
-        .map(|s| s.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(" / "))
+        .map(|s| {
+            s.iter()
+                .map(|x| x.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
         .unwrap_or_default();
 
-    // Check if this show was already registered by ID or title (e.g. from an alternate library version or early season)
-    let existing_show_id = cache
-        .shows
-        .get(&item.id)
-        .copied()
-        .or_else(|| cache.shows_by_title.get(&item.name.trim().to_lowercase()).copied());
+    // Direct id matches always reuse the row. A title match reuses it only when year and
+    // provider ids do not disagree, so HD/UHD copies and placeholders still merge while
+    // distinct shows that share a name (1963 vs 2005 Doctor Who) stay separate.
+    let title_key = item.name.trim().to_lowercase();
+    let existing_show_id = cache.shows.get(&item.id).copied().or_else(|| {
+        if title_key.is_empty() {
+            return None;
+        }
+        cache.shows_by_title.get(&title_key).and_then(|ids| {
+            ids.iter()
+                .copied()
+                .find(|show_id| !show_identity_conflicts(cache, *show_id, item))
+        })
+    });
 
     if let Some(show_id) = existing_show_id {
         cache.shows.insert(item.id.clone(), show_id);
-        cache.shows_by_title.insert(item.name.trim().to_lowercase(), show_id);
+        remember_show_title(cache, &title_key, show_id);
+        remember_show_identity(cache, show_id, item);
         tx.execute(
             "DELETE FROM rating WHERE media_id=?1 AND media_type='tvshow'",
             params![show_id],
@@ -472,13 +623,20 @@ fn insert_series(
             let pairs = provider_pairs(item);
             let guide = episode_guide_json(&pairs);
             let uniqueid_id = insert_uniqueid_pairs(tx, cache, show_id, "tvshow", &pairs)?;
-            if let Some(imdb) = pairs.iter().find(|(k, _)| k == "imdb").map(|(_, v)| v.clone()) {
+            if let Some(imdb) = pairs
+                .iter()
+                .find(|(k, _)| k == "imdb")
+                .map(|(_, v)| v.clone())
+            {
                 cache.show_imdb.insert(show_id, imdb.clone());
                 backfill_episode_imdb(tx, cache, show_id, &imdb)?;
             } else {
                 cache.show_imdb.remove(&show_id);
             }
-            (guide, uniqueid_id.map(|id| id.to_string()).unwrap_or_default())
+            (
+                guide,
+                uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+            )
         } else {
             let kept: (String, String) = tx.query_row(
                 "SELECT COALESCE(NULLIF(c10, ''), '{}'), COALESCE(c12, '') FROM tvshow WHERE idShow=?1",
@@ -534,7 +692,8 @@ fn insert_series(
     let show_id = cache.next_show;
     cache.next_show += 1;
     cache.shows.insert(item.id.clone(), show_id);
-    cache.shows_by_title.insert(item.name.trim().to_lowercase(), show_id);
+    remember_show_title(cache, &title_key, show_id);
+    remember_show_identity(cache, show_id, item);
     let rating_id = insert_rating(tx, cache, show_id, "tvshow", item)?;
     let uniqueid_id = insert_uniqueid(tx, cache, show_id, "tvshow", item)?;
     {
@@ -586,7 +745,10 @@ fn insert_season(
         None => {
             // Try matching by series_name before minting a duplicate show row
             let matched = item.series_name.as_ref().and_then(|name| {
-                cache.shows_by_title.get(&name.trim().to_lowercase()).copied()
+                cache
+                    .shows_by_title
+                    .get(&name.trim().to_lowercase())
+                    .and_then(|ids| ids.first().copied())
             });
             if let Some(existing_id) = matched {
                 cache.shows.insert(series_id.clone(), existing_id);
@@ -597,13 +759,16 @@ fn insert_season(
                 cache.next_show += 1;
                 cache.shows.insert(series_id.clone(), id);
                 if let Some(name) = &item.series_name {
-                    cache.shows_by_title.insert(name.trim().to_lowercase(), id);
+                    remember_show_title(cache, &name.trim().to_lowercase(), id);
                 }
                 {
                     let mut stmt = tx.prepare_cached(
                         "INSERT INTO tvshow (idShow, c00, c01, c05, c08, c10, c14) VALUES (?1,?2,'','','','{}','')",
                     )?;
-                    stmt.execute(params![id, item.series_name.as_deref().unwrap_or("Unknown")])?;
+                    stmt.execute(params![
+                        id,
+                        item.series_name.as_deref().unwrap_or("Unknown")
+                    ])?;
                 }
                 {
                     let mut stmt = tx.prepare_cached(
@@ -628,7 +793,9 @@ fn insert_season(
     let season_id = cache.next_season;
     cache.next_season += 1;
     cache.seasons.insert(item.id.clone(), season_id);
-    cache.seasons_by_show_and_num.insert((show_id, num), season_id);
+    cache
+        .seasons_by_show_and_num
+        .insert((show_id, num), season_id);
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO seasons (idSeason, idShow, season, name) VALUES (?1,?2,?3,?4)",
@@ -674,7 +841,10 @@ fn insert_episode(
         .and_then(|s| {
             cache.shows.get(s).copied().or_else(|| {
                 item.series_name.as_ref().and_then(|name| {
-                    cache.shows_by_title.get(&name.trim().to_lowercase()).copied()
+                    cache
+                        .shows_by_title
+                        .get(&name.trim().to_lowercase())
+                        .and_then(|ids| ids.first().copied())
                 })
             })
         })
@@ -688,7 +858,11 @@ fn insert_episode(
             cache.seasons_by_show_and_num.get(&(show_id, snum)).copied()
         })
         .unwrap_or(0);
-    let duration_str = if duration > 0 { duration.to_string() } else { String::new() };
+    let duration_str = if duration > 0 {
+        duration.to_string()
+    } else {
+        String::new()
+    };
     let premiered = item.premiered.as_deref().unwrap_or("");
     let rating_id = insert_rating(tx, cache, ep_id, "episode", item)?;
     let ep_pairs = episode_provider_pairs(cache, show_id, item);
@@ -739,7 +913,10 @@ fn insert_episode(
         if sources.len() > 1 {
             let default_id = default_source.map(|s| s.id.as_str()).unwrap_or("");
             let path_id = cache.tv_path_id;
-            for source in sources.iter().filter(|s| !s.id.eq_ignore_ascii_case(default_id)) {
+            for source in sources
+                .iter()
+                .filter(|s| !s.id.eq_ignore_ascii_case(default_id))
+            {
                 insert_source_file(
                     tx,
                     cache,
@@ -765,6 +942,7 @@ fn insert_episode(
     }
     link_crew(tx, cache, item, ep_id, "episode")?;
     remember(cache, &item.id, "episode", ep_id, file_id);
+    remember_siblings(cache, item);
     Ok(())
 }
 
@@ -818,6 +996,73 @@ fn insert_rating(
 
 fn normalize_imdb(raw: &str) -> String {
     crate::jellyfin::types::normalize_imdb_id(raw)
+}
+
+fn remember_show_title(cache: &mut FkCache, title_key: &str, show_id: i64) {
+    if title_key.is_empty() {
+        return;
+    }
+    let ids = cache
+        .shows_by_title
+        .entry(title_key.to_string())
+        .or_default();
+    if !ids.contains(&show_id) {
+        ids.push(show_id);
+    }
+}
+
+fn item_show_year(item: &JellyfinItem) -> Option<i32> {
+    item.year
+        .filter(|year| *year > 0)
+        .or_else(|| item.premiered.as_deref().and_then(year_from_premiered))
+}
+
+fn year_from_premiered(premiered: &str) -> Option<i32> {
+    let digits: String = premiered
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() == 4 {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn show_identity_conflicts(cache: &FkCache, show_id: i64, item: &JellyfinItem) -> bool {
+    let Some(existing) = cache.show_identity.get(&show_id) else {
+        return false;
+    };
+    if let (Some(existing_year), Some(incoming_year)) = (existing.year, item_show_year(item))
+        && existing_year != incoming_year
+    {
+        return true;
+    }
+    for (kind, value) in provider_pairs(item) {
+        if existing
+            .providers
+            .iter()
+            .any(|(existing_kind, existing_value)| {
+                existing_kind == &kind && existing_value != &value
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn remember_show_identity(cache: &mut FkCache, show_id: i64, item: &JellyfinItem) {
+    let ident = cache.show_identity.entry(show_id).or_default();
+    if ident.year.is_none() {
+        ident.year = item_show_year(item);
+    }
+    for pair in provider_pairs(item) {
+        if !ident.providers.iter().any(|(kind, _)| kind == &pair.0) {
+            ident.providers.push(pair);
+        }
+    }
 }
 
 fn provider_pairs(item: &JellyfinItem) -> Vec<(String, String)> {
@@ -925,7 +1170,11 @@ fn insert_uniqueid(
     let pairs = provider_pairs(item);
     let id = insert_uniqueid_pairs(tx, cache, media_id, media_type, &pairs)?;
     if media_type == "tvshow" {
-        match pairs.iter().find(|(k, _)| k == "imdb").map(|(_, v)| v.clone()) {
+        match pairs
+            .iter()
+            .find(|(k, _)| k == "imdb")
+            .map(|(_, v)| v.clone())
+        {
             Some(imdb) => {
                 cache.show_imdb.insert(media_id, imdb);
             }
@@ -937,7 +1186,11 @@ fn insert_uniqueid(
     Ok(id)
 }
 
-fn episode_provider_pairs(cache: &FkCache, show_id: i64, item: &JellyfinItem) -> Vec<(String, String)> {
+fn episode_provider_pairs(
+    cache: &FkCache,
+    show_id: i64,
+    item: &JellyfinItem,
+) -> Vec<(String, String)> {
     let mut pairs = provider_pairs(item);
     if let Some(series_imdb) = cache.show_imdb.get(&show_id) {
         pairs.retain(|(kind, _)| kind != "imdb");
@@ -1010,9 +1263,8 @@ fn write_art(
     kind: &str,
     url: &str,
 ) -> Result<()> {
-    let mut stmt = tx.prepare_cached(
-        "INSERT INTO art (media_id, media_type, type, url) VALUES (?1,?2,?3,?4)",
-    )?;
+    let mut stmt = tx
+        .prepare_cached("INSERT INTO art (media_id, media_type, type, url) VALUES (?1,?2,?3,?4)")?;
     stmt.execute(params![media_id, media_type, kind, url])?;
     Ok(())
 }
@@ -1026,9 +1278,7 @@ fn has_image(item: &JellyfinItem, key: &str) -> bool {
 }
 
 fn join_list(values: Option<&[String]>) -> String {
-    values
-        .map(|v| v.join(" / "))
-        .unwrap_or_default()
+    values.map(|v| v.join(" / ")).unwrap_or_default()
 }
 
 fn join_named(values: Option<&[crate::jellyfin::types::Named]>) -> String {
@@ -1073,6 +1323,21 @@ fn remember(cache: &mut FkCache, jellyfin_id: &str, kind: &str, kodi_id: i64, fi
     });
 }
 
+fn item_sibling_pairs(item: &JellyfinItem) -> Vec<(String, String)> {
+    let Some(sources) = item.media_sources.as_deref() else {
+        return Vec::new();
+    };
+    sources
+        .iter()
+        .filter(|s| !s.id.is_empty() && s.id != item.id)
+        .map(|s| (s.id.clone(), item.id.clone()))
+        .collect()
+}
+
+fn remember_siblings(cache: &mut FkCache, item: &JellyfinItem) {
+    cache.sibling_rows.extend(item_sibling_pairs(item));
+}
+
 fn actor_id(tx: &rusqlite::Transaction<'_>, cache: &mut FkCache, name: &str) -> Result<i64> {
     if let Some(&id) = cache.actors.get(name) {
         return Ok(id);
@@ -1084,7 +1349,11 @@ fn actor_id(tx: &rusqlite::Transaction<'_>, cache: &mut FkCache, name: &str) -> 
         params![id, name],
     )?;
     let id = if changed == 0 {
-        tx.query_row("SELECT actor_id FROM actor WHERE name=?1", params![name], |r| r.get(0))?
+        tx.query_row(
+            "SELECT actor_id FROM actor WHERE name=?1",
+            params![name],
+            |r| r.get(0),
+        )?
     } else {
         id
     };
@@ -1270,9 +1539,27 @@ fn link_show_meta(
 ) -> Result<()> {
     insert_cast(tx, cache, item, show_id, "tvshow", cast_limit)?;
     link_crew(tx, cache, item, show_id, "tvshow")?;
-    link_names(tx, cache, item.genres.as_deref().unwrap_or(&[]), "genre", "genre_id", "genre_link", show_id, "tvshow")?;
+    link_names(
+        tx,
+        cache,
+        item.genres.as_deref().unwrap_or(&[]),
+        "genre",
+        "genre_id",
+        "genre_link",
+        show_id,
+        "tvshow",
+    )?;
     link_named_rows(tx, cache, item.studios.as_deref(), show_id, "tvshow")?;
-    link_names(tx, cache, item.tags.as_deref().unwrap_or(&[]), "tag", "tag_id", "tag_link", show_id, "tvshow")?;
+    link_names(
+        tx,
+        cache,
+        item.tags.as_deref().unwrap_or(&[]),
+        "tag",
+        "tag_id",
+        "tag_link",
+        show_id,
+        "tvshow",
+    )?;
     Ok(())
 }
 
@@ -1299,7 +1586,13 @@ fn insert_source_file(
     let mut stmt = tx.prepare_cached(
         "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,?3,?4,?5)",
     )?;
-    stmt.execute(params![file_id, media_id, media_type, VIDEO_ASSET_TYPE_VERSION, type_id])?;
+    stmt.execute(params![
+        file_id,
+        media_id,
+        media_type,
+        VIDEO_ASSET_TYPE_VERSION,
+        type_id
+    ])?;
     if let Some(streams) = source.media_streams.as_ref() {
         insert_streamdetails(tx, file_id, streams, duration)?;
     }
@@ -1339,7 +1632,12 @@ fn insert_alternate_file(
     let mut stmt = tx.prepare_cached(
         "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,'movie',?3,?4)",
     )?;
-    stmt.execute(params![file_id, movie_id, VIDEO_ASSET_TYPE_VERSION, type_id])?;
+    stmt.execute(params![
+        file_id,
+        movie_id,
+        VIDEO_ASSET_TYPE_VERSION,
+        type_id
+    ])?;
     if let Some(ref streams) = item.media_streams {
         insert_streamdetails(tx, file_id, streams, duration)?;
     }
@@ -1438,7 +1736,9 @@ fn insert_streamdetails(
                 let mut stmt = tx.prepare_cached(
                     "INSERT INTO streamdetails (idFile, iStreamType, strVideoCodec, fVideoAspect, iVideoWidth, iVideoHeight, iVideoDuration, strStereoMode, strHdrType) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, '', ?7)",
                 )?;
-                stmt.execute(params![file_id, codec, aspect, width, height, duration, hdr])?;
+                stmt.execute(params![
+                    file_id, codec, aspect, width, height, duration, hdr
+                ])?;
             }
             "Audio" => {
                 let codec = s.normalized_audio_codec();
@@ -1493,9 +1793,7 @@ fn sync_target_version_row(staging: &Path, target: &Path) -> Result<()> {
     let (ver, comp) = match row {
         Ok(pair) => pair,
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(()),
-        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
-            if msg.contains("no such table") =>
-        {
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
             return Ok(());
         }
         Err(e) => return Err(e.into()),
@@ -1685,6 +1983,7 @@ pub fn insert_live_items(
     hydrate_parents(&mut cache, map_path)?;
     bulk_insert_items(&mut conn, &mut cache, client, items, cast_limit)?;
     MapDb::upsert_rows(map_path, &cache.take_map())?;
+    MapDb::upsert_siblings(map_path, &cache.take_siblings())?;
     Ok(())
 }
 
@@ -1698,8 +1997,9 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
         match row.kind.as_str() {
             "movie" => {
                 let mut alt_files = Vec::new();
-                if let Ok(mut stmt) = conn.prepare("SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='movie'")
-                    && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='movie'",
+                ) && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
                 {
                     alt_files.extend(rows.filter_map(|r| r.ok()));
                 }
@@ -1713,21 +2013,28 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
             }
             "episode" => {
                 let mut alt_files = Vec::new();
-                if let Ok(mut stmt) = conn.prepare("SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='episode'")
-                    && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='episode'",
+                ) && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
                 {
                     alt_files.extend(rows.filter_map(|r| r.ok()));
                 }
                 for fid in alt_files {
                     conn.execute("DELETE FROM files WHERE idFile=?1", params![fid])?;
                 }
-                conn.execute("DELETE FROM episode WHERE idEpisode=?1", params![row.kodi_id])?;
+                conn.execute(
+                    "DELETE FROM episode WHERE idEpisode=?1",
+                    params![row.kodi_id],
+                )?;
             }
             "tvshow" => {
                 conn.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
             }
             "season" => {
-                conn.execute("DELETE FROM seasons WHERE idSeason=?1", params![row.kodi_id])?;
+                conn.execute(
+                    "DELETE FROM seasons WHERE idSeason=?1",
+                    params![row.kodi_id],
+                )?;
             }
             "set" => {
                 conn.execute("DELETE FROM sets WHERE idSet=?1", params![row.kodi_id])?;
@@ -1736,8 +2043,14 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
         }
         if row.file_id > 0 && file_belongs_to(&conn, row.file_id, jellyfin_id)? {
             conn.execute("DELETE FROM files WHERE idFile=?1", params![row.file_id])?;
-            conn.execute("DELETE FROM videoversion WHERE idFile=?1", params![row.file_id])?;
-            conn.execute("DELETE FROM streamdetails WHERE idFile=?1", params![row.file_id])?;
+            conn.execute(
+                "DELETE FROM videoversion WHERE idFile=?1",
+                params![row.file_id],
+            )?;
+            conn.execute(
+                "DELETE FROM streamdetails WHERE idFile=?1",
+                params![row.file_id],
+            )?;
             conn.execute("DELETE FROM bookmark WHERE idFile=?1", params![row.file_id])?;
         }
     }
@@ -1788,7 +2101,10 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
          ON CONFLICT(idFile) DO UPDATE SET idMedia=excluded.idMedia, media_type=excluded.media_type, itemType=excluded.itemType, idType=excluded.idType",
         params![primary, row.kodi_id, media_type, VIDEO_ASSET_TYPE_VERSION, type_id],
     )?;
-    tx.execute("DELETE FROM streamdetails WHERE idFile=?1", params![primary])?;
+    tx.execute(
+        "DELETE FROM streamdetails WHERE idFile=?1",
+        params![primary],
+    )?;
     let duration = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let streams = default_source
         .and_then(|s| s.media_streams.clone())
@@ -1824,7 +2140,8 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
         {
             if let Some((file_id, _)) = existing.iter().find(|(file_id, name)| {
                 !kept.contains(file_id)
-                    && source_id_from_filename(name).is_some_and(|id| id.eq_ignore_ascii_case(&source.id))
+                    && source_id_from_filename(name)
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&source.id))
             }) {
                 kept.push(*file_id);
                 let type_id = ensure_version_type(&tx, source)?;
@@ -1832,7 +2149,10 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
                     "UPDATE videoversion SET idType=?1 WHERE idFile=?2",
                     params![type_id, file_id],
                 )?;
-                tx.execute("DELETE FROM streamdetails WHERE idFile=?1", params![file_id])?;
+                tx.execute(
+                    "DELETE FROM streamdetails WHERE idFile=?1",
+                    params![file_id],
+                )?;
                 if let Some(streams) = source.media_streams.as_ref() {
                     insert_streamdetails(&tx, *file_id, streams, duration)?;
                 }
@@ -1864,6 +2184,96 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     }
     tx.commit()?;
     MapDb::release_version_files(map_path, &removed)?;
+    // `Some` is the authoritative source list, including a single remaining version.
+    // `None` means the payload omitted sources, so existing aliases stay in place.
+    if item.media_sources.is_some() {
+        MapDb::reconcile_siblings(map_path, &item.id, &item_sibling_pairs(item))?;
+    }
+    Ok(())
+}
+
+fn resolve_file_id(conn: &Connection, map_path: &Path, jellyfin_id: &str) -> Result<Option<i64>> {
+    if let Some(row) = MapDb::lookup(map_path, jellyfin_id)? {
+        return Ok((row.file_id > 0).then_some(row.file_id));
+    }
+    if let Some(primary_id) = MapDb::lookup_sibling(map_path, jellyfin_id)?
+        && let Some(row) = MapDb::lookup(map_path, &primary_id)?
+    {
+        return Ok((row.file_id > 0).then_some(row.file_id));
+    }
+    let pattern = format!("%{jellyfin_id}%");
+    let mut stmt =
+        conn.prepare("SELECT idFile, strFilename FROM files WHERE strFilename LIKE ?1")?;
+    let rows = stmt.query_map(params![pattern], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (fid, fname) = row?;
+        if filename_owns(&fname, jellyfin_id)
+            || source_id_from_filename(&fname).as_deref() == Some(jellyfin_id)
+        {
+            if let Ok((id_media, media_type)) = conn.query_row(
+                "SELECT idMedia, media_type FROM videoversion WHERE idFile=?1 LIMIT 1",
+                params![fid],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                let primary_fid: std::result::Result<i64, _> = if media_type == "movie" {
+                    conn.query_row(
+                        "SELECT idFile FROM movie WHERE idMovie=?1",
+                        params![id_media],
+                        |r| r.get(0),
+                    )
+                } else {
+                    conn.query_row(
+                        "SELECT idFile FROM episode WHERE idEpisode=?1",
+                        params![id_media],
+                        |r| r.get(0),
+                    )
+                };
+                if let Ok(pfid) = primary_fid
+                    && pfid > 0
+                {
+                    return Ok(Some(pfid));
+                }
+            }
+            return Ok((fid > 0).then_some(fid));
+        }
+    }
+    Ok(None)
+}
+
+pub fn apply_item_userdata(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    item: &JellyfinItem,
+) -> Result<()> {
+    if item.user_data.is_none() || !videos.exists() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
+        return Ok(());
+    };
+    let (play_count, last_played, pos) = userdata(item);
+    let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
+        params![play_count, last_played, file_id],
+    )?;
+    tx.execute(
+        "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+        params![file_id],
+    )?;
+    if pos > 0 {
+        tx.execute(
+            "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
+            params![file_id, pos as f64, dur as f64],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1874,48 +2284,92 @@ pub fn apply_playback(
     pos_secs: f64,
     duration_secs: f64,
 ) -> Result<()> {
-    let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
+    apply_playback_inner(videos, map_path, jellyfin_id, pos_secs, duration_secs, true)
+}
+
+pub fn apply_playback_without_increment(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    pos_secs: f64,
+    duration_secs: f64,
+) -> Result<()> {
+    apply_playback_inner(
+        videos,
+        map_path,
+        jellyfin_id,
+        pos_secs,
+        duration_secs,
+        false,
+    )
+}
+
+fn apply_playback_inner(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    pos_secs: f64,
+    duration_secs: f64,
+    allow_increment: bool,
+) -> Result<()> {
+    if !videos.exists() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
         return Ok(());
     };
-    if row.file_id <= 0 || !videos.exists() {
-        return Ok(());
-    }
-    let conn = Connection::open(videos)?;
-    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
     if played {
-        conn.execute(
-            "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1",
-            params![row.file_id],
-        )?;
-        conn.execute(
+        let sql = if allow_increment {
+            "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1"
+        } else {
+            "UPDATE files SET playCount = COALESCE(NULLIF(playCount,0),1), lastPlayed = datetime('now') WHERE idFile=?1"
+        };
+        tx.execute(sql, params![file_id])?;
+        tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![row.file_id],
+            params![file_id],
         )?;
     } else if pos_secs > 0.0 {
-        conn.execute(
+        tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
-            params![row.file_id],
+            params![file_id],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![row.file_id],
+            params![file_id],
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
-            params![row.file_id, pos_secs, duration_secs],
+            params![file_id, pos_secs, duration_secs],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
-pub fn search_local(videos: &Path, map_path: &Path, term: &str, limit: i64) -> Result<Vec<LocalHit>> {
-    if term.trim().is_empty() || !videos.exists() || !map_path.exists() || !map_has_kodi_id(map_path)? {
+pub fn search_local(
+    videos: &Path,
+    map_path: &Path,
+    term: &str,
+    limit: i64,
+) -> Result<Vec<LocalHit>> {
+    if term.trim().is_empty()
+        || !videos.exists()
+        || !map_path.exists()
+        || !map_has_kodi_id(map_path)?
+    {
         return Ok(Vec::new());
     }
     let like = format!("%{}%", escape_like(term.trim()));
     let conn = Connection::open(videos)?;
-    conn.execute("ATTACH DATABASE ?1 AS jkmap", params![map_path.to_string_lossy()])?;
+    conn.execute(
+        "ATTACH DATABASE ?1 AS jkmap",
+        params![map_path.to_string_lossy()],
+    )?;
     let mut stmt = conn.prepare(
         "SELECT jellyfin_id, kind, title, year, plot FROM (
             SELECT m.jellyfin_id AS jellyfin_id, 'movie' AS kind, mo.c00 AS title,
@@ -1964,7 +2418,9 @@ fn map_has_kodi_id(path: &Path) -> Result<bool> {
 }
 
 fn escape_like(term: &str) -> String {
-    term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 pub struct MapDb;
@@ -1977,11 +2433,9 @@ impl MapDb {
         let conn = Connection::open(path)?;
         // Full sync currently stores the item count in meta — the per-id `map` table is
         // filled by later delta work. Without reading meta, every restart re-runs full sync.
-        if let Ok(v) = conn.query_row(
-            "SELECT v FROM meta WHERE k = 'last_count'",
-            [],
-            |r| r.get::<_, String>(0),
-        ) && let Ok(n) = v.parse::<u64>()
+        if let Ok(v) = conn.query_row("SELECT v FROM meta WHERE k = 'last_count'", [], |r| {
+            r.get::<_, String>(0)
+        }) && let Ok(n) = v.parse::<u64>()
         {
             return Ok(n);
         }
@@ -1991,22 +2445,33 @@ impl MapDb {
         Ok(n as u64)
     }
 
-    pub fn rebuild_from_pass(path: &Path, count: u64, rows: &[MapEntry]) -> Result<()> {
+    pub fn rebuild_from_pass(
+        path: &Path,
+        count: u64,
+        rows: &[MapEntry],
+        delta_boundary: &str,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS map;
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+             DELETE FROM meta WHERE k='sibling_map_v';
+             DROP TABLE IF EXISTS map;
              CREATE TABLE map (
                jellyfin_id TEXT PRIMARY KEY,
                kind TEXT NOT NULL,
                kodi_id INTEGER NOT NULL,
                file_id INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
+             DROP TABLE IF EXISTS sibling_map;
+             CREATE TABLE sibling_map (
+               sibling_id TEXT PRIMARY KEY,
+               primary_id TEXT NOT NULL
+             );",
         )?;
-        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES (?1,?2,?3,?4)",
@@ -2019,11 +2484,48 @@ impl MapDb {
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_count', ?1)",
             params![count.to_string()],
         )?;
+        let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_full_sync', ?1)",
-            params![chrono::Utc::now().to_rfc3339()],
+            params![&now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
+            params![delta_boundary],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_meta(path: &Path, key: &str) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(path)?;
+        let mut stmt = match conn.prepare("SELECT v FROM meta WHERE k=?1") {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn set_meta(path: &Path, key: &str, value: &str) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
         Ok(())
     }
 
@@ -2032,9 +2534,8 @@ impl MapDb {
             return Ok(None);
         }
         let conn = Connection::open(path)?;
-        let mut stmt = conn.prepare(
-            "SELECT kind, kodi_id, file_id FROM map WHERE jellyfin_id=?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT kind, kodi_id, file_id FROM map WHERE jellyfin_id=?1")?;
         let mut rows = stmt.query(params![jellyfin_id])?;
         if let Some(row) = rows.next()? {
             return Ok(Some(MappedRow {
@@ -2044,6 +2545,109 @@ impl MapDb {
             }));
         }
         Ok(None)
+    }
+
+    pub fn lookup_sibling(path: &Path, sibling_id: &str) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open(path)?;
+        let mut stmt = match conn.prepare("SELECT primary_id FROM sibling_map WHERE sibling_id=?1")
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut rows = stmt.query(params![sibling_id])?;
+        if let Some(row) = rows.next()? {
+            return Ok(Some(row.get(0)?));
+        }
+        Ok(None)
+    }
+
+    pub fn sibling_ids(path: &Path, primary_id: &str) -> Result<Vec<String>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = Connection::open(path)?;
+        let mut stmt = match conn.prepare("SELECT sibling_id FROM sibling_map WHERE primary_id=?1")
+        {
+            Ok(stmt) => stmt,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let rows = stmt.query_map(params![primary_id], |r| r.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Replace aliases for `primary_id` with `siblings`. Sources absent from the list are removed.
+    pub fn reconcile_siblings(
+        path: &Path,
+        primary_id: &str,
+        siblings: &[(String, String)],
+    ) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sibling_map (
+               sibling_id TEXT PRIMARY KEY,
+               primary_id TEXT NOT NULL
+             );",
+        )?;
+        let tx = conn.transaction()?;
+        let keep: std::collections::HashSet<&str> =
+            siblings.iter().map(|(sib, _)| sib.as_str()).collect();
+        let existing = {
+            let mut stmt = tx.prepare("SELECT sibling_id FROM sibling_map WHERE primary_id=?1")?;
+            let rows = stmt.query_map(params![primary_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for sib in existing {
+            if !keep.contains(sib.as_str()) {
+                tx.execute(
+                    "DELETE FROM sibling_map WHERE sibling_id=?1 AND primary_id=?2",
+                    params![sib, primary_id],
+                )?;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sibling_map (sibling_id, primary_id) VALUES (?1, ?2)",
+            )?;
+            for (sib_id, owner) in siblings {
+                stmt.execute(params![sib_id, owner])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_siblings(path: &Path, siblings: &[(String, String)]) -> Result<()> {
+        if siblings.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sibling_map (
+               sibling_id TEXT PRIMARY KEY,
+               primary_id TEXT NOT NULL
+             );",
+        )?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sibling_map (sibling_id, primary_id) VALUES (?1, ?2)",
+            )?;
+            for (sib_id, primary_id) in siblings {
+                stmt.execute(params![sib_id, primary_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upsert_rows(path: &Path, rows: &[MapEntry]) -> Result<()> {
@@ -2095,6 +2699,10 @@ impl MapDb {
         }
         let conn = Connection::open(path)?;
         conn.execute("DELETE FROM map WHERE jellyfin_id=?1", params![jellyfin_id])?;
+        let _ = conn.execute(
+            "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
+            params![jellyfin_id],
+        );
         Ok(())
     }
 }
@@ -2226,7 +2834,7 @@ mod tests {
 
         let map_path = temp.path().join("map.db");
         let rows = cache.take_map();
-        MapDb::rebuild_from_pass(&map_path, 1, &rows).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &rows, "2026-01-01T00:00:00Z").unwrap();
         finalize_staging_db(&mut conn).unwrap();
         drop(conn);
         let hits = search_local(&db_path, &map_path, "Test Movie", 10).unwrap();
@@ -2271,7 +2879,10 @@ mod tests {
             id: "movie".into(),
             name: "GOAT".into(),
             item_type: "Movie".into(),
-            media_sources: Some(vec![source("hd", 1080, "GOAT.1080p.mkv"), source("uhd", 2160, "GOAT.2160p.mkv")]),
+            media_sources: Some(vec![
+                source("hd", 1080, "GOAT.1080p.mkv"),
+                source("uhd", 2160, "GOAT.2160p.mkv"),
+            ]),
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[item], 0).unwrap();
@@ -2280,7 +2891,9 @@ mod tests {
             .unwrap();
         assert_eq!(versions, 2);
         let has: i64 = conn
-            .query_row("SELECT hasVideoVersions FROM movie_view LIMIT 1", [], |r| r.get(0))
+            .query_row("SELECT hasVideoVersions FROM movie_view LIMIT 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(has, 1);
         let default_file: String = conn
@@ -2337,21 +2950,30 @@ mod tests {
             id: "m_del".into(),
             name: "Delete Me".into(),
             item_type: "Movie".into(),
-            media_sources: Some(vec![source("hd", 1080, "Delete.1080p.mkv"), source("uhd", 2160, "Delete.2160p.mkv")]),
+            media_sources: Some(vec![
+                source("hd", 1080, "Delete.1080p.mkv"),
+                source("uhd", 2160, "Delete.2160p.mkv"),
+            ]),
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[item], 0).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
 
         delete_mapped(&db_path, &map_path, "m_del").unwrap();
 
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let movie_count: i64 = conn.query_row("SELECT COUNT(*) FROM movie", [], |r| r.get(0)).unwrap();
+        let movie_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(movie_count, 0);
-        let file_count: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0)).unwrap();
+        let file_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(file_count, 0);
-        let vv_count: i64 = conn.query_row("SELECT COUNT(*) FROM videoversion", [], |r| r.get(0)).unwrap();
+        let vv_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM videoversion", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(vv_count, 0);
     }
 
@@ -2685,33 +3307,65 @@ mod tests {
             )
             .unwrap();
         assert_eq!(codec, "hevc");
-        let guide: String = conn.query_row("SELECT c10 FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        let guide: String = conn
+            .query_row("SELECT c10 FROM tvshow WHERE c00='Show'", [], |r| r.get(0))
+            .unwrap();
         assert!(guide.contains("tt0944947"), "{guide}");
-        let tag: String = conn.query_row("SELECT tagLine FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        let tag: String = conn
+            .query_row("SELECT tagLine FROM tvshow WHERE c00='Show'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(tag, "hook");
 
-        let show_id: i64 = conn.query_row("SELECT idShow FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        let show_id: i64 = conn
+            .query_row("SELECT idShow FROM tvshow WHERE c00='Show'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         let resumed = FkCache::resume(&conn).unwrap();
-        assert_eq!(resumed.show_imdb.get(&show_id).map(String::as_str), Some("tt0944947"));
+        assert_eq!(
+            resumed.show_imdb.get(&show_id).map(String::as_str),
+            Some("tt0944947")
+        );
 
-        bulk_insert_items(&mut conn, &mut cache, &client, &[JellyfinItem {
-            id: "show".into(),
-            name: "Show".into(),
-            item_type: "Series".into(),
-            taglines: Some(vec!["updated".into()]),
-            provider_ids: Some(serde_json::json!({"Imdb": "tt0944947", "Tvdb": "9"})),
-            community_rating: Some(8.0),
-            ..Default::default()
-        }], 0).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[JellyfinItem {
+                id: "show".into(),
+                name: "Show".into(),
+                item_type: "Series".into(),
+                taglines: Some(vec!["updated".into()]),
+                provider_ids: Some(serde_json::json!({"Imdb": "tt0944947", "Tvdb": "9"})),
+                community_rating: Some(8.0),
+                ..Default::default()
+            }],
+            0,
+        )
+        .unwrap();
         let uid_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM uniqueid WHERE media_type='tvshow'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM uniqueid WHERE media_type='tvshow'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(uid_count, 2);
         let rating_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM rating WHERE media_type='tvshow'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM rating WHERE media_type='tvshow'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(rating_count, 1);
-        let tag: String = conn.query_row("SELECT tagLine FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        let tag: String = conn
+            .query_row("SELECT tagLine FROM tvshow WHERE c00='Show'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(tag, "updated");
 
         let empty = JellyfinItem {
@@ -2721,7 +3375,9 @@ mod tests {
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[empty], 0).unwrap();
-        let empty_guide: String = conn.query_row("SELECT c10 FROM tvshow WHERE c00='Empty'", [], |r| r.get(0)).unwrap();
+        let empty_guide: String = conn
+            .query_row("SELECT c10 FROM tvshow WHERE c00='Empty'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(empty_guide, "{}");
 
         let season = JellyfinItem {
@@ -2735,7 +3391,9 @@ mod tests {
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[season], 0).unwrap();
         let placeholder: String = conn
-            .query_row("SELECT c10 FROM tvshow WHERE c00='Placeholder'", [], |r| r.get(0))
+            .query_row("SELECT c10 FROM tvshow WHERE c00='Placeholder'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(placeholder, "{}");
     }
@@ -2845,8 +3503,111 @@ mod tests {
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[season, series], 0).unwrap();
-        let guide: String = conn.query_row("SELECT c10 FROM tvshow WHERE c00='Show'", [], |r| r.get(0)).unwrap();
+        let guide: String = conn
+            .query_row("SELECT c10 FROM tvshow WHERE c00='Show'", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(guide, "{}");
+    }
+
+    #[test]
+    fn same_title_series_merge_only_when_identity_agrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+        let series = |id: &str, name: &str, year: i32, tvdb: &str| JellyfinItem {
+            id: id.into(),
+            name: name.into(),
+            item_type: "Series".into(),
+            year: Some(year),
+            premiered: Some(format!("{year}-01-01")),
+            provider_ids: Some(serde_json::json!({"Tvdb": tvdb})),
+            ..Default::default()
+        };
+
+        let db_path = temp.path().join("who.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("who-1963", "Doctor Who", 1963, "76107")],
+            0,
+        )
+        .unwrap();
+        let mut cache = FkCache::resume(&conn).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("who-2005", "Doctor Who", 2005, "78804")],
+            0,
+        )
+        .unwrap();
+        let shows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(shows, 2);
+
+        let db_path = temp.path().join("merge.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("uhd", "Blackadder", 1983, "76107")],
+            0,
+        )
+        .unwrap();
+        let mut cache = FkCache::resume(&conn).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("hd", "Blackadder", 1983, "76107")],
+            0,
+        )
+        .unwrap();
+        let merged: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merged, 1);
+        let mut cache = FkCache::resume(&conn).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("other", "Blackadder", 1983, "99999")],
+            0,
+        )
+        .unwrap();
+        let split: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(split, 2);
+
+        let who_path = temp.path().join("who.db");
+        let mut who = rusqlite::Connection::open(&who_path).unwrap();
+        let mut cache = FkCache::resume(&who).unwrap();
+        bulk_insert_items(
+            &mut who,
+            &mut cache,
+            &client,
+            &[series("who-2005-again", "Doctor Who", 2005, "78804")],
+            0,
+        )
+        .unwrap();
+        let still_two: i64 = who
+            .query_row(
+                "SELECT COUNT(*) FROM tvshow WHERE c00='Doctor Who'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            still_two, 2,
+            "a later 2005 copy must join the 2005 row, not the 1963 row"
+        );
     }
 
     #[test]
@@ -2868,7 +3629,10 @@ mod tests {
             id: "movie".into(),
             name: "Movie".into(),
             item_type: "Movie".into(),
-            media_sources: Some(vec![source("hd", 8_000_000, 1080, 1920), source("uhd", 40_000_000, 2160, 3840)]),
+            media_sources: Some(vec![
+                source("hd", 8_000_000, 1080, 1920),
+                source("uhd", 40_000_000, 2160, 3840),
+            ]),
             ..Default::default()
         };
         let bare = JellyfinItem {
@@ -2887,15 +3651,30 @@ mod tests {
             item_type: "Series".into(),
             ..Default::default()
         };
-        bulk_insert_items(&mut conn, &mut cache, &client, &[movie.clone(), series, bare], 0).unwrap();
-        conn.execute("UPDATE files SET playCount=3 WHERE idFile=(SELECT idFile FROM movie)", []).unwrap();
-        conn.execute("UPDATE files SET playCount=4 WHERE idFile=(SELECT idFile FROM episode)", []).unwrap();
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[movie.clone(), series, bare],
+            0,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE files SET playCount=3 WHERE idFile=(SELECT idFile FROM movie)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE files SET playCount=4 WHERE idFile=(SELECT idFile FROM episode)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "UPDATE files SET playCount=7 WHERE idFile<>(SELECT idFile FROM movie) AND strFilename LIKE '%source=%'",
             [],
         )
         .unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
         refresh_item_versions(&db_path, &map_path, &movie).unwrap();
         let kept: i64 = rusqlite::Connection::open(&db_path)
@@ -2916,6 +3695,12 @@ mod tests {
             ..Default::default()
         };
         refresh_item_versions(&db_path, &map_path, &one).unwrap();
+        assert_eq!(
+            MapDb::lookup_sibling(&map_path, "only").unwrap().as_deref(),
+            Some("movie")
+        );
+        assert!(MapDb::lookup_sibling(&map_path, "hd").unwrap().is_none());
+        assert!(MapDb::lookup_sibling(&map_path, "uhd").unwrap().is_none());
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let (filename, playcount, versions, details): (String, i64, i64, i64) = conn
             .query_row(
@@ -2931,16 +3716,36 @@ mod tests {
         assert_eq!(playcount, 3);
         assert_eq!(versions, 1);
         assert!(details > 0);
+        let omitted = JellyfinItem {
+            id: "movie".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            media_sources: None,
+            ..Default::default()
+        };
+        refresh_item_versions(&db_path, &map_path, &omitted).unwrap();
+        assert_eq!(
+            MapDb::lookup_sibling(&map_path, "only").unwrap().as_deref(),
+            Some("movie"),
+            "omitted media sources must keep existing aliases"
+        );
         let again = JellyfinItem {
             id: "movie".into(),
             name: "Movie".into(),
             item_type: "Movie".into(),
-            media_sources: Some(vec![source("hd", 8_000_000, 1080, 1920), source("uhd", 40_000_000, 2160, 3840)]),
+            media_sources: Some(vec![
+                source("hd", 8_000_000, 1080, 1920),
+                source("uhd", 40_000_000, 2160, 3840),
+            ]),
             ..Default::default()
         };
         refresh_item_versions(&db_path, &map_path, &again).unwrap();
         let gained: String = conn
-            .query_row("SELECT strFilename FROM files WHERE idFile=(SELECT idFile FROM movie)", [], |r| r.get(0))
+            .query_row(
+                "SELECT strFilename FROM files WHERE idFile=(SELECT idFile FROM movie)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(gained.contains("source=uhd"), "{gained}");
 
@@ -2948,7 +3753,10 @@ mod tests {
             id: "ep".into(),
             name: "Ep".into(),
             item_type: "Episode".into(),
-            media_sources: Some(vec![source("a", 5_000_000, 1080, 1920), source("b", 20_000_000, 2160, 3840)]),
+            media_sources: Some(vec![
+                source("a", 5_000_000, 1080, 1920),
+                source("b", 20_000_000, 2160, 3840),
+            ]),
             ..Default::default()
         };
         refresh_item_versions(&db_path, &map_path, &two).unwrap();
@@ -2961,11 +3769,19 @@ mod tests {
             .unwrap();
         assert!(!ep_file.contains("source="), "{ep_file}");
         let ep_versions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM videoversion WHERE media_type='episode'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM videoversion WHERE media_type='episode'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(ep_versions, 2);
         let ep_plays: i64 = conn
-            .query_row("SELECT playCount FROM files WHERE idFile=(SELECT idFile FROM episode)", [], |r| r.get(0))
+            .query_row(
+                "SELECT playCount FROM files WHERE idFile=(SELECT idFile FROM episode)",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(ep_plays, 4);
         let ep_codec: String = conn
@@ -3037,14 +3853,24 @@ mod tests {
             ..Default::default()
         };
         bulk_insert_items(&mut conn, &mut cache, &client, &[series, episode], 0).unwrap();
-        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map()).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
         drop(conn);
         delete_mapped(&db_path, &map_path, "ep").unwrap();
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let episodes: i64 = conn.query_row("SELECT COUNT(*) FROM episode", [], |r| r.get(0)).unwrap();
-        let files: i64 = conn.query_row("SELECT COUNT(*) FROM files WHERE idPath=2", [], |r| r.get(0)).unwrap();
+        let episodes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM episode", [], |r| r.get(0))
+            .unwrap();
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files WHERE idPath=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         let versions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM videoversion WHERE media_type='episode'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM videoversion WHERE media_type='episode'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(episodes, 0);
         assert_eq!(files, 0);
@@ -3095,7 +3921,14 @@ mod tests {
             item_type: "BoxSet".into(),
             ..Default::default()
         };
-        bulk_insert_items(&mut stg_conn, &mut stg_cache, &client, &[new_movie, boxset], 0).unwrap();
+        bulk_insert_items(
+            &mut stg_conn,
+            &mut stg_cache,
+            &client,
+            &[new_movie, boxset],
+            0,
+        )
+        .unwrap();
         let movie_id = stg_cache.movie_id("new").unwrap();
         let (_, set_id) = stg_cache.boxset_pairs()[0];
         set_movie_collections(&mut stg_conn, &[(movie_id, set_id)]).unwrap();
@@ -3104,19 +3937,26 @@ mod tests {
 
         let live = swap_into_place(&staging, &target).unwrap();
         assert!(live, "expected in-place online backup to succeed");
-        assert!(!staging.exists(), "staging file should be removed after backup");
+        assert!(
+            !staging.exists(),
+            "staging file should be removed after backup"
+        );
         assert!(target.with_extension("db.jellykodi.bak").exists());
 
         // Existing open Kodi reader must immediately see the new movie, collection, and version=150.
         let (after, linked_set): (String, i64) = kodi_reader
-            .query_row("SELECT c00, idSet FROM movie LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT c00, idSet FROM movie LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(after, "New Movie");
         assert_eq!(linked_set, set_id);
         let (ver, comp): (i64, i64) = kodi_reader
-            .query_row("SELECT idVersion, iCompressCount FROM version LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT idVersion, iCompressCount FROM version LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         assert_eq!((ver, comp), (150, 16));
 
@@ -3154,5 +3994,146 @@ mod tests {
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(new_bak_movie, "New Movie");
+    }
+
+    #[test]
+    fn delta_insert_links_new_season_and_episode_to_existing_show_across_merged_series_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+
+        let mut conn = open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let show = JellyfinItem {
+            id: "show-uhd".into(),
+            name: "Panchayat".into(),
+            item_type: "Series".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[show], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
+        drop(conn);
+
+        assert!(MapDb::get_meta(&map_path, "last_delta").unwrap().is_some());
+        MapDb::set_meta(&map_path, "last_delta", "2026-12-05T10:00:00Z").unwrap();
+        assert_eq!(
+            MapDb::get_meta(&map_path, "last_delta").unwrap().as_deref(),
+            Some("2026-12-05T10:00:00Z")
+        );
+
+        let s5 = JellyfinItem {
+            id: "season-5".into(),
+            name: "Season 5".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-1080".into()),
+            series_name: Some("Panchayat".into()),
+            index_number: Some(5),
+            ..Default::default()
+        };
+        let s5e2 = JellyfinItem {
+            id: "ep-s5e2".into(),
+            name: "Thetharai".into(),
+            item_type: "Episode".into(),
+            series_id: Some("show-1080".into()),
+            series_name: Some("Panchayat".into()),
+            season_id: Some("season-5".into()),
+            parent_index: Some(5),
+            index_number: Some(2),
+            ..Default::default()
+        };
+        insert_live_items(&videos, &map_path, &client, &[s5, s5e2], 0).unwrap();
+
+        let conn = Connection::open(&videos).unwrap();
+        let show_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tvshow", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            show_count, 1,
+            "must reuse existing show instead of minting duplicate"
+        );
+        let (ep_show, ep_season, ep_num): (i64, String, String) = conn
+            .query_row(
+                "SELECT idShow, c12, c13 FROM episode WHERE c00='Thetharai'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ep_show, 1);
+        assert_eq!(ep_season, "5");
+        assert_eq!(ep_num, "2");
+    }
+
+    #[test]
+    fn apply_item_userdata_is_idempotent_across_replays() {
+        let temp = tempfile::tempdir().unwrap();
+        let videos = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+
+        let mut conn = open_fresh_db(&videos).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let movie = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[movie], 0).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-01-01T00:00:00Z").unwrap();
+        drop(conn);
+
+        let replayed = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(1),
+                played: true,
+                position_ticks: Some(950 * 10_000_000),
+                last_played: Some("2026-12-05T11:00:00Z".into()),
+            }),
+            ..Default::default()
+        };
+
+        apply_item_userdata(&videos, &map_path, "m1", &replayed).unwrap();
+        apply_item_userdata(&videos, &map_path, "m1", &replayed).unwrap();
+
+        let conn = Connection::open(&videos).unwrap();
+        let play_count: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count, Some(1), "replayed delta must not double-count");
+
+        // Post-report IPC fallback (when get_item failed after reporting_stopped) must not increment to 2.
+        apply_playback_without_increment(&videos, &map_path, "m1", 950.0, 1000.0).unwrap();
+        let play_count_after_ipc: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count_after_ipc, Some(1));
+
+        // Intentional unwatch from Jellyfin clears playCount and bookmark when no local mutation intervened.
+        let unwatched = JellyfinItem {
+            id: "m1".into(),
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            runtime_ticks: Some(1_000 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: Some(0),
+                played: false,
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        apply_item_userdata(&videos, &map_path, "m1", &unwatched).unwrap();
+        let play_count_unwatched: Option<i64> = conn
+            .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(play_count_unwatched, None);
     }
 }
