@@ -98,7 +98,14 @@ impl FkCache {
             [],
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO path (idPath, strPath, strContent, strScraper) VALUES (2, 'plugin://plugin.video.jellykodi/tvshows/', 'tvshows', 'metadata.local')",
+            "INSERT OR IGNORE INTO path (idPath, strPath, strContent, strScraper, useFolderNames) VALUES (2, 'plugin://plugin.video.jellykodi/tvshows/', 'tvshows', 'metadata.local', 1)",
+            [],
+        )?;
+        // Kodi's CGUIWindowVideoBase::OnItemInfo silently returns early for episodes whose
+        // tvshows root path has useFolderNames unset/0 (!settings.parent_name_root); upgrade
+        // pre-existing DBs too on resume/init.
+        conn.execute(
+            "UPDATE path SET useFolderNames = 1 WHERE idPath = 2 AND COALESCE(useFolderNames, 0) != 1",
             [],
         )?;
         // Required for movie_view INNER JOIN on MyVideos150 — without this, movies are invisible.
@@ -4135,5 +4142,31 @@ mod tests {
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(play_count_unwatched, None);
+    }
+
+    #[test]
+    fn tvshows_path_enables_use_folder_names_on_init_and_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let conn = open_fresh_db(&db_path).unwrap();
+
+        let _cache = FkCache::init(&conn).unwrap();
+        let fresh: Option<i64> = conn
+            .query_row("SELECT useFolderNames FROM path WHERE idPath = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fresh, Some(1));
+
+        // Simulate a legacy DB written before useFolderNames was set.
+        conn.execute("UPDATE path SET useFolderNames = NULL WHERE idPath = 2", [])
+            .unwrap();
+        let _resumed = FkCache::resume(&conn).unwrap();
+        let migrated: Option<i64> = conn
+            .query_row("SELECT useFolderNames FROM path WHERE idPath = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(migrated, Some(1));
     }
 }
