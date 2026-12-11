@@ -90,12 +90,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     // blocking the delta/poll branches while we wait.
     let mut idle_tick = tokio::time::interval(tokio::time::Duration::from_secs(3));
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Persistent interval, not a per-iteration sleep: the idle tick fires every 3s and
+    // would otherwise keep resetting a `sleep(poll)` so the KodiSync poll never runs.
+    let mut poll_tick = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
-            _ = state.resync_notify.notified() => {
-                state.request_resync();
-            }
             _ = idle_tick.tick() => {
                 if state.has_pending_resync()
                     && !state.syncing.load(Ordering::Relaxed)
@@ -140,7 +141,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 }
                 let _ = widgets::refresh_all_widgets(&client, &state).await;
             }
-            _ = tokio::time::sleep(poll) => {
+            _ = poll_tick.tick() => {
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -174,12 +175,15 @@ async fn full_sync_inner(
     state: &Arc<AppState>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
-    // Fail fast without touching staging/live DB when Jellyfin is unreachable; the caller
-    // re-queues the resync instead of recording a sticky error.
-    if !state.is_online() {
-        match client.ping().await {
-            Ok(()) => state.set_online(true),
-            Err(_) => return Err(JellyError::Offline),
+    // Probe reachability regardless of the cached websocket flag, which can be stale. A
+    // failed probe returns Offline before staging is touched so the caller re-queues.
+    match client.ping().await {
+        Ok(()) => state.set_online(true),
+        Err(JellyError::Offline) => return Err(JellyError::Offline),
+        Err(e) => {
+            // Reachable but ping failed for another reason (e.g. auth); let the sync
+            // surface the real error instead of masking it as offline.
+            warn!("jellyfin preflight ping failed: {e}");
         }
     }
     // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
@@ -258,7 +262,8 @@ async fn full_sync_inner(
         (cache.take_map(), cache.take_siblings())
     };
     let total_seen = n1 + n2 + n3;
-    let previous_count = MapDb::count(&cfg.map_db_path).unwrap_or(0);
+    // Current population (kept current by deltas) — not stale `last_count` meta.
+    let previous_count = MapDb::map_row_count(&cfg.map_db_path).unwrap_or(0);
     if should_abort_swap(previous_count, total_seen) {
         drop(conn);
         let _ = std::fs::remove_file(&staging);
@@ -1345,6 +1350,15 @@ pub async fn backfill_sibling_map(
     Ok(())
 }
 
+/// True for Kodi's live database names like `MyVideos149.db`; rejects staging names
+/// (`MyVideos149_jellykodi_staging.db`) so an interrupted build is never selected.
+fn is_live_myvideos_filename(name: &str) -> bool {
+    name.strip_suffix(".db")
+        .and_then(|s| s.strip_prefix("MyVideos"))
+        .map(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
 pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
     std::fs::create_dir_all(db_dir)?;
     let mut candidates: Vec<_> = std::fs::read_dir(db_dir)?
@@ -1353,7 +1367,7 @@ pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("MyVideos") && n.ends_with(".db"))
+                .map(is_live_myvideos_filename)
                 .unwrap_or(false)
         })
         .collect();
@@ -1490,6 +1504,16 @@ mod tests {
         assert!(!is_transient_error(&JellyError::Other(
             "parse failure".into()
         )));
+    }
+
+    #[test]
+    fn live_db_filename_accepts_only_numeric_myvideos() {
+        assert!(is_live_myvideos_filename("MyVideos149.db"));
+        assert!(is_live_myvideos_filename("MyVideos150.db"));
+        assert!(!is_live_myvideos_filename("MyVideos149_jellykodi_staging.db"));
+        assert!(!is_live_myvideos_filename("MyVideos.db"));
+        assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
+        assert!(!is_live_myvideos_filename("jellykodi_map.db"));
     }
 
     #[test]

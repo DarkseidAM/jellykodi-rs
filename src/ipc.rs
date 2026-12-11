@@ -113,7 +113,6 @@ async fn dispatch(
     if line == "RESYNC" {
         let already_running = state.syncing.load(Ordering::SeqCst);
         let newly_queued = state.request_resync();
-        state.resync_notify.notify_one();
         return Ok(json!({
             "queued": true,
             "already_running": already_running,

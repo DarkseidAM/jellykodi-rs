@@ -2481,6 +2481,20 @@ impl MapDb {
         Ok(n as u64)
     }
 
+    /// Current population from the live `map` table. Deltas keep this current, whereas
+    /// `last_count` meta is only rewritten by a full sync, so this is the correct baseline
+    /// for shrink protection.
+    pub fn map_row_count(path: &Path) -> Result<u64> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let conn = Connection::open(path)?;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM map", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(n.max(0) as u64)
+    }
+
     #[cfg(test)]
     pub fn rebuild_from_pass(
         path: &Path,
@@ -4271,6 +4285,39 @@ mod tests {
             )
             .unwrap();
         assert_eq!(primary, "jf1");
+    }
+
+    #[test]
+    fn map_row_count_reflects_live_map_not_last_count_meta() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        assert_eq!(MapDb::map_row_count(&map_path).unwrap(), 0);
+        let rows = vec![
+            MapEntry {
+                jellyfin_id: "a".into(),
+                kind: "movie".into(),
+                kodi_id: 1,
+                file_id: 1,
+            },
+            MapEntry {
+                jellyfin_id: "b".into(),
+                kind: "episode".into(),
+                kodi_id: 2,
+                file_id: 2,
+            },
+        ];
+        // last_count says 1000 (stale), but only two live rows exist.
+        MapDb::rebuild_and_finalize(
+            &map_path,
+            1000,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(MapDb::count(&map_path).unwrap(), 1000);
+        assert_eq!(MapDb::map_row_count(&map_path).unwrap(), 2);
     }
 
     #[test]

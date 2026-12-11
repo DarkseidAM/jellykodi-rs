@@ -42,7 +42,6 @@ pub struct AppState {
     pub library_items: RwLock<u64>,
     /// Pre-serialized JSON arrays keyed by widget name.
     pub widgets: RwLock<HashMap<String, Value>>,
-    pub resync_notify: Notify,
     pub delta_notify: Notify,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
@@ -73,7 +72,6 @@ impl AppState {
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
             widgets: RwLock::new(HashMap::new()),
-            resync_notify: Notify::new(),
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
