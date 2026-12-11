@@ -108,6 +108,9 @@ async fn main() {
         _ = ipc_task => error!("ipc task ended"),
         _ = ws_task => error!("ws task ended"),
         _ = sync_task => error!("sync task ended"),
-        _ = tokio::signal::ctrl_c() => info!("shutdown"),
+        _ = tokio::signal::ctrl_c() => {
+            state.request_cancel();
+            info!("shutdown");
+        }
     }
 }

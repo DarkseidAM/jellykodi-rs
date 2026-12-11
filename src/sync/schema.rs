@@ -1880,6 +1880,14 @@ fn snapshot_to_backup(target: &Path, bak: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Flush the target's write-ahead log so an in-place backup is not blocked by stale frames.
+fn checkpoint_target(target: &Path) -> Result<()> {
+    let conn = rusqlite::Connection::open(target)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
+}
+
 /// Replace `target` with `staging`.
 ///
 /// When `target` already exists, copies pages into the existing inode via SQLite's
@@ -1893,6 +1901,10 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
     }
     if target.exists() {
         sync_target_version_row(staging, target)?;
+        // Flush pending WAL frames so the in-place copy is less likely to hit a busy lock.
+        if let Err(e) = checkpoint_target(target) {
+            tracing::debug!("pre-swap wal checkpoint skipped ({e})");
+        }
         let bak = target.with_extension("db.jellykodi.bak");
         if let Err(e) = snapshot_to_backup(target, &bak) {
             tracing::warn!(
@@ -1901,7 +1913,24 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
                 bak.display()
             );
         }
-        match backup_sqlite(staging, target, std::time::Duration::from_secs(20)) {
+        let mut attempt = 0u32;
+        let backup_result = loop {
+            attempt += 1;
+            match backup_sqlite(staging, target, std::time::Duration::from_secs(20)) {
+                Ok(()) => break Ok(()),
+                Err(e) if attempt < 2 => {
+                    tracing::warn!(
+                        attempt,
+                        "in-place sqlite backup into {} failed ({e}); retrying after checkpoint",
+                        target.display()
+                    );
+                    let _ = checkpoint_target(target);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        match backup_result {
             Ok(()) => {
                 let _ = std::fs::remove_file(staging);
                 return Ok(true);
@@ -2452,10 +2481,24 @@ impl MapDb {
         Ok(n as u64)
     }
 
+    #[cfg(test)]
     pub fn rebuild_from_pass(
         path: &Path,
         count: u64,
         rows: &[MapEntry],
+        delta_boundary: &str,
+    ) -> Result<()> {
+        Self::rebuild_and_finalize(path, count, rows, &[], false, delta_boundary)
+    }
+
+    /// Rebuild the map + sibling tables and set all meta keys in a single transaction, so a
+    /// crash can never leave a rebuilt map without its sibling rows or marker.
+    pub fn rebuild_and_finalize(
+        path: &Path,
+        count: u64,
+        rows: &[MapEntry],
+        siblings: &[(String, String)],
+        sibling_map_complete: bool,
         delta_boundary: &str,
     ) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -2487,6 +2530,14 @@ impl MapDb {
                 stmt.execute(params![row.jellyfin_id, row.kind, row.kodi_id, row.file_id])?;
             }
         }
+        if !siblings.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO sibling_map (sibling_id, primary_id) VALUES (?1, ?2)",
+            )?;
+            for (sib_id, primary_id) in siblings {
+                stmt.execute(params![sib_id, primary_id])?;
+            }
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_count', ?1)",
             params![count.to_string()],
@@ -2500,6 +2551,12 @@ impl MapDb {
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
             params![delta_boundary],
         )?;
+        if sibling_map_complete {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (k,v) VALUES ('sibling_map_v','1')",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -4168,5 +4225,60 @@ mod tests {
             })
             .unwrap();
         assert_eq!(migrated, Some(1));
+    }
+
+    #[test]
+    fn rebuild_and_finalize_writes_map_siblings_and_marker_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let rows = vec![MapEntry {
+            jellyfin_id: "jf1".into(),
+            kind: "movie".into(),
+            kodi_id: 7,
+            file_id: 9,
+        }];
+        let siblings = vec![("alt".to_string(), "jf1".to_string())];
+
+        MapDb::rebuild_and_finalize(
+            &map_path,
+            42,
+            &rows,
+            &siblings,
+            true,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+
+        assert_eq!(MapDb::count(&map_path).unwrap(), 42);
+        let mapped = MapDb::lookup(&map_path, "jf1").unwrap().unwrap();
+        assert_eq!(mapped.kodi_id, 7);
+        assert_eq!(mapped.file_id, 9);
+        assert_eq!(
+            MapDb::get_meta(&map_path, "sibling_map_v").unwrap(),
+            Some("1".into())
+        );
+        assert_eq!(
+            MapDb::get_meta(&map_path, "last_delta").unwrap(),
+            Some("2026-01-01T00:00:00Z".into())
+        );
+        // Sibling table was written in the same transaction.
+        let conn = Connection::open(&map_path).unwrap();
+        let primary: String = conn
+            .query_row(
+                "SELECT primary_id FROM sibling_map WHERE sibling_id='alt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(primary, "jf1");
+    }
+
+    #[test]
+    fn rebuild_from_pass_leaves_sibling_marker_unset_for_backfill() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_meta(&map_path, "sibling_map_v", "1").unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &[], "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
     }
 }

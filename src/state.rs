@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Notify, RwLock};
 
@@ -9,6 +10,13 @@ use tokio::sync::{Notify, RwLock};
 pub struct LibraryPaths {
     pub kodi_db_dir: PathBuf,
     pub map_db_path: PathBuf,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SyncProgress {
+    pub pass: String,
+    pub written: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -36,6 +44,12 @@ pub struct AppState {
     pub widgets: RwLock<HashMap<String, Value>>,
     pub resync_notify: Notify,
     pub delta_notify: Notify,
+    /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
+    pub pending_resync: AtomicBool,
+    /// Cooperative cancellation for an in-flight full sync.
+    pub cancel_sync: AtomicBool,
+    /// Live progress of the running full sync (pass name, items written, pass total).
+    pub sync_progress: StdRwLock<SyncProgress>,
     pub library_paths: RwLock<Option<LibraryPaths>>,
     pub in_flight_userdata: RwLock<HashMap<String, usize>>,
     pub userdata_epoch: AtomicU64,
@@ -61,6 +75,9 @@ impl AppState {
             widgets: RwLock::new(HashMap::new()),
             resync_notify: Notify::new(),
             delta_notify: Notify::new(),
+            pending_resync: AtomicBool::new(false),
+            cancel_sync: AtomicBool::new(false),
+            sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
             in_flight_userdata: RwLock::new(HashMap::new()),
             userdata_epoch: AtomicU64::new(0),
@@ -147,6 +164,63 @@ impl AppState {
 
     pub fn bump_library_gen(&self) {
         self.library_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Request a full resync. Idempotent: returns true only when it was not already pending.
+    pub fn request_resync(&self) -> bool {
+        !self.pending_resync.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn has_pending_resync(&self) -> bool {
+        self.pending_resync.load(Ordering::SeqCst)
+    }
+
+    pub fn take_pending_resync(&self) -> bool {
+        self.pending_resync.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel_sync.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_cancel(&self) {
+        self.cancel_sync.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_sync.load(Ordering::SeqCst)
+    }
+
+    pub fn set_sync_progress(&self, pass: &str, written: u64, total: u64) {
+        let mut p = self
+            .sync_progress
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        p.pass.clear();
+        p.pass.push_str(pass);
+        p.written = written;
+        p.total = total;
+    }
+
+    pub fn clear_sync_progress(&self) {
+        let mut p = self
+            .sync_progress
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *p = SyncProgress::default();
+    }
+
+    pub fn sync_progress_snapshot(&self) -> SyncProgress {
+        self.sync_progress
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Marks a full sync as running; the returned guard clears the flag even on panic.
+    pub fn begin_sync(&self) -> SyncingGuard<'_> {
+        self.syncing.store(true, Ordering::SeqCst);
+        SyncingGuard(self)
     }
 
     /// Record the running Kodi PID. Only clears `needs_restart` when a *new* Kodi
@@ -241,6 +315,15 @@ impl AppState {
     }
 }
 
+/// RAII guard: clears `syncing` when dropped, including during a panic unwind.
+pub struct SyncingGuard<'a>(&'a AppState);
+
+impl Drop for SyncingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.syncing.store(false, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +398,62 @@ mod tests {
         state.end_local_userdata_locked("ep1").await;
         assert!(!state.is_local_userdata_in_flight("ep1").await);
         assert_ne!(state.userdata_epoch(), gen0);
+    }
+
+    #[test]
+    fn request_resync_is_idempotent_and_consumed_once() {
+        let state = AppState::new();
+        assert!(state.request_resync());
+        assert!(!state.request_resync(), "second request is not new");
+        assert!(state.has_pending_resync());
+        assert!(state.take_pending_resync());
+        assert!(!state.has_pending_resync());
+        assert!(!state.take_pending_resync());
+    }
+
+    #[test]
+    fn syncing_guard_clears_flag_on_drop() {
+        let state = AppState::new();
+        {
+            let _guard = state.begin_sync();
+            assert!(state.syncing.load(Ordering::SeqCst));
+        }
+        assert!(!state.syncing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn syncing_guard_clears_flag_while_unwinding() {
+        let state = AppState::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.begin_sync();
+            panic!("boom");
+        }));
+        assert!(result.is_err());
+        assert!(!state.syncing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sync_progress_round_trips_and_clears() {
+        let state = AppState::new();
+        state.set_sync_progress("episodes", 120, 5000);
+        let p = state.sync_progress_snapshot();
+        assert_eq!(p.pass, "episodes");
+        assert_eq!(p.written, 120);
+        assert_eq!(p.total, 5000);
+        state.clear_sync_progress();
+        let p = state.sync_progress_snapshot();
+        assert_eq!(p.pass, "");
+        assert_eq!(p.written, 0);
+        assert_eq!(p.total, 0);
+    }
+
+    #[test]
+    fn cancel_flag_toggles() {
+        let state = AppState::new();
+        assert!(!state.is_cancelled());
+        state.request_cancel();
+        assert!(state.is_cancelled());
+        state.clear_cancel();
+        assert!(!state.is_cancelled());
     }
 }

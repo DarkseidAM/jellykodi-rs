@@ -40,6 +40,12 @@ fn delta_checkpoint_at(started: chrono::DateTime<Utc>) -> String {
     (started - chrono::Duration::seconds(KODISYNC_PUBLISH_DELAY_SECS)).to_rfc3339()
 }
 
+/// Refuse to replace a populated library with a suspiciously smaller build (partial
+/// server response / wrong server), which would make items vanish until the next sync.
+fn should_abort_swap(previous_count: u64, current_count: u64) -> bool {
+    previous_count > 0 && (current_count as f64) < previous_count as f64 * 0.5
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_all_widgets(&client, &state).await {
         warn!("initial widget refresh failed: {e}");
@@ -49,7 +55,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
     if map_empty {
         info!("map db empty — starting initial full sync");
-        if let Err(e) = full_sync(&client, &cfg, &state).await {
+        if state.is_playing() {
+            // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
+            state.request_resync();
+        } else if let Err(e) = full_sync(&client, &cfg, &state).await {
             warn!("initial full sync failed: {e}");
             *state.last_error.write().await = Some(e.to_string());
         }
@@ -64,7 +73,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 .flatten()
         })
         .unwrap_or_else(|| Utc::now().to_rfc3339());
-    if !map_empty {
+    if !map_empty && !state.has_pending_resync() {
         if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
             warn!("startup sibling_map backfill failed: {e}");
         }
@@ -77,19 +86,42 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         }
     }
     let poll = tokio::time::Duration::from_secs(cfg.kodisync_poll_secs);
+    // Short tick so a queued resync starts as soon as playback goes idle without
+    // blocking the delta/poll branches while we wait.
+    let mut idle_tick = tokio::time::interval(tokio::time::Duration::from_secs(3));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _ = state.resync_notify.notified() => {
-                wait_until_idle(&state).await;
-                if let Err(e) = full_sync(&client, &cfg, &state).await {
-                    warn!("manual full sync failed: {e}");
-                    *state.last_error.write().await = Some(e.to_string());
-                } else {
-                    last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                state.request_resync();
+            }
+            _ = idle_tick.tick() => {
+                if state.has_pending_resync()
+                    && !state.syncing.load(Ordering::Relaxed)
+                    && !state.is_playing()
+                {
+                    state.take_pending_resync();
+                    match full_sync(&client, &cfg, &state).await {
+                        Ok(()) => {
+                            last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| Utc::now().to_rfc3339());
+                        }
+                        Err(JellyError::Cancelled) => {
+                            info!("full resync cancelled");
+                        }
+                        Err(JellyError::Offline) => {
+                            // Keep it queued and retry once Jellyfin is reachable again.
+                            info!("full resync deferred: jellyfin offline");
+                            state.request_resync();
+                        }
+                        Err(e) => {
+                            warn!("manual full sync failed: {e}");
+                            *state.last_error.write().await = Some(e.to_string());
+                        }
+                    }
                 }
             }
             _ = state.delta_notify.notified() => {
@@ -128,17 +160,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     }
 }
 
-async fn wait_until_idle(state: &Arc<AppState>) {
-    while state.is_playing() {
-        info!("full resync waiting for playback idle…");
-        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-    }
-}
-
 pub async fn full_sync(client: &JellyfinClient, cfg: &Config, state: &Arc<AppState>) -> Result<()> {
-    state.syncing.store(true, Ordering::SeqCst);
+    state.clear_cancel();
+    let _guard = state.begin_sync();
     let result = full_sync_inner(client, cfg, state).await;
-    state.syncing.store(false, Ordering::SeqCst);
+    state.clear_sync_progress();
     result
 }
 
@@ -148,12 +174,28 @@ async fn full_sync_inner(
     state: &Arc<AppState>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
+    // Fail fast without touching staging/live DB when Jellyfin is unreachable; the caller
+    // re-queues the resync instead of recording a sticky error.
+    if !state.is_online() {
+        match client.ping().await {
+            Ok(()) => state.set_online(true),
+            Err(_) => return Err(JellyError::Offline),
+        }
+    }
     // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
     std::fs::create_dir_all(&cfg.staging_dir)?;
     std::fs::create_dir_all(&cfg.kodi_db_dir)?;
 
-    let staging = cfg.staging_dir.join("MyVideos131_jellykodi_staging.db");
+    // Derive the staging name from the live DB version (149/150/…) instead of a fixed one.
+    let target = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
+    let target_stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("MyVideos149");
+    let staging = cfg
+        .staging_dir
+        .join(format!("{target_stem}_jellykodi_staging.db"));
     let _ = std::fs::remove_file(&staging);
     let conn = open_fresh_db(&staging)?;
     let cache = FkCache::init(&conn)?;
@@ -168,6 +210,7 @@ async fn full_sync_inner(
     let (conn, cache, n1, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
+        state,
         concurrency,
         include_types: "Movie,Series,BoxSet",
         fields: SYNC_FIELDS_ROOTS,
@@ -182,6 +225,7 @@ async fn full_sync_inner(
     let (conn, cache, n2, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
+        state,
         concurrency,
         include_types: "Season",
         fields: SYNC_FIELDS_LEAN,
@@ -196,6 +240,7 @@ async fn full_sync_inner(
     let (mut conn, cache, n3, sources_ok) = sync_pass(SyncPass {
         client,
         cfg,
+        state,
         concurrency,
         include_types: "Episode",
         fields: SYNC_FIELDS_FULL,
@@ -207,40 +252,42 @@ async fn full_sync_inner(
     .await?;
     sibling_sources_complete &= sources_ok;
 
-    link_boxset_membership(client, &mut conn, &cache, concurrency).await?;
+    link_boxset_membership(client, &mut conn, &cache, concurrency, state).await?;
     let (map_rows, sibling_rows) = {
         let mut cache = cache;
         (cache.take_map(), cache.take_siblings())
     };
     let total_seen = n1 + n2 + n3;
+    let previous_count = MapDb::count(&cfg.map_db_path).unwrap_or(0);
+    if should_abort_swap(previous_count, total_seen) {
+        drop(conn);
+        let _ = std::fs::remove_file(&staging);
+        return Err(JellyError::Other(format!(
+            "full sync produced {total_seen} items vs previous {previous_count}; \
+             aborted swap to protect the live library"
+        )));
+    }
     finalize_staging_db(&mut conn)?;
     drop(conn);
 
-    let target = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
     let staging_swap = staging.clone();
     let target_swap = target.clone();
     let map_path = cfg.map_db_path.clone();
     let boundary_for_map = sync_boundary.clone();
+    if !sibling_sources_complete {
+        warn!("full sync left sibling_map_v unset; media source coverage was incomplete");
+    }
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let live = swap_into_place(&staging_swap, &target_swap)?;
-            let map_result = MapDb::rebuild_from_pass(
+            let map_result = MapDb::rebuild_and_finalize(
                 &map_path,
                 total_seen,
                 &map_rows,
+                &sibling_rows,
+                sibling_sources_complete,
                 &boundary_for_map,
-            )
-            .and_then(|()| MapDb::upsert_siblings(&map_path, &sibling_rows))
-            .and_then(|()| {
-                if sibling_sources_complete {
-                    MapDb::set_meta(&map_path, "sibling_map_v", "1")
-                } else {
-                    warn!(
-                        "full sync left sibling_map_v unset; media source coverage was incomplete"
-                    );
-                    Ok(())
-                }
-            });
+            );
             Ok((live, map_result))
         })
         .await
@@ -268,6 +315,7 @@ async fn full_sync_inner(
 struct SyncPass<'a> {
     client: &'a JellyfinClient,
     cfg: &'a Config,
+    state: &'a Arc<AppState>,
     concurrency: usize,
     include_types: &'a str,
     fields: &'a str,
@@ -282,6 +330,7 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
     let SyncPass {
         client,
         cfg,
+        state,
         concurrency,
         include_types,
         fields,
@@ -294,12 +343,18 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
     let t_pass = Instant::now();
     let sources_complete = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
+    if state.is_cancelled() {
+        return Err(JellyError::Cancelled);
+    }
     let first = client.items_page(include_types, 0, page, fields).await?;
     let total = first.total_record_count.unwrap_or(first.items.len() as u64);
     info!(pass = pass_name, total, "sync pass begin");
+    state.set_sync_progress(pass_name, 0, total);
 
     let (tx, rx) = mpsc::channel::<Vec<JellyfinItem>>(8);
     let client_db = client.clone();
+    let state_writer = Arc::clone(state);
+    let pass_owned = pass_name.to_string();
 
     let writer =
         tokio::task::spawn_blocking(move || -> Result<(rusqlite::Connection, FkCache, u64)> {
@@ -324,11 +379,15 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
                     db_ms = t0.elapsed().as_millis() as u64,
                     n, written, "sqlite flush"
                 );
+                state_writer.set_sync_progress(&pass_owned, written, total);
                 buf.clear();
                 Ok(())
             };
 
             while let Some(batch) = rx.blocking_recv() {
+                if state_writer.is_cancelled() {
+                    return Err(JellyError::Cancelled);
+                }
                 buf.extend(batch);
                 if buf.len() >= SQLITE_COMMIT_EVERY {
                     flush(&mut buf, &mut conn, &mut cache)?;
@@ -359,6 +418,7 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
     let include = include_types.to_string();
     let fields_s = fields.to_string();
     let sources_complete_pages = Arc::clone(&sources_complete);
+    let cancel_pages = Arc::clone(state);
 
     let fetched = stream::iter(offsets)
         .map(|offset| {
@@ -366,7 +426,11 @@ async fn sync_pass(pass: SyncPass<'_>) -> Result<(rusqlite::Connection, FkCache,
             let inc = include.clone();
             let f = fields_s.clone();
             let coverage = Arc::clone(&sources_complete_pages);
+            let cancel = Arc::clone(&cancel_pages);
             async move {
+                if cancel.is_cancelled() {
+                    return Err(JellyError::Cancelled);
+                }
                 let t0 = Instant::now();
                 let env = c.items_page(&inc, offset, page, &f).await?;
                 let fetch_ms = t0.elapsed().as_millis() as u64;
@@ -567,6 +631,7 @@ async fn link_boxset_membership(
     conn: &mut rusqlite::Connection,
     cache: &FkCache,
     concurrency: usize,
+    state: &Arc<AppState>,
 ) -> Result<()> {
     let pairs = cache.boxset_pairs();
     let total = pairs.len();
@@ -581,6 +646,7 @@ async fn link_boxset_membership(
         (concurrency * 2).clamp(6, 12)
     };
     info!(total, workers, "sync pass begin pass=\"collections\"");
+    state.set_sync_progress("collections", 0, total as u64);
     let mut done = 0usize;
     let mut links: Vec<(i64, i64)> = Vec::new();
     let mut s = stream::iter(pairs)
@@ -614,6 +680,9 @@ async fn link_boxset_membership(
         })
         .buffer_unordered(workers);
     while let Some(res) = s.next().await {
+        if state.is_cancelled() {
+            return Err(JellyError::Cancelled);
+        }
         let (set_id, movie_ids) = res?;
         done += 1;
         for jf_id in movie_ids {
@@ -622,6 +691,7 @@ async fn link_boxset_membership(
             }
         }
         if done.is_multiple_of(200) || done == total {
+            state.set_sync_progress("collections", done as u64, total as u64);
             info!(
                 done,
                 total,
@@ -1420,6 +1490,15 @@ mod tests {
         assert!(!is_transient_error(&JellyError::Other(
             "parse failure".into()
         )));
+    }
+
+    #[test]
+    fn abort_swap_only_when_populated_library_shrinks_past_half() {
+        assert!(!should_abort_swap(0, 0), "first sync never aborts");
+        assert!(!should_abort_swap(0, 500), "first sync never aborts");
+        assert!(should_abort_swap(1000, 499), "more than half gone");
+        assert!(!should_abort_swap(1000, 500), "exactly half is allowed");
+        assert!(!should_abort_swap(1000, 1500), "growth is fine");
     }
 
     #[tokio::test]

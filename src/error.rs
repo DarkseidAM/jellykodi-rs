@@ -16,6 +16,8 @@ pub enum JellyError {
     Json(#[from] serde_json::Error),
     #[error("offline: jellyfin unreachable")]
     Offline,
+    #[error("sync cancelled")]
+    Cancelled,
     #[error("{0}")]
     Other(String),
 }
