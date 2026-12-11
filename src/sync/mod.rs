@@ -46,6 +46,14 @@ fn should_abort_swap(previous_count: u64, current_count: u64) -> bool {
     previous_count > 0 && (current_count as f64) < previous_count as f64 * 0.5
 }
 
+/// Distinct item ids in the rebuilt map. Compared against the live map row count so both
+/// sides use the same counting rules (not processed-item counts from the passes).
+fn distinct_map_item_count(rows: &[schema::MapEntry]) -> u64 {
+    let mut ids = std::collections::HashSet::with_capacity(rows.len());
+    ids.extend(rows.iter().map(|r| r.jellyfin_id.as_str()));
+    ids.len() as u64
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_all_widgets(&client, &state).await {
         warn!("initial widget refresh failed: {e}");
@@ -262,13 +270,15 @@ async fn full_sync_inner(
         (cache.take_map(), cache.take_siblings())
     };
     let total_seen = n1 + n2 + n3;
-    // Current population (kept current by deltas) — not stale `last_count` meta.
+    // Compare map rows to map rows: current population (kept current by deltas) vs the
+    // distinct ids the rebuild produced. Using processed-item counts here would mix units.
     let previous_count = MapDb::map_row_count(&cfg.map_db_path).unwrap_or(0);
-    if should_abort_swap(previous_count, total_seen) {
+    let new_map_count = distinct_map_item_count(&map_rows);
+    if should_abort_swap(previous_count, new_map_count) {
         drop(conn);
         let _ = std::fs::remove_file(&staging);
         return Err(JellyError::Other(format!(
-            "full sync produced {total_seen} items vs previous {previous_count}; \
+            "full sync produced {new_map_count} mapped items vs previous {previous_count}; \
              aborted swap to protect the live library"
         )));
     }
@@ -1514,6 +1524,21 @@ mod tests {
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
+    }
+
+    #[test]
+    fn distinct_map_item_count_dedupes_ids() {
+        let entry = |id: &str| schema::MapEntry {
+            jellyfin_id: id.into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        };
+        assert_eq!(distinct_map_item_count(&[]), 0);
+        assert_eq!(
+            distinct_map_item_count(&[entry("a"), entry("b"), entry("a")]),
+            2
+        );
     }
 
     #[test]
