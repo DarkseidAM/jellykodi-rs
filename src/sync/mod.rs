@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::AppState;
+use crate::state::{AppState, WidgetScope};
 use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -65,7 +65,7 @@ impl Drop for StagingCleanup<'_> {
 }
 
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
-    if let Err(e) = widgets::refresh_all_widgets(&client, &state).await {
+    if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
         *state.last_error.write().await = Some(e.to_string());
     }
@@ -152,13 +152,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     warn!("delta sibling_map backfill failed: {e}");
                 }
                 let started = Utc::now();
-                if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
-                    warn!("delta sync failed: {e}");
-                } else {
-                    last_delta = delta_checkpoint_at(started);
-                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                }
-                let _ = widgets::refresh_all_widgets(&client, &state).await;
+                let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
+                    Ok(structural) => {
+                        last_delta = delta_checkpoint_at(started);
+                        let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+                        delta_refresh_scope(structural, state.take_library_changed())
+                    }
+                    Err(e) => {
+                        warn!("delta sync failed: {e}");
+                        WidgetScope::UserData
+                    }
+                };
+                widgets::request_widget_refresh(&client, &state, scope).await;
             }
             _ = poll_tick.tick() => {
                 if state.syncing.load(Ordering::Relaxed) {
@@ -168,13 +173,20 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     warn!("poll sibling_map backfill failed: {e}");
                 }
                 let started = Utc::now();
-                if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
-                    warn!("kodisync poll failed: {e}");
-                } else {
-                    last_delta = delta_checkpoint_at(started);
-                    let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                }
-                let _ = widgets::refresh_all_widgets(&client, &state).await;
+                let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
+                    Ok(_) => {
+                        last_delta = delta_checkpoint_at(started);
+                        let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+                        // The periodic poll is the catch-up Full refresh.
+                        state.take_library_changed();
+                        WidgetScope::Full
+                    }
+                    Err(e) => {
+                        warn!("kodisync poll failed: {e}");
+                        WidgetScope::UserData
+                    }
+                };
+                widgets::request_widget_refresh(&client, &state, scope).await;
             }
         }
     }
@@ -345,7 +357,7 @@ async fn full_sync_inner(
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
         target.display()
     );
-    let _ = widgets::refresh_all_widgets(client, state).await;
+    let _ = widgets::refresh_widgets_now(client, state, WidgetScope::Full).await;
     Ok(())
 }
 
@@ -748,12 +760,22 @@ async fn link_boxset_membership(
     Ok(())
 }
 
+/// A structural change (item added/removed) or an explicit `LibraryChanged`
+/// event must rebuild library-derived widgets; plain userdata churn must not.
+fn delta_refresh_scope(structural: bool, library_changed: bool) -> WidgetScope {
+    if structural || library_changed {
+        WidgetScope::Full
+    } else {
+        WidgetScope::UserData
+    }
+}
+
 async fn delta_sync(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
     last_update: &str,
-) -> Result<()> {
+) -> Result<bool> {
     match client.kodisync_items(last_update).await {
         Ok(resp) => {
             let items = resp.into_items();
@@ -777,17 +799,16 @@ async fn delta_sync(
                 "kodisync delta items={} added={added} updated={updated} removed={removed}",
                 items.len()
             );
+            let structural = added > 0 || removed > 0;
             if !items.is_empty() {
                 let applied = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
                 applied?;
-                let _ = widgets::refresh_all_widgets(client, state).await;
             }
-            Ok(())
+            Ok(structural)
         }
         Err(e) => {
-            warn!("kodisync unavailable ({e}); widget refresh only");
-            let _ = widgets::refresh_all_widgets(client, state).await;
+            warn!("kodisync unavailable ({e})");
             Err(e)
         }
     }
@@ -2683,5 +2704,13 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn delta_refresh_scope_escalates_to_full_only_for_library_changes() {
+        assert_eq!(delta_refresh_scope(false, false), WidgetScope::UserData);
+        assert_eq!(delta_refresh_scope(true, false), WidgetScope::Full);
+        assert_eq!(delta_refresh_scope(false, true), WidgetScope::Full);
+        assert_eq!(delta_refresh_scope(true, true), WidgetScope::Full);
     }
 }

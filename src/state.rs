@@ -19,6 +19,22 @@ pub struct SyncProgress {
     pub total: u64,
 }
 
+/// Widget refresh work can be split by what drives it. `Full` also rebuilds
+/// library-derived widgets (all BoxSets, People) that do not change on userdata
+/// events. The derived ordering makes a queued `Full` dominate an earlier
+/// `UserData` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WidgetScope {
+    UserData,
+    Full,
+}
+
+#[derive(Default)]
+struct WidgetRefresh {
+    running: bool,
+    pending: Option<WidgetScope>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct StatusSnapshot {
     pub online: bool,
@@ -57,6 +73,12 @@ pub struct AppState {
     stop_gates: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Epoch at which a local userdata update began, keyed by item id.
     userdata_begun: std::sync::Mutex<HashMap<String, u64>>,
+    /// Single-flight bookkeeping for widget refreshes.
+    widget_refresh: tokio::sync::Mutex<WidgetRefresh>,
+    /// Wakes callers waiting for the current widget refresh leader to go idle.
+    widget_refresh_done: Notify,
+    /// Set by Jellyfin `LibraryChanged`; escalates the next delta refresh to `Full`.
+    library_changed: AtomicBool,
 }
 
 impl AppState {
@@ -82,6 +104,9 @@ impl AppState {
             userdata_lock: tokio::sync::Mutex::new(()),
             stop_gates: tokio::sync::Mutex::new(HashMap::new()),
             userdata_begun: std::sync::Mutex::new(HashMap::new()),
+            widget_refresh: tokio::sync::Mutex::new(WidgetRefresh::default()),
+            widget_refresh_done: Notify::new(),
+            library_changed: AtomicBool::new(false),
         })
     }
 
@@ -311,6 +336,66 @@ impl AppState {
             }
         }
     }
+
+    /// Elect the caller as the widget-refresh leader, or merge the request into
+    /// the pending scope when a refresh is already running. Only the leader
+    /// performs network work; it re-checks pending after each run via
+    /// [`Self::next_widget_refresh`].
+    pub async fn begin_widget_refresh(&self, scope: WidgetScope) -> Option<WidgetScope> {
+        let mut st = self.widget_refresh.lock().await;
+        if st.running {
+            st.pending = Some(st.pending.map_or(scope, |pending| pending.max(scope)));
+            return None;
+        }
+        st.running = true;
+        Some(
+            st.pending
+                .take()
+                .map_or(scope, |pending| pending.max(scope)),
+        )
+    }
+
+    /// Advance the leader loop: return the next queued scope, or go idle and wake
+    /// waiters when nothing is pending.
+    pub async fn next_widget_refresh(&self) -> Option<WidgetScope> {
+        let mut st = self.widget_refresh.lock().await;
+        if let Some(scope) = st.pending.take() {
+            return Some(scope);
+        }
+        st.running = false;
+        drop(st);
+        self.widget_refresh_done.notify_one();
+        None
+    }
+
+    /// Wait for the current refresh leader to go idle, then become the leader.
+    /// Used by callers that must return with fresh widgets (manual refresh,
+    /// startup, full sync).
+    pub async fn begin_widget_refresh_wait(&self, scope: WidgetScope) -> WidgetScope {
+        loop {
+            {
+                let mut st = self.widget_refresh.lock().await;
+                if !st.running {
+                    st.running = true;
+                    return st
+                        .pending
+                        .take()
+                        .map_or(scope, |pending| pending.max(scope));
+                }
+            }
+            self.widget_refresh_done.notified().await;
+        }
+    }
+
+    /// Record a Jellyfin `LibraryChanged` event so the next delta refresh rebuilds
+    /// library-derived widgets too.
+    pub fn mark_library_changed(&self) {
+        self.library_changed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_library_changed(&self) -> bool {
+        self.library_changed.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// RAII guard: clears `syncing` when dropped, including during a panic unwind.
@@ -453,5 +538,67 @@ mod tests {
         assert!(state.is_cancelled());
         state.clear_cancel();
         assert!(!state.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn widget_refresh_elects_one_leader_and_keeps_strongest_pending_scope() {
+        let state = AppState::new();
+
+        assert_eq!(
+            state.begin_widget_refresh(WidgetScope::UserData).await,
+            Some(WidgetScope::UserData)
+        );
+        // Requests while a refresh runs are merged; a weaker request cannot downgrade.
+        assert_eq!(
+            state.begin_widget_refresh(WidgetScope::UserData).await,
+            None
+        );
+        assert_eq!(state.begin_widget_refresh(WidgetScope::Full).await, None);
+        assert_eq!(
+            state.begin_widget_refresh(WidgetScope::UserData).await,
+            None
+        );
+
+        assert_eq!(state.next_widget_refresh().await, Some(WidgetScope::Full));
+        assert_eq!(state.next_widget_refresh().await, None);
+
+        // Idle again: the next caller becomes the leader.
+        assert_eq!(
+            state.begin_widget_refresh(WidgetScope::UserData).await,
+            Some(WidgetScope::UserData)
+        );
+        assert_eq!(state.next_widget_refresh().await, None);
+    }
+
+    #[tokio::test]
+    async fn widget_refresh_wait_blocks_until_the_leader_finishes() {
+        let state = AppState::new();
+        assert_eq!(
+            state.begin_widget_refresh(WidgetScope::UserData).await,
+            Some(WidgetScope::UserData)
+        );
+
+        let waiter_state = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            waiter_state
+                .begin_widget_refresh_wait(WidgetScope::Full)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "waiter must wait for the leader");
+
+        // Finishing the run with no pending scope goes idle and wakes the waiter.
+        assert_eq!(state.next_widget_refresh().await, None);
+        assert_eq!(waiter.await.unwrap(), WidgetScope::Full);
+        assert_eq!(state.next_widget_refresh().await, None);
+    }
+
+    #[test]
+    fn library_changed_flag_is_consumed_once() {
+        let state = AppState::new();
+        assert!(!state.take_library_changed());
+        state.mark_library_changed();
+        assert!(state.take_library_changed());
+        assert!(!state.take_library_changed());
     }
 }

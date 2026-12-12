@@ -1,7 +1,7 @@
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::playback;
-use crate::state::AppState;
+use crate::state::{AppState, WidgetScope};
 use crate::widgets;
 use serde_json::json;
 use std::path::Path;
@@ -138,7 +138,7 @@ async fn dispatch(
         return Ok(json!({"ok": true}));
     }
     if line == "REFRESH_WIDGETS" {
-        widgets::refresh_all_widgets(client, state).await?;
+        widgets::refresh_widgets_now(client, state, WidgetScope::Full).await?;
         return Ok(json!({"ok": true}));
     }
     Err(JellyError::Other(format!("unknown command: {line}")))
@@ -233,6 +233,23 @@ pub(crate) async fn handle_event(
                     } else {
                         None
                     };
+                    let item_type = fetched_item.as_ref().map(|it| it.item_type.clone());
+                    // Start the user-visible fast path now: resume + next_up are
+                    // enough to show the next episode, and it can run while the
+                    // Kodi DB write proceeds. Detached so a slow/failed fetch can
+                    // never delay the coalesced rebuild below.
+                    if stopped_ok {
+                        let fc = c.clone();
+                        let fs = Arc::clone(&s);
+                        let log_id = iid.clone();
+                        let _fast = tokio::spawn(async move {
+                            if let Err(e) =
+                                widgets::refresh_stop_critical(&fc, &fs, item_type.as_deref()).await
+                            {
+                                warn!("widget fast-path failed for {log_id}: {e}");
+                            }
+                        });
+                    }
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
@@ -255,7 +272,9 @@ pub(crate) async fn handle_event(
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
                     }
-                    let _ = widgets::refresh_all_widgets(&c, &s).await;
+                    // Everything else (latest, favorites, random, ...) rebuilds
+                    // once, coalesced with any delta/WebSocket-driven request.
+                    widgets::request_widget_refresh(&c, &s, WidgetScope::UserData).await;
                 });
             }
         }
