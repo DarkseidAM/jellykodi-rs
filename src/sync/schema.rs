@@ -2485,7 +2485,9 @@ impl MapDb {
     /// `last_count` meta is only rewritten by a full sync, so this is the correct baseline
     /// for shrink protection.
     pub fn map_row_count(path: &Path) -> Result<u64> {
-        if !path.exists() {
+        // `try_exists` distinguishes a genuinely absent map from a metadata error
+        // (e.g. permission denied), which must not be treated as an empty population.
+        if !path.try_exists()? {
             return Ok(0);
         }
         let conn = Connection::open(path)?;
@@ -4322,6 +4324,13 @@ mod tests {
         .unwrap();
         assert_eq!(MapDb::count(&map_path).unwrap(), 1000);
         assert_eq!(MapDb::map_row_count(&map_path).unwrap(), 2);
+    }
+
+    #[test]
+    fn map_row_count_is_zero_for_absent_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("nope.db");
+        assert_eq!(MapDb::map_row_count(&missing).unwrap(), 0);
     }
 
     #[test]
