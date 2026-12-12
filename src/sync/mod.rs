@@ -851,6 +851,11 @@ async fn delta_sync(
             );
             let applied = !items.is_empty();
             let mut structural = structural_from_labels(added, removed, library_metadata_update);
+            if structural {
+                // Preserve the Full requirement even if reconciliation fails
+                // (e.g. a metadata update whose detail request returns 503).
+                state.mark_library_changed();
+            }
             if applied {
                 let result = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
@@ -946,22 +951,25 @@ async fn apply_kodisync(
         }
         match it.change_type.as_deref() {
             Some("Removed") => {
+                // A delete can commit before returning an error; record the
+                // library change first so the error path still requests Full.
+                structural = true;
+                state.mark_library_changed();
                 let videos = videos.clone();
                 let map_path = map_path.clone();
                 let id = id.to_string();
                 tokio::task::spawn_blocking(move || delete_mapped(&videos, &map_path, &id))
                     .await
                     .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
-                structural = true;
-                // Record the committed change even if a later item in this batch
-                // fails; the error path then selects a Full rebuild.
-                state.mark_library_changed();
             }
             _ => {
                 let ud_epoch = state.userdata_epoch();
                 let item = match client.get_item(id).await {
                     Ok(item) => item,
                     Err(e) if is_missing_item(&e) => {
+                        // The delete may commit before erroring; mark first.
+                        structural = true;
+                        state.mark_library_changed();
                         let videos_del = videos.clone();
                         let map_del = map_path.clone();
                         let id_del = id.to_string();
@@ -970,8 +978,6 @@ async fn apply_kodisync(
                         })
                         .await
                         .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
-                        structural = true;
-                        state.mark_library_changed();
                         continue;
                     }
                     Err(e) => {
@@ -1080,6 +1086,9 @@ async fn apply_kodisync(
                                         warn!(
                                             "delta sibling {mapped_sib} is gone: {e}; reconciling stale mapping"
                                         );
+                                        // The delete may commit before erroring; mark first.
+                                        structural = true;
+                                        state.mark_library_changed();
                                         let videos_del = videos.clone();
                                         let map_del = map_path.clone();
                                         let sib_del = mapped_sib.clone();
@@ -1090,8 +1099,6 @@ async fn apply_kodisync(
                                         .map_err(
                                             |e| JellyError::Other(format!("delete join: {e}")),
                                         )??;
-                                        structural = true;
-                                        state.mark_library_changed();
                                         sib_gone = true;
                                     }
                                     Err(e) => {
@@ -1158,6 +1165,9 @@ async fn apply_kodisync(
         _ => 3u8,
     });
     if !to_insert.is_empty() {
+        // Inserts can partially commit before erroring; mark first.
+        structural = true;
+        state.mark_library_changed();
         insert_live_items_guarded(
             state,
             &videos,
@@ -1168,8 +1178,6 @@ async fn apply_kodisync(
             batch_epoch,
         )
         .await?;
-        structural = true;
-        state.mark_library_changed();
     }
     Ok(structural)
 }

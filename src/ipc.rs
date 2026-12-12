@@ -232,34 +232,41 @@ pub(crate) async fn handle_event(
                             false
                         }
                     };
-                    let fetched_item = if stopped_ok {
-                        c.get_item(&iid).await.ok()
-                    } else {
-                        None
-                    };
-                    let item_type = fetched_item.as_ref().map(|it| it.item_type.clone());
-                    // Start the user-visible fast path now: resume + next_up are
-                    // enough to show the next episode, and it can run while the
-                    // Kodi DB write proceeds. Detached so a slow/failed fetch can
-                    // never delay the coalesced rebuild below.
+                    // Generic Next Up must not wait for the detail fetch.
                     if stopped_ok {
                         let fc = c.clone();
                         let fs = Arc::clone(&s);
                         let log_id = iid.clone();
                         let _fast = tokio::spawn(async move {
-                            if let Err(e) = widgets::refresh_stop_critical(
-                                &fc,
-                                &fs,
-                                item_type.as_deref(),
-                                Some(stop_guard),
-                            )
-                            .await
+                            if let Err(e) =
+                                widgets::refresh_stop_critical(&fc, &fs, None, Some(stop_guard))
+                                    .await
                             {
                                 warn!("widget fast-path failed for {log_id}: {e}");
                             }
                         });
                     } else {
                         drop(stop_guard);
+                    }
+                    let fetched_item = if stopped_ok {
+                        c.get_item(&iid).await.ok()
+                    } else {
+                        None
+                    };
+                    let item_type = fetched_item.as_ref().map(|it| it.item_type.clone());
+                    // Typed progress depends on the item type, so it starts after
+                    // the detail fetch; the generic widgets are already published.
+                    if stopped_ok {
+                        let fc = c.clone();
+                        let fs = Arc::clone(&s);
+                        let log_id = iid.clone();
+                        let _typed = tokio::spawn(async move {
+                            if let Err(e) =
+                                widgets::refresh_stop_typed(&fc, &fs, item_type.as_deref()).await
+                            {
+                                warn!("typed widget fast-path failed for {log_id}: {e}");
+                            }
+                        });
                     }
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {

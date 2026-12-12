@@ -725,15 +725,20 @@ def run_service() -> None:
                     if seen_widget_gen is None:
                         seen_widget_gen = cur_widget_gen
                     elif cur_widget_gen != seen_widget_gen:
-                        seen_widget_gen = cur_widget_gen
                         try:
                             xbmc.executebuiltin("Container.Refresh")
+                        except Exception as exc:
+                            # Leave the generation unseen so a later poll retries.
+                            xbmc.log(
+                                f"[jellykodi] widget refresh signal failed: {exc}",
+                                xbmc.LOGWARNING,
+                            )
+                        else:
+                            seen_widget_gen = cur_widget_gen
                             xbmc.log(
                                 "[jellykodi] widget generation advanced; refreshed container",
                                 xbmc.LOGINFO,
                             )
-                        except Exception:
-                            pass
             if monitor.waitForAbort(2.0):
                 break
     finally:

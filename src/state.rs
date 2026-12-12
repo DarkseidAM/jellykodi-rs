@@ -176,10 +176,15 @@ pub struct AppState {
     library_changed_acked: AtomicU64,
     /// Monotonic sequence assigned to each widget refresh start.
     widget_snapshot_seq: AtomicU64,
-    /// Newest refresh sequence that published non-stop widget keys.
+    /// Newest refresh sequence that published non-stop primary widget keys.
     widget_publish_seq: AtomicU64,
-    /// Newest refresh sequence that published Full-only library widgets.
-    full_publish_seq: AtomicU64,
+    /// Per-key watermarks for independently published auxiliary widgets.
+    random_movies_seq: AtomicU64,
+    random_shows_seq: AtomicU64,
+    unplayed_seq: AtomicU64,
+    /// Per-key watermarks for the Full-only library widgets.
+    collections_seq: AtomicU64,
+    cast_seq: AtomicU64,
     /// Newest refresh sequence that published each stop-shared group.
     stop_generic_seq: AtomicU64,
     stop_movie_seq: AtomicU64,
@@ -222,7 +227,11 @@ impl AppState {
             library_changed_acked: AtomicU64::new(0),
             widget_snapshot_seq: AtomicU64::new(0),
             widget_publish_seq: AtomicU64::new(0),
-            full_publish_seq: AtomicU64::new(0),
+            random_movies_seq: AtomicU64::new(0),
+            random_shows_seq: AtomicU64::new(0),
+            unplayed_seq: AtomicU64::new(0),
+            collections_seq: AtomicU64::new(0),
+            cast_seq: AtomicU64::new(0),
             stop_generic_seq: AtomicU64::new(0),
             stop_movie_seq: AtomicU64::new(0),
             stop_episode_seq: AtomicU64::new(0),
@@ -530,18 +539,36 @@ impl AppState {
         seq > watermark.fetch_max(seq, Ordering::SeqCst)
     }
 
-    /// Publish non-stop widget keys only when no newer-started refresh has
-    /// already done so. A manual refresh can run concurrently with a background
-    /// refresh; the later start wins.
+    /// Publish non-stop primary widget keys only when no newer-started refresh
+    /// has already done so. A manual refresh can run concurrently with a
+    /// background refresh; the later start wins.
     pub fn publish_widget_seq(&self, seq: u64) -> bool {
         seq >= self.widget_publish_seq.fetch_max(seq, Ordering::SeqCst)
     }
 
-    /// Full-only widgets (`collections`, `cast`) have their own watermark:
-    /// a UserData run never fetches them, so it must not shadow a Full run's
-    /// publication.
-    pub fn publish_full_seq(&self, seq: u64) -> bool {
-        seq >= self.full_publish_seq.fetch_max(seq, Ordering::SeqCst)
+    /// Auxiliary widgets publish independently: a newer pass that only wrote
+    /// primary keys must not block an older pass's successful auxiliary result.
+    pub fn publish_random_movies_seq(&self, seq: u64) -> bool {
+        seq >= self.random_movies_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_random_shows_seq(&self, seq: u64) -> bool {
+        seq >= self.random_shows_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_unplayed_seq(&self, seq: u64) -> bool {
+        seq >= self.unplayed_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    /// `collections` and `cast` are Full-only and independently fetched. A
+    /// UserData run never touches them, and a failed fetch must not advance
+    /// their watermark.
+    pub fn publish_collections_seq(&self, seq: u64) -> bool {
+        seq >= self.collections_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_cast_seq(&self, seq: u64) -> bool {
+        seq >= self.cast_seq.fetch_max(seq, Ordering::SeqCst)
     }
 
     /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
@@ -793,20 +820,28 @@ mod tests {
     }
 
     #[test]
-    fn userdata_publication_does_not_shadow_full_only_widgets() {
+    fn userdata_publication_does_not_shadow_auxiliary_or_full_only_widgets() {
         let state = AppState::new();
-        let full_seq = state.next_widget_snapshot();
+        let older = state.next_widget_snapshot();
         let userdata_seq = state.next_widget_snapshot();
 
-        // A UserData run publishes the shared keys first...
+        // A newer UserData pass publishes primary keys...
         assert!(state.publish_widget_seq(userdata_seq));
-        // ...but it must not block the older Full run's collections/cast.
-        assert!(state.publish_full_seq(full_seq));
+        // ...but it must not block an older pass's auxiliary or Full-only keys.
+        assert!(state.publish_random_movies_seq(older));
+        assert!(state.publish_random_shows_seq(older));
+        assert!(state.publish_unplayed_seq(older));
+        assert!(state.publish_collections_seq(older));
+        assert!(state.publish_cast_seq(older));
 
-        // A newer Full run still wins over the older Full run.
-        let newer_full = state.next_widget_snapshot();
-        assert!(state.publish_full_seq(newer_full));
-        assert!(!state.publish_full_seq(full_seq));
+        // A newer pass for the same key still supersedes the older result.
+        let newer = state.next_widget_snapshot();
+        assert!(state.publish_random_movies_seq(newer));
+        assert!(!state.publish_random_movies_seq(older));
+        assert!(state.publish_collections_seq(newer));
+        assert!(!state.publish_collections_seq(older));
+        assert!(state.publish_cast_seq(newer));
+        assert!(!state.publish_cast_seq(older));
     }
 
     #[test]
