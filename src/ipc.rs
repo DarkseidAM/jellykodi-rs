@@ -100,6 +100,7 @@ async fn dispatch(
             "last_full_sync": snap.last_full_sync,
             "library_items": snap.library_items,
             "library_gen": snap.library_gen,
+            "widget_gen": snap.widget_gen,
             "needs_restart": snap.needs_restart,
             "sync_progress": {
                 "pass": progress.pass,

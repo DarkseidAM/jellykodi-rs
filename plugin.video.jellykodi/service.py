@@ -581,6 +581,7 @@ def run_service() -> None:
     seen_library_gen = None
     seen_full_sync = None
     seen_needs_restart = False
+    seen_widget_gen = None
     _tick = 0
     try:
         while not monitor.abortRequested():
@@ -595,6 +596,7 @@ def run_service() -> None:
                     seen_library_gen = int(st0.get("library_gen") or 0)
                     seen_full_sync = st0.get("last_full_sync")
                     seen_needs_restart = bool(st0.get("needs_restart"))
+                    seen_widget_gen = int(st0.get("widget_gen") or 0)
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
             # The flag is keyed by the Kodi pid so a skin reload does not loop,
@@ -717,6 +719,21 @@ def run_service() -> None:
                             )
                         elif not cur_restart:
                             seen_needs_restart = False
+                    # A stop fast path may publish after the first widget read was
+                    # served. Refresh once more when its generation advances.
+                    cur_widget_gen = int(st.get("widget_gen") or 0)
+                    if seen_widget_gen is None:
+                        seen_widget_gen = cur_widget_gen
+                    elif cur_widget_gen != seen_widget_gen:
+                        seen_widget_gen = cur_widget_gen
+                        try:
+                            xbmc.executebuiltin("Container.Refresh")
+                            xbmc.log(
+                                "[jellykodi] widget generation advanced; refreshed container",
+                                xbmc.LOGINFO,
+                            )
+                        except Exception:
+                            pass
             if monitor.waitForAbort(2.0):
                 break
     finally:

@@ -201,6 +201,7 @@ pub struct StatusSnapshot {
     pub last_full_sync: Option<String>,
     pub library_items: u64,
     pub library_gen: u64,
+    pub widget_gen: u64,
     pub needs_restart: bool,
 }
 
@@ -249,6 +250,9 @@ pub struct AppState {
     stop_refresh_in_flight: AtomicU64,
     /// Bumped when the last in-flight stop fast path finishes.
     stop_refresh_done: tokio::sync::watch::Sender<u64>,
+    /// Bumped when the stop fast path publishes widget data so the Kodi service
+    /// can trigger a late re-read if its first read raced the publication.
+    widget_gen: AtomicU64,
 }
 
 impl AppState {
@@ -284,6 +288,7 @@ impl AppState {
             stop_episode_seq: AtomicU64::new(0),
             stop_refresh_in_flight: AtomicU64::new(0),
             stop_refresh_done: tokio::sync::watch::channel(0).0,
+            widget_gen: AtomicU64::new(0),
         })
     }
 
@@ -459,6 +464,7 @@ impl AppState {
             last_full_sync: self.last_full_sync.read().await.clone(),
             library_items: *self.library_items.read().await,
             library_gen: self.library_gen.load(Ordering::SeqCst),
+            widget_gen: self.widget_gen.load(Ordering::SeqCst),
             needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }
@@ -659,6 +665,10 @@ impl AppState {
                 return;
             }
         }
+    }
+
+    pub fn bump_widget_gen(&self) {
+        self.widget_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 

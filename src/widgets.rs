@@ -193,6 +193,7 @@ pub async fn refresh_stop_critical(
     };
     let nextup_items = to_widgets(client, nextup.items.clone());
     let cw = merge_continue_watching(client, resume.items, nextup.items);
+    let mut published_generic = false;
     {
         let mut map = state.widgets.write().await;
         if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
@@ -202,7 +203,12 @@ pub async fn refresh_stop_critical(
             let nextup_value = serde_json::to_value(&nextup_items)?;
             map.insert("next_up".into(), nextup_value.clone());
             map.insert("tv_next_up".into(), nextup_value);
+            published_generic = true;
         }
+    }
+    if published_generic {
+        // Let the service trigger a late re-read if its first read raced us.
+        state.bump_widget_gen();
     }
     drop(local_guard);
     drop(external_guard);
@@ -926,10 +932,11 @@ fn extract_stream_details(
 
 pub async fn widget_payload(state: &Arc<AppState>, name: &str) -> Value {
     // A stop fast path publishes between the EVENT reply and the widget re-read.
-    // Let that read wait for the publication (bounded) instead of serving the
-    // previous episode.
+    // Wait for it instead of serving the previous episode. The bound stays under
+    // Kodi's 25s widget IPC timeout; a publication later than this is covered by
+    // the service's `widget_gen` follow-up refresh.
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(20),
         state.wait_for_stop_refresh(),
     )
     .await;
@@ -1520,6 +1527,34 @@ mod tests {
         assert_eq!(value.as_array().unwrap().len(), 1);
         assert!(!stop.is_finished(), "typed request is still delayed");
         stop.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn widget_read_waits_past_five_seconds_for_publication() {
+        let mock = spawn_mock_with(None, Some(("/UserItems/Resume", 6000)));
+        let (client, state) = client_and_state(&mock);
+
+        let guard = AppState::begin_stop_refresh(&state);
+        let read_state = Arc::clone(&state);
+        let read = tokio::spawn(async move { widget_payload(&read_state, "next_up").await });
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let stop = tokio::spawn(async move {
+            refresh_stop_critical(&c, &s, Some("Episode"), Some(guard)).await
+        });
+
+        let value = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("read waited for the delayed publication")
+            .unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        stop.await.unwrap().unwrap();
+        assert_eq!(
+            state.status_snapshot().await.widget_gen,
+            1,
+            "service late-read signal advances"
+        );
     }
 
     #[tokio::test]
