@@ -97,19 +97,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         }
         let started = Utc::now();
         match delta_sync(&client, &cfg, &state, &last_delta).await {
-            Ok(structural) => {
+            Ok(changes) => {
                 last_delta = delta_checkpoint_at(started);
                 let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                // Catch-up can apply removals/changes after the initial Full
-                // rebuild; rebuild widgets when it touched the library.
+                // Catch-up can apply userdata or library changes after the
+                // initial Full rebuild; refresh widgets when it did.
                 let library_changed = state.has_library_changed();
-                if structural || library_changed {
-                    widgets::request_widget_refresh(
-                        &client,
-                        &state,
-                        delta_refresh_scope(structural, library_changed),
-                    )
-                    .await;
+                if let Some(scope) = catchup_refresh_scope(changes, library_changed) {
+                    widgets::request_widget_refresh(&client, &state, scope).await;
                 }
             }
             Err(e) => warn!("startup delta sync failed: {e}"),
@@ -165,10 +160,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 }
                 let started = Utc::now();
                 let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
-                    Ok(structural) => {
+                    Ok(changes) => {
                         last_delta = delta_checkpoint_at(started);
                         let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                        delta_refresh_scope(structural, state.has_library_changed())
+                        delta_refresh_scope(changes.structural, state.has_library_changed())
                     }
                     Err(e) => {
                         warn!("delta sync failed: {e}");
@@ -788,12 +783,30 @@ fn delta_refresh_scope(structural: bool, library_changed: bool) -> WidgetScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct DeltaChanges {
+    /// The batch contained items that were applied to the local library.
+    applied: bool,
+    /// The batch inserted or deleted items, so library-derived widgets changed.
+    structural: bool,
+}
+
+/// Startup catch-up runs after the initial Full refresh. Any applied batch can
+/// make widgets stale; an empty no-op batch must not trigger another refresh.
+fn catchup_refresh_scope(changes: DeltaChanges, library_changed: bool) -> Option<WidgetScope> {
+    if changes.applied || changes.structural || library_changed {
+        Some(delta_refresh_scope(changes.structural, library_changed))
+    } else {
+        None
+    }
+}
+
 async fn delta_sync(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
     last_update: &str,
-) -> Result<bool> {
+) -> Result<DeltaChanges> {
     match client.kodisync_items(last_update).await {
         Ok(resp) => {
             let items = resp.into_items();
@@ -817,13 +830,17 @@ async fn delta_sync(
                 "kodisync delta items={} added={added} updated={updated} removed={removed}",
                 items.len()
             );
+            let applied = !items.is_empty();
             let mut structural = added > 0 || removed > 0;
-            if !items.is_empty() {
-                let applied = apply_kodisync(client, cfg, state, &items).await;
+            if applied {
+                let result = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
-                structural |= applied?;
+                structural |= result?;
             }
-            Ok(structural)
+            Ok(DeltaChanges {
+                applied,
+                structural,
+            })
         }
         Err(e) => {
             warn!("kodisync unavailable ({e})");
@@ -2741,5 +2758,36 @@ mod tests {
         assert_eq!(delta_refresh_scope(true, false), WidgetScope::Full);
         assert_eq!(delta_refresh_scope(false, true), WidgetScope::Full);
         assert_eq!(delta_refresh_scope(true, true), WidgetScope::Full);
+    }
+
+    #[test]
+    fn catchup_refresh_scope_refreshes_applied_batches_and_skips_noops() {
+        assert_eq!(catchup_refresh_scope(DeltaChanges::default(), false), None);
+        assert_eq!(
+            catchup_refresh_scope(
+                DeltaChanges {
+                    applied: true,
+                    structural: false,
+                },
+                false,
+            ),
+            Some(WidgetScope::UserData),
+            "nonempty userdata-only catch-up must refresh widgets"
+        );
+        assert_eq!(
+            catchup_refresh_scope(
+                DeltaChanges {
+                    applied: true,
+                    structural: true,
+                },
+                false,
+            ),
+            Some(WidgetScope::Full)
+        );
+        assert_eq!(
+            catchup_refresh_scope(DeltaChanges::default(), true),
+            Some(WidgetScope::Full),
+            "an outstanding LibraryChanged event needs a Full rebuild"
+        );
     }
 }
