@@ -376,7 +376,16 @@ async fn full_sync_inner(
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
         target.display()
     );
-    let _ = widgets::refresh_widgets_now(client, state, WidgetScope::Full).await;
+    if let Err(e) = widgets::refresh_widgets_now(client, state, WidgetScope::Full).await {
+        // A slow widget endpoint must not leave the cache stale after a
+        // successful sync; retry once in the background without the IPC deadline.
+        warn!("post-sync widget refresh failed: {e}; queuing background retry");
+        let client = client.clone();
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+        });
+    }
     Ok(())
 }
 

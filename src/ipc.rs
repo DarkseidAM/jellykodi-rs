@@ -138,6 +138,11 @@ async fn dispatch(
         client.mark_favorite(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
+    if line == "PRIME_WIDGETS" {
+        // Startup priming may legitimately exceed the interactive socket budget.
+        widgets::refresh_widgets_prime(client, state, WidgetScope::Full).await?;
+        return Ok(json!({"ok": true}));
+    }
     if line == "REFRESH_WIDGETS" {
         widgets::refresh_widgets_now(client, state, WidgetScope::Full).await?;
         return Ok(json!({"ok": true}));
