@@ -93,7 +93,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
         }
     }
-    let poll = tokio::time::Duration::from_secs(cfg.kodisync_poll_secs);
+    // interval_at panics on a zero period; clamp so a misconfigured 0 cannot kill the task.
+    let poll = tokio::time::Duration::from_secs(cfg.kodisync_poll_secs.max(1));
     // Short tick so a queued resync starts as soon as playback goes idle without
     // blocking the delta/poll branches while we wait.
     let mut idle_tick = tokio::time::interval(tokio::time::Duration::from_secs(3));
@@ -272,7 +273,16 @@ async fn full_sync_inner(
     let total_seen = n1 + n2 + n3;
     // Compare map rows to map rows: current population (kept current by deltas) vs the
     // distinct ids the rebuild produced. Using processed-item counts here would mix units.
-    let previous_count = MapDb::map_row_count(&cfg.map_db_path).unwrap_or(0);
+    // An unreadable baseline is not an empty one: propagate and keep the live DB rather
+    // than silently disabling shrink protection.
+    let previous_count = match MapDb::map_row_count(&cfg.map_db_path) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(conn);
+            let _ = std::fs::remove_file(&staging);
+            return Err(e);
+        }
+    };
     let new_map_count = distinct_map_item_count(&map_rows);
     if should_abort_swap(previous_count, new_map_count) {
         drop(conn);

@@ -2489,10 +2489,14 @@ impl MapDb {
             return Ok(0);
         }
         let conn = Connection::open(path)?;
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM map", [], |r| r.get(0))
-            .unwrap_or(0);
-        Ok(n.max(0) as u64)
+        match conn.query_row("SELECT COUNT(*) FROM map", [], |r| r.get::<_, i64>(0)) {
+            Ok(n) => Ok(n.max(0) as u64),
+            // A DB without a map table is an empty population, not an error.
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+                Ok(0)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     #[cfg(test)]
@@ -4318,6 +4322,14 @@ mod tests {
         .unwrap();
         assert_eq!(MapDb::count(&map_path).unwrap(), 1000);
         assert_eq!(MapDb::map_row_count(&map_path).unwrap(), 2);
+    }
+
+    #[test]
+    fn map_row_count_is_zero_for_db_without_map_table() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("empty.db");
+        rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(MapDb::map_row_count(&path).unwrap(), 0);
     }
 
     #[test]
