@@ -82,35 +82,56 @@ pub async fn request_widget_refresh(
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) {
-    let Some(mut scope) = state.begin_widget_refresh(scope).await else {
+    let Some(mut leader) = state.begin_widget_refresh(scope).await else {
         return;
     };
     loop {
-        if let Err(e) = refresh_widgets(client, state, scope).await {
-            tracing::warn!("widget refresh ({scope:?}) failed: {e}");
+        let current = leader.scope();
+        if let Err(e) = refresh_widgets(client, state, current).await {
+            tracing::warn!("widget refresh ({current:?}) failed: {e}");
         }
-        match state.next_widget_refresh().await {
-            Some(next) => scope = next,
-            None => break,
+        if leader.advance().is_none() {
+            break;
         }
     }
 }
 
-/// Rebuild widgets now, waiting for any in-flight refresh first. Used where the
-/// caller must return with fresh data (manual refresh, startup, full sync).
+/// Rebuild widgets now, waiting for any in-flight refresh first. Returns the
+/// outcome of the run that covers this request. Any work queued while it ran is
+/// drained in the background so a manual/startup caller is not held for
+/// unrelated reruns.
 pub async fn refresh_widgets_now(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    let scope = state.begin_widget_refresh_wait(scope).await;
-    let mut result = refresh_widgets(client, state, scope).await;
-    while let Some(next) = state.next_widget_refresh().await {
-        if let Err(e) = refresh_widgets(client, state, next).await {
-            result = Err(e);
-        }
+    let leader = state.begin_widget_refresh_wait(scope).await;
+    let result = refresh_widgets(client, state, leader.scope()).await;
+    drop(leader);
+    if state.has_pending_widget_refresh() {
+        let client = client.clone();
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            drain_pending_widget_refreshes(&client, &state).await;
+        });
     }
     result
+}
+
+/// Drain queued refresh scopes without inventing work. Exits when another
+/// leader is running or nothing is pending.
+async fn drain_pending_widget_refreshes(client: &JellyfinClient, state: &Arc<AppState>) {
+    while let Some(mut leader) = state.begin_widget_refresh_pending().await {
+        loop {
+            let current = leader.scope();
+            if let Err(e) = refresh_widgets(client, state, current).await {
+                tracing::warn!("queued widget refresh ({current:?}) failed: {e}");
+            }
+            if leader.advance().is_none() {
+                break;
+            }
+        }
+    }
 }
 
 /// Stop fast path. `resume` + `next_up` are enough to show the next episode, and
@@ -128,20 +149,25 @@ pub async fn refresh_stop_critical(
         _ => None,
     };
     let started = std::time::Instant::now();
+    let stop_seq = state.next_widget_snapshot();
 
-    let (resume, nextup, typed_env) = tokio::try_join!(
-        client.resume(20, WIDGET_FIELDS),
-        client.next_up(20, WIDGET_FIELDS),
+    // Generic widgets are the user-visible fix; a failing typed resume must not
+    // block them or clobber the previous typed entries.
+    let (generic, typed_env) = tokio::join!(
+        async {
+            tokio::try_join!(
+                client.resume(20, WIDGET_FIELDS),
+                client.next_up(20, WIDGET_FIELDS),
+            )
+        },
         async {
             match typed {
-                Some((include, _)) => client
-                    .resume_typed(include, 20, WIDGET_FIELDS)
-                    .await
-                    .map(Some),
-                None => Ok(None),
+                Some((include, _)) => client.resume_typed(include, 20, WIDGET_FIELDS).await.ok(),
+                None => None,
             }
         },
-    )?;
+    );
+    let (resume, nextup) = generic?;
 
     let nextup_items = to_widgets(client, nextup.items.clone());
     let cw = merge_continue_watching(client, resume.items, nextup.items);
@@ -153,20 +179,22 @@ pub async fn refresh_stop_critical(
     };
 
     let mut map = state.widgets.write().await;
-    let cw_value = serde_json::to_value(&cw)?;
-    map.insert("continue_watching".into(), cw_value.clone());
-    map.insert("resume".into(), cw_value);
-    let nextup_value = serde_json::to_value(&nextup_items)?;
-    map.insert("next_up".into(), nextup_value.clone());
-    map.insert("tv_next_up".into(), nextup_value);
-    if let Some((media_type, items)) = &typed_items {
-        let value = serde_json::to_value(items)?;
-        if *media_type == "episode" {
-            map.insert("in_progress_episodes".into(), value.clone());
-            map.insert("tv_in_progress".into(), value);
-        } else {
-            map.insert("in_progress_movies".into(), value.clone());
-            map.insert("movies_in_progress".into(), value);
+    if state.publish_stop_snapshot(stop_seq) {
+        let cw_value = serde_json::to_value(&cw)?;
+        map.insert("continue_watching".into(), cw_value.clone());
+        map.insert("resume".into(), cw_value);
+        let nextup_value = serde_json::to_value(&nextup_items)?;
+        map.insert("next_up".into(), nextup_value.clone());
+        map.insert("tv_next_up".into(), nextup_value);
+        if let Some((media_type, items)) = &typed_items {
+            let value = serde_json::to_value(items)?;
+            if *media_type == "episode" {
+                map.insert("in_progress_episodes".into(), value.clone());
+                map.insert("tv_in_progress".into(), value);
+            } else {
+                map.insert("in_progress_movies".into(), value.clone());
+                map.insert("movies_in_progress".into(), value);
+            }
         }
     }
     drop(map);
@@ -188,70 +216,76 @@ async fn refresh_widgets(
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    let (
-        resume,
-        nextup,
-        in_prog_movies,
-        in_prog_eps,
-        movies,
-        episodes,
-        fav_movies,
-        fav_shows,
-        fav_collections,
-    ) = tokio::try_join!(
-        client.resume(20, WIDGET_FIELDS),
-        client.next_up(20, WIDGET_FIELDS),
-        refresh_resume_typed(client, "Movie", "movie"),
-        refresh_resume_typed(client, "Episode", "episode"),
-        refresh_latest(client, "Movie", "movie"),
-        refresh_latest(client, "Episode", "episode"),
-        refresh_filtered(
-            client,
-            "Movie",
-            "IsFavorite",
-            "SortName",
-            "Ascending",
-            "movie"
-        ),
-        refresh_filtered(
-            client,
-            "Series",
-            "IsFavorite",
-            "SortName",
-            "Ascending",
-            "tvshow"
-        ),
-        refresh_filtered(
-            client,
-            "BoxSet",
-            "IsFavorite",
-            "SortName",
-            "Ascending",
-            "set"
-        ),
-    )?;
+    let stop_seq = state.next_widget_snapshot();
+    let library_gen = state.library_changed_gen();
 
-    let (collections, people) = match scope {
-        WidgetScope::Full => {
-            let (collections, people) =
-                tokio::try_join!(refresh_boxsets(client), refresh_people(client))?;
-            (Some(collections), Some(people))
+    // Primary widgets are what users notice first. Library and auxiliary lists
+    // run concurrently but publish independently, so one failure cannot hide the
+    // rest. Typed resume failures keep their previous entries.
+    let primary = async {
+        tokio::try_join!(
+            client.resume(20, WIDGET_FIELDS),
+            client.next_up(20, WIDGET_FIELDS),
+            refresh_latest(client, "Movie", "movie"),
+            refresh_latest(client, "Episode", "episode"),
+            refresh_filtered(
+                client,
+                "Movie",
+                "IsFavorite",
+                "SortName",
+                "Ascending",
+                "movie"
+            ),
+            refresh_filtered(
+                client,
+                "Series",
+                "IsFavorite",
+                "SortName",
+                "Ascending",
+                "tvshow"
+            ),
+            refresh_filtered(
+                client,
+                "BoxSet",
+                "IsFavorite",
+                "SortName",
+                "Ascending",
+                "set"
+            ),
+        )
+    };
+    let typed_movies = async { client.resume_typed("Movie", 20, WIDGET_FIELDS).await.ok() };
+    let typed_episodes = async { client.resume_typed("Episode", 20, WIDGET_FIELDS).await.ok() };
+    let library = async {
+        match scope {
+            WidgetScope::Full => Some(tokio::try_join!(
+                refresh_boxsets(client),
+                refresh_people(client)
+            )),
+            WidgetScope::UserData => None,
         }
-        WidgetScope::UserData => (None, None),
+    };
+    let auxiliary = async {
+        tokio::join!(
+            refresh_filtered(client, "Movie", "", "Random", "Ascending", "movie"),
+            refresh_filtered(client, "Series", "", "Random", "Ascending", "tvshow"),
+            refresh_filtered(
+                client,
+                "Movie",
+                "IsUnplayed",
+                "DateCreated",
+                "Descending",
+                "movie"
+            ),
+        )
     };
 
-    let (random_movies, random_shows, unplayed) = tokio::try_join!(
-        refresh_filtered(client, "Movie", "", "Random", "Ascending", "movie"),
-        refresh_filtered(client, "Series", "", "Random", "Ascending", "tvshow"),
-        refresh_filtered(
-            client,
-            "Movie",
-            "IsUnplayed",
-            "DateCreated",
-            "Descending",
-            "movie"
-        ),
-    )?;
+    let (primary, typed_movies, typed_episodes, library, auxiliary) =
+        tokio::join!(primary, typed_movies, typed_episodes, library, auxiliary);
+    let (resume, nextup, movies, episodes, fav_movies, fav_shows, fav_collections) = primary?;
+
+    let in_prog_movies = typed_movies.map(|env| typed_widgets(client, env, "movie"));
+    let in_prog_eps = typed_episodes.map(|env| typed_widgets(client, env, "episode"));
 
     let cw = merge_continue_watching(client, resume.items, nextup.items.clone());
     let nextup_items = to_widgets(client, nextup.items);
@@ -259,94 +293,130 @@ async fn refresh_widgets(
     let mut fav_all = fav_movies.clone();
     fav_all.extend(fav_shows.iter().cloned());
 
-    let mut random_all = random_movies.clone();
-    random_all.extend(random_shows.iter().cloned());
-
     let mut recent_all = movies.clone();
     recent_all.extend(episodes.iter().cloned());
     recent_all.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts));
     recent_all.truncate(20);
 
-    let mut map = state.widgets.write().await;
-    map.insert("continue_watching".into(), serde_json::to_value(&cw)?);
-    map.insert(
-        "in_progress_movies".into(),
-        serde_json::to_value(&in_prog_movies)?,
-    );
-    map.insert(
-        "in_progress_episodes".into(),
-        serde_json::to_value(&in_prog_eps)?,
-    );
-    map.insert("next_up".into(), serde_json::to_value(&nextup_items)?);
-    map.insert(
-        "recently_added_movies".into(),
-        serde_json::to_value(&movies)?,
-    );
-    map.insert(
-        "recently_added_episodes".into(),
-        serde_json::to_value(&episodes)?,
-    );
-    map.insert(
-        "favorites_movies".into(),
-        serde_json::to_value(&fav_movies)?,
-    );
-    map.insert("favorites_shows".into(), serde_json::to_value(&fav_shows)?);
-    map.insert("favorites_all".into(), serde_json::to_value(&fav_all)?);
-    map.insert(
-        "favorite_collections".into(),
-        serde_json::to_value(&fav_collections)?,
-    );
-    if let Some(collections) = &collections {
-        map.insert("collections".into(), serde_json::to_value(collections)?);
-    }
-    if let Some(people) = &people {
-        map.insert("cast".into(), serde_json::to_value(people)?);
+    // Publish primary results first; all network waits are finished by now.
+    {
+        let mut map = state.widgets.write().await;
+        if state.publish_stop_snapshot(stop_seq) {
+            let cw_value = serde_json::to_value(&cw)?;
+            map.insert("continue_watching".into(), cw_value.clone());
+            map.insert("resume".into(), cw_value);
+            let nextup_value = serde_json::to_value(&nextup_items)?;
+            map.insert("next_up".into(), nextup_value.clone());
+            map.insert("tv_next_up".into(), nextup_value);
+            if let Some(items) = &in_prog_movies {
+                let value = serde_json::to_value(items)?;
+                map.insert("in_progress_movies".into(), value.clone());
+                map.insert("movies_in_progress".into(), value);
+            }
+            if let Some(items) = &in_prog_eps {
+                let value = serde_json::to_value(items)?;
+                map.insert("in_progress_episodes".into(), value.clone());
+                map.insert("tv_in_progress".into(), value);
+            }
+        }
+        map.insert(
+            "recently_added_movies".into(),
+            serde_json::to_value(&movies)?,
+        );
+        map.insert(
+            "recently_added_episodes".into(),
+            serde_json::to_value(&episodes)?,
+        );
+        map.insert("recent_movies".into(), serde_json::to_value(&movies)?);
+        map.insert("recent_episodes".into(), serde_json::to_value(&episodes)?);
+        map.insert(
+            "favorites_movies".into(),
+            serde_json::to_value(&fav_movies)?,
+        );
+        map.insert("favorites_shows".into(), serde_json::to_value(&fav_shows)?);
+        map.insert("favorites_all".into(), serde_json::to_value(&fav_all)?);
+        map.insert("favorites".into(), serde_json::to_value(&fav_all)?);
+        map.insert(
+            "favorite_collections".into(),
+            serde_json::to_value(&fav_collections)?,
+        );
+        map.insert("recent_all".into(), serde_json::to_value(&recent_all)?);
     }
 
-    // Aliases matching JellyCon / Arctic widget names.
-    map.insert("recent_movies".into(), serde_json::to_value(&movies)?);
-    map.insert("recent_episodes".into(), serde_json::to_value(&episodes)?);
-    map.insert(
-        "movies_in_progress".into(),
-        serde_json::to_value(&in_prog_movies)?,
-    );
-    map.insert("tv_in_progress".into(), serde_json::to_value(&in_prog_eps)?);
-    map.insert("tv_next_up".into(), serde_json::to_value(&nextup_items)?);
-    map.insert("favorites".into(), serde_json::to_value(&fav_all)?);
-    map.insert("resume".into(), serde_json::to_value(&cw)?);
+    let mut result = Ok(());
+    let (random_movies, random_shows, unplayed) = auxiliary;
+    {
+        let mut map = state.widgets.write().await;
+        let mut random_all = Vec::new();
+        let mut random_ok = true;
+        match random_movies {
+            Ok(items) => {
+                map.insert("random_movies".into(), serde_json::to_value(&items)?);
+                map.insert(
+                    "movie_recommendations".into(),
+                    serde_json::to_value(&items)?,
+                );
+                random_all.extend(items);
+            }
+            Err(e) => {
+                random_ok = false;
+                result = Err(e);
+            }
+        }
+        match random_shows {
+            Ok(items) => {
+                map.insert("random_tvshows".into(), serde_json::to_value(&items)?);
+                random_all.extend(items);
+            }
+            Err(e) => {
+                random_ok = false;
+                result = Err(e);
+            }
+        }
+        if random_ok {
+            map.insert("random_all".into(), serde_json::to_value(&random_all)?);
+        }
+        match unplayed {
+            Ok(items) => {
+                map.insert("unplayed_movies".into(), serde_json::to_value(&items)?);
+            }
+            Err(e) => result = Err(e),
+        }
+    }
 
-    map.insert(
-        "random_movies".into(),
-        serde_json::to_value(&random_movies)?,
-    );
-    map.insert(
-        "random_tvshows".into(),
-        serde_json::to_value(&random_shows)?,
-    );
-    map.insert("random_all".into(), serde_json::to_value(&random_all)?);
-    map.insert("recent_all".into(), serde_json::to_value(&recent_all)?);
-    // Recommendations reuse the random movie list instead of fetching it twice.
-    map.insert(
-        "movie_recommendations".into(),
-        serde_json::to_value(&random_movies)?,
-    );
-    map.insert("unplayed_movies".into(), serde_json::to_value(&unplayed)?);
+    let collections_len = match &library {
+        Some(Ok((collections, _))) => collections.len(),
+        _ => 0,
+    };
+    match library {
+        Some(Ok((collections, people))) => {
+            {
+                let mut map = state.widgets.write().await;
+                map.insert("collections".into(), serde_json::to_value(&collections)?);
+                map.insert("cast".into(), serde_json::to_value(&people)?);
+            }
+            // Acknowledge the library generation only after its rebuild published.
+            state.ack_library_changed(library_gen);
+        }
+        Some(Err(e)) => result = Err(e),
+        None => {}
+    }
 
     info!(
         ?scope,
         "widgets refreshed cw={} in_prog_m={} in_prog_e={} nextup={} movies={} episodes={} fav_m={} fav_s={} coll={} fav_coll={}",
         cw.len(),
-        in_prog_movies.len(),
-        in_prog_eps.len(),
+        in_prog_movies.as_ref().map_or(0, Vec::len),
+        in_prog_eps.as_ref().map_or(0, Vec::len),
         nextup_items.len(),
         movies.len(),
         episodes.len(),
         fav_movies.len(),
         fav_shows.len(),
-        collections.as_ref().map_or(0, Vec::len),
+        collections_len,
         fav_collections.len()
     );
-    Ok(())
+    result
 }
 
 fn to_widgets(client: &JellyfinClient, items: Vec<JellyfinItem>) -> Vec<KodiWidgetItem> {
@@ -395,15 +465,6 @@ fn merge_continue_watching(
     merged.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts));
     merged.truncate(20);
     merged
-}
-
-async fn refresh_resume_typed(
-    client: &JellyfinClient,
-    include: &str,
-    media_type: &str,
-) -> Result<Vec<KodiWidgetItem>> {
-    let env = client.resume_typed(include, 20, WIDGET_FIELDS).await?;
-    Ok(typed_widgets(client, env, media_type))
 }
 
 async fn refresh_latest(
@@ -956,14 +1017,21 @@ mod tests {
     }
 
     fn spawn_mock() -> MockJellyfin {
+        spawn_mock_failing(None)
+    }
+
+    /// `fail` makes every request whose path contains the needle return 503.
+    fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let server_paths = Arc::clone(&paths);
+        let fail = fail.map(str::to_string);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut socket) = stream else { break };
                 let paths = Arc::clone(&server_paths);
+                let fail = fail.clone();
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 2048];
@@ -983,9 +1051,17 @@ mod tests {
                     if let Some(path) = line.split_whitespace().nth(1) {
                         paths.lock().unwrap().push(path.to_string());
                     }
-                    let body = mock_response(&line);
+                    let failed = fail.as_deref().is_some_and(|needle| line.contains(needle));
+                    let (status, body) = if failed {
+                        (
+                            "503 Service Unavailable",
+                            "{\"error\":\"mock failure\"}".to_string(),
+                        )
+                    } else {
+                        ("200 OK", mock_response(&line))
+                    };
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
                         body
                     );
@@ -1186,10 +1262,10 @@ mod tests {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
         // Simulate another task already running a UserData refresh.
-        assert_eq!(
-            state.begin_widget_refresh(WidgetScope::UserData).await,
-            Some(WidgetScope::UserData)
-        );
+        let mut leader = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("leader");
 
         request_widget_refresh(&client, &state, WidgetScope::Full).await;
 
@@ -1197,8 +1273,112 @@ mod tests {
             mock.paths().is_empty(),
             "a queued request must not touch the network"
         );
-        assert_eq!(state.next_widget_refresh().await, Some(WidgetScope::Full));
-        assert_eq!(state.next_widget_refresh().await, None);
+        assert_eq!(leader.advance(), Some(WidgetScope::Full));
+        assert_eq!(leader.advance(), None);
+    }
+
+    #[tokio::test]
+    async fn refresh_widgets_now_returns_after_its_covering_run() {
+        let mock = spawn_mock();
+        let (client, state) = client_and_state(&mock);
+
+        // Hold leadership and queue Full work so `now` must wait and absorb it.
+        let leader = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("leader");
+        assert!(
+            state
+                .begin_widget_refresh(WidgetScope::Full)
+                .await
+                .is_none()
+        );
+
+        let now_client = client.clone();
+        let now_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!task.is_finished(), "now must wait for the leader");
+
+        drop(leader);
+        task.await.unwrap().unwrap();
+
+        // The covering run executes exactly once; the absorbed Full request is
+        // not replayed synchronously. Count only the generic resume query.
+        let resume_calls = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/UserItems/Resume") && !p.contains("IncludeItemTypes="))
+            .count();
+        assert_eq!(resume_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn fast_path_publishes_generic_widgets_when_typed_resume_fails() {
+        let mock = spawn_mock_failing(Some("IncludeItemTypes=Episode"));
+        let (client, state) = client_and_state(&mock);
+
+        refresh_stop_critical(&client, &state, Some("Episode"))
+            .await
+            .expect("typed failure is tolerated");
+
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("continue_watching"));
+        assert!(map.contains_key("next_up"));
+        assert!(!map.contains_key("in_progress_episodes"));
+        assert!(!map.contains_key("tv_in_progress"));
+    }
+
+    #[tokio::test]
+    async fn full_refresh_publishes_primary_widgets_when_random_fails() {
+        let mock = spawn_mock_failing(Some("SortBy=Random"));
+        let (client, state) = client_and_state(&mock);
+
+        let result = refresh_widgets(&client, &state, WidgetScope::UserData).await;
+
+        assert!(result.is_err(), "auxiliary failure is reported");
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"));
+        assert!(map.contains_key("favorites_movies"));
+        assert!(!map.contains_key("random_movies"));
+        assert!(!map.contains_key("random_all"));
+        assert!(map.contains_key("unplayed_movies"));
+    }
+
+    #[tokio::test]
+    async fn failed_full_refresh_keeps_library_change_pending() {
+        let mock = spawn_mock_failing(Some("Limit=200"));
+        let (client, state) = client_and_state(&mock);
+        state.mark_library_changed();
+
+        let result = refresh_widgets(&client, &state, WidgetScope::Full).await;
+
+        assert!(result.is_err());
+        assert!(
+            state.has_library_changed(),
+            "a failed Full rebuild must not acknowledge the event"
+        );
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"), "primary widgets still publish");
+        assert!(!map.contains_key("collections"));
+    }
+
+    #[tokio::test]
+    async fn successful_full_refresh_acknowledges_library_change() {
+        let mock = spawn_mock();
+        let (client, state) = client_and_state(&mock);
+        state.mark_library_changed();
+
+        refresh_widgets(&client, &state, WidgetScope::Full)
+            .await
+            .unwrap();
+
+        assert!(!state.has_library_changed());
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("collections"));
+        assert!(map.contains_key("cast"));
     }
 
     #[tokio::test]

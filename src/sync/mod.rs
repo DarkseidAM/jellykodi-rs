@@ -96,11 +96,23 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             warn!("startup sibling_map backfill failed: {e}");
         }
         let started = Utc::now();
-        if let Err(e) = delta_sync(&client, &cfg, &state, &last_delta).await {
-            warn!("startup delta sync failed: {e}");
-        } else {
-            last_delta = delta_checkpoint_at(started);
-            let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+        match delta_sync(&client, &cfg, &state, &last_delta).await {
+            Ok(structural) => {
+                last_delta = delta_checkpoint_at(started);
+                let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
+                // Catch-up can apply removals/changes after the initial Full
+                // rebuild; rebuild widgets when it touched the library.
+                let library_changed = state.has_library_changed();
+                if structural || library_changed {
+                    widgets::request_widget_refresh(
+                        &client,
+                        &state,
+                        delta_refresh_scope(structural, library_changed),
+                    )
+                    .await;
+                }
+            }
+            Err(e) => warn!("startup delta sync failed: {e}"),
         }
     }
     // interval_at panics on a zero period; clamp so a misconfigured 0 cannot kill the task.
@@ -156,11 +168,17 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     Ok(structural) => {
                         last_delta = delta_checkpoint_at(started);
                         let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                        delta_refresh_scope(structural, state.take_library_changed())
+                        delta_refresh_scope(structural, state.has_library_changed())
                     }
                     Err(e) => {
                         warn!("delta sync failed: {e}");
-                        WidgetScope::UserData
+                        // KodiSync can fail while widget endpoints are healthy;
+                        // an outstanding library change still needs a Full rebuild.
+                        if state.has_library_changed() {
+                            WidgetScope::Full
+                        } else {
+                            WidgetScope::UserData
+                        }
                     }
                 };
                 widgets::request_widget_refresh(&client, &state, scope).await;
@@ -177,13 +195,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     Ok(_) => {
                         last_delta = delta_checkpoint_at(started);
                         let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
-                        // The periodic poll is the catch-up Full refresh.
-                        state.take_library_changed();
                         WidgetScope::Full
                     }
                     Err(e) => {
                         warn!("kodisync poll failed: {e}");
-                        WidgetScope::UserData
+                        // The periodic poll is the catch-up Full refresh even
+                        // when KodiSync itself is unavailable.
+                        WidgetScope::Full
                     }
                 };
                 widgets::request_widget_refresh(&client, &state, scope).await;
@@ -799,11 +817,11 @@ async fn delta_sync(
                 "kodisync delta items={} added={added} updated={updated} removed={removed}",
                 items.len()
             );
-            let structural = added > 0 || removed > 0;
+            let mut structural = added > 0 || removed > 0;
             if !items.is_empty() {
                 let applied = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
-                applied?;
+                structural |= applied?;
             }
             Ok(structural)
         }
@@ -874,10 +892,11 @@ async fn apply_kodisync(
     cfg: &Config,
     state: &Arc<AppState>,
     items: &[crate::jellyfin::types::KodiSyncQueueItem],
-) -> Result<()> {
+) -> Result<bool> {
     let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
     let map_path = cfg.map_db_path.clone();
     let batch_epoch = state.userdata_epoch();
+    let mut structural = false;
     let mut to_insert = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
     let mut queued_ids = std::collections::HashSet::new();
@@ -897,6 +916,7 @@ async fn apply_kodisync(
                 tokio::task::spawn_blocking(move || delete_mapped(&videos, &map_path, &id))
                     .await
                     .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                structural = true;
             }
             _ => {
                 let ud_epoch = state.userdata_epoch();
@@ -911,6 +931,7 @@ async fn apply_kodisync(
                         })
                         .await
                         .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                        structural = true;
                         continue;
                     }
                     Err(e) => {
@@ -1029,6 +1050,7 @@ async fn apply_kodisync(
                                         .map_err(
                                             |e| JellyError::Other(format!("delete join: {e}")),
                                         )??;
+                                        structural = true;
                                         sib_gone = true;
                                     }
                                     Err(e) => {
@@ -1105,8 +1127,9 @@ async fn apply_kodisync(
             batch_epoch,
         )
         .await?;
+        structural = true;
     }
-    Ok(())
+    Ok(structural)
 }
 
 async fn insert_live_items_guarded(
@@ -1563,7 +1586,9 @@ mod tests {
     fn live_db_filename_accepts_only_numeric_myvideos() {
         assert!(is_live_myvideos_filename("MyVideos149.db"));
         assert!(is_live_myvideos_filename("MyVideos150.db"));
-        assert!(!is_live_myvideos_filename("MyVideos149_jellykodi_staging.db"));
+        assert!(!is_live_myvideos_filename(
+            "MyVideos149_jellykodi_staging.db"
+        ));
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
@@ -2081,9 +2106,13 @@ mod tests {
             item_type: Some("Episode".into()),
             change_type: Some("Updated".into()),
         }];
-        apply_kodisync(&client, &cfg, &state, &delta_items)
+        let structural = apply_kodisync(&client, &cfg, &state, &delta_items)
             .await
             .unwrap();
+        assert!(
+            !structural,
+            "a userdata-only update must stay in UserData scope"
+        );
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_after_delta: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
