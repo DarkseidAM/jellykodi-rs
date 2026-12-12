@@ -68,6 +68,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
         *state.last_error.write().await = Some(e.to_string());
+        // A cold cache on a slow server can exceed the interactive 25s budget.
+        // Keep rebuilding in the background without blocking sync startup.
+        let client = client.clone();
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+        });
     }
 
     let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
