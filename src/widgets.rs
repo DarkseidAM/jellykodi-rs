@@ -98,6 +98,14 @@ pub async fn request_widget_refresh(
     }
 }
 
+/// Upper bound for a manual refresh waiting on a covering run. Kodi's widget
+/// IPC timeout is 25s; stay below it so the daemon returns an error instead of
+/// letting the socket time out. Shortened in tests.
+#[cfg(not(test))]
+const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(test)]
+const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Rebuild widgets now, waiting for a run that covers this request. The caller
 /// receives that run's outcome; anything queued afterwards is drained in the
 /// background so a manual/startup caller is not held for unrelated reruns.
@@ -106,7 +114,19 @@ pub async fn refresh_widgets_now(
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    match state.begin_widget_refresh_wait(scope).await {
+    // A run that started before this request cannot prove freshness, so the
+    // coordinator queues a new covering run. Bound the wait below Kodi's socket
+    // timeout for the manual refresh command.
+    let wait = state.begin_widget_refresh_wait(scope);
+    let start = match tokio::time::timeout(WIDGET_NOW_TIMEOUT, wait).await {
+        Ok(start) => start,
+        Err(_) => {
+            return Err(JellyError::Other(
+                "widget refresh timed out waiting for a covering run".into(),
+            ));
+        }
+    };
+    match start {
         WidgetRefreshWait::Leader(leader) => {
             let result = refresh_widgets(client, state, leader.scope()).await;
             let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
@@ -1423,9 +1443,37 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!task.is_finished());
 
-        // The running Full scope covers the waiter even though it started first.
+        // The in-flight Full run started before registration, so it cannot
+        // satisfy the request; a new Full run is queued.
+        assert_eq!(
+            leader.complete(Err("first".into())),
+            Some(WidgetScope::Full)
+        );
+        assert!(
+            !task.is_finished(),
+            "an earlier run must not satisfy the request"
+        );
         assert_eq!(leader.complete(Err("boom".into())), None);
         assert!(task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_widgets_now_times_out_without_a_covering_run() {
+        let mock = spawn_mock();
+        let (client, state) = client_and_state(&mock);
+        // Hold leadership so the manual request never receives a run.
+        let _leader = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("leader");
+
+        let now_client = client.clone();
+        let now_state = Arc::clone(&state);
+        let result = refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await;
+
+        let error = result.expect_err("timed out").to_string();
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+        assert!(mock.paths().is_empty(), "no fetch starts without a run");
     }
 
     #[tokio::test]
