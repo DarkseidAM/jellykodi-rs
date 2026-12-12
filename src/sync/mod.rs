@@ -54,6 +54,16 @@ fn distinct_map_item_count(rows: &[schema::MapEntry]) -> u64 {
     ids.len() as u64
 }
 
+/// Removes a partial staging DB on any exit path, including cancellation and a future
+/// dropped during shutdown. Only the staging file is touched; the live DB is untouched.
+struct StagingCleanup<'a>(&'a std::path::Path);
+
+impl Drop for StagingCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_all_widgets(&client, &state).await {
         warn!("initial widget refresh failed: {e}");
@@ -209,6 +219,8 @@ async fn full_sync_inner(
     let staging = cfg
         .staging_dir
         .join(format!("{target_stem}_jellykodi_staging.db"));
+    // Declared before `conn` so the connection closes before the file is removed on exit.
+    let _staging_cleanup = StagingCleanup(&staging);
     let _ = std::fs::remove_file(&staging);
     let conn = open_fresh_db(&staging)?;
     let cache = FkCache::init(&conn)?;
@@ -1534,6 +1546,18 @@ mod tests {
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
+    }
+
+    #[test]
+    fn staging_cleanup_removes_partial_file_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("MyVideos150_jellykodi_staging.db");
+        std::fs::write(&staging, b"partial").unwrap();
+        {
+            let _guard = StagingCleanup(&staging);
+            assert!(staging.exists());
+        }
+        assert!(!staging.exists());
     }
 
     #[test]
