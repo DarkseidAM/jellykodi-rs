@@ -1,7 +1,7 @@
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::{AppState, StopWidgetGroup, WidgetRefreshWait, WidgetScope};
+use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetRefreshWait, WidgetScope};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -150,6 +150,7 @@ pub async fn refresh_stop_critical(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     item_type: Option<&str>,
+    external_guard: Option<StopRefreshGuard>,
 ) -> Result<()> {
     let typed = match item_type {
         Some("Episode") => Some(("Episode", "episode")),
@@ -158,7 +159,12 @@ pub async fn refresh_stop_critical(
     };
     let started = std::time::Instant::now();
     let stop_seq = state.next_widget_snapshot();
-    let stop_guard = state.begin_stop_refresh();
+    // The IPC handler registers before replying; direct callers register here.
+    let local_guard = if external_guard.is_none() {
+        Some(AppState::begin_stop_refresh(state))
+    } else {
+        None
+    };
 
     // Typed resume runs concurrently but must not delay generic publication.
     let mut typed_task = typed.map(|(include, media_type)| {
@@ -198,7 +204,8 @@ pub async fn refresh_stop_critical(
             map.insert("tv_next_up".into(), nextup_value);
         }
     }
-    drop(stop_guard);
+    drop(local_guard);
+    drop(external_guard);
 
     let typed_items = match typed_task {
         Some(task) => match task.await {
@@ -922,7 +929,7 @@ pub async fn widget_payload(state: &Arc<AppState>, name: &str) -> Value {
     // Let that read wait for the publication (bounded) instead of serving the
     // previous episode.
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
         state.wait_for_stop_refresh(),
     )
     .await;
@@ -1419,7 +1426,7 @@ mod tests {
         let mock = spawn_mock_failing(Some("IncludeItemTypes=Episode"));
         let (client, state) = client_and_state(&mock);
 
-        refresh_stop_critical(&client, &state, Some("Episode"))
+        refresh_stop_critical(&client, &state, Some("Episode"), None)
             .await
             .expect("typed failure is tolerated");
 
@@ -1454,7 +1461,7 @@ mod tests {
         let c = client.clone();
         let s = Arc::clone(&state);
         let task =
-            tokio::spawn(async move { refresh_stop_critical(&c, &s, Some("Episode")).await });
+            tokio::spawn(async move { refresh_stop_critical(&c, &s, Some("Episode"), None).await });
 
         let mut published = false;
         for _ in 0..100 {
@@ -1484,6 +1491,35 @@ mod tests {
                 .await
                 .contains_key("in_progress_episodes")
         );
+    }
+
+    #[tokio::test]
+    async fn widget_read_waits_for_publication_registered_before_the_stop() {
+        let mock = spawn_mock_with(None, Some(("IncludeItemTypes=Episode", 600)));
+        let (client, state) = client_and_state(&mock);
+
+        // The IPC handler registers before replying, so the first read after the
+        // reply must wait instead of returning the previous episode.
+        let guard = AppState::begin_stop_refresh(&state);
+        let read_state = Arc::clone(&state);
+        let read = tokio::spawn(async move { widget_payload(&read_state, "next_up").await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!read.is_finished(), "read waits for the fast path");
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let stop = tokio::spawn(async move {
+            refresh_stop_critical(&c, &s, Some("Episode"), Some(guard)).await
+        });
+
+        // Generic publication releases the read before typed resume finishes.
+        let value = tokio::time::timeout(std::time::Duration::from_millis(800), read)
+            .await
+            .expect("read completed after publication")
+            .unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 1);
+        assert!(!stop.is_finished(), "typed request is still delayed");
+        stop.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -1597,7 +1633,7 @@ mod tests {
             map.insert("cast".into(), json!([{"title": "cached-cast"}]));
         }
 
-        refresh_stop_critical(&client, &state, Some("Episode"))
+        refresh_stop_critical(&client, &state, Some("Episode"), None)
             .await
             .unwrap();
 
@@ -1637,7 +1673,7 @@ mod tests {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
 
-        refresh_stop_critical(&client, &state, Some("Movie"))
+        refresh_stop_critical(&client, &state, Some("Movie"), None)
             .await
             .unwrap();
 
@@ -1653,7 +1689,9 @@ mod tests {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
 
-        refresh_stop_critical(&client, &state, None).await.unwrap();
+        refresh_stop_critical(&client, &state, None, None)
+            .await
+            .unwrap();
 
         let map = state.widgets.read().await;
         assert!(map.contains_key("continue_watching"));

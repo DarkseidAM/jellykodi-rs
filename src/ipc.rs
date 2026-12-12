@@ -209,6 +209,9 @@ pub(crate) async fn handle_event(
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
+                // Register before returning the EVENT reply: a widget re-read
+                // triggered by that reply then waits for the fast-path publish.
+                let stop_guard = crate::state::AppState::begin_stop_refresh(state);
                 let gate = s.stop_gate(&iid).await;
                 tokio::spawn(async move {
                     let _stop = gate.lock().await;
@@ -243,12 +246,19 @@ pub(crate) async fn handle_event(
                         let fs = Arc::clone(&s);
                         let log_id = iid.clone();
                         let _fast = tokio::spawn(async move {
-                            if let Err(e) =
-                                widgets::refresh_stop_critical(&fc, &fs, item_type.as_deref()).await
+                            if let Err(e) = widgets::refresh_stop_critical(
+                                &fc,
+                                &fs,
+                                item_type.as_deref(),
+                                Some(stop_guard),
+                            )
+                            .await
                             {
                                 warn!("widget fast-path failed for {log_id}: {e}");
                             }
                         });
+                    } else {
+                        drop(stop_guard);
                     }
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {

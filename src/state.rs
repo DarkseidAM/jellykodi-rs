@@ -172,11 +172,13 @@ pub enum StopWidgetGroup {
 }
 
 /// Keeps `WIDGET` reads blocked until an in-flight stop fast path publishes.
-pub struct StopRefreshGuard<'a> {
-    state: &'a AppState,
+/// Registered by the IPC handler before it replies, then handed to the fast
+/// path task so it can be released as soon as the generic keys are published.
+pub struct StopRefreshGuard {
+    state: Arc<AppState>,
 }
 
-impl Drop for StopRefreshGuard<'_> {
+impl Drop for StopRefreshGuard {
     fn drop(&mut self) {
         if self
             .state
@@ -638,10 +640,13 @@ impl AppState {
     }
 
     /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
-    /// publication instead of racing it.
-    pub fn begin_stop_refresh(&self) -> StopRefreshGuard<'_> {
-        self.stop_refresh_in_flight.fetch_add(1, Ordering::SeqCst);
-        StopRefreshGuard { state: self }
+    /// publication instead of racing it. Call this before replying to the stop
+    /// event; the returned guard owns the state so it can move into the task.
+    pub fn begin_stop_refresh(state: &Arc<Self>) -> StopRefreshGuard {
+        state.stop_refresh_in_flight.fetch_add(1, Ordering::SeqCst);
+        StopRefreshGuard {
+            state: Arc::clone(state),
+        }
     }
 
     pub async fn wait_for_stop_refresh(&self) {
@@ -958,7 +963,7 @@ mod tests {
     #[tokio::test]
     async fn widget_reads_wait_for_an_in_flight_stop_refresh() {
         let state = AppState::new();
-        let guard = state.begin_stop_refresh();
+        let guard = AppState::begin_stop_refresh(&state);
 
         let waiter_state = Arc::clone(&state);
         let task = tokio::spawn(async move { waiter_state.wait_for_stop_refresh().await });
