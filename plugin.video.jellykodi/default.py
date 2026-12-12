@@ -649,7 +649,9 @@ def run_search(query: str = "") -> None:
 
 def _notify_action(command: str, ok_text: str) -> None:
     try:
-        ipc_call(command, timeout=30.0, wait_daemon=5.0)
+        resp = ipc_call(command, timeout=30.0, wait_daemon=5.0)
+        if isinstance(resp, dict) and resp.get("error"):
+            raise RuntimeError(str(resp["error"]))
         xbmcgui.Dialog().notification("JellyKodi", ok_text, xbmcgui.NOTIFICATION_INFO, 3000)
     except Exception as exc:
         try:

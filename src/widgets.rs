@@ -1,7 +1,7 @@
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetRefreshWait, WidgetScope};
+use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetScope};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,78 +87,35 @@ pub async fn request_widget_refresh(
     };
     loop {
         let current = leader.scope();
-        let result = refresh_widgets(client, state, current).await;
-        if let Err(e) = &result {
+        if let Err(e) = refresh_widgets(client, state, current).await {
             tracing::warn!("widget refresh ({current:?}) failed: {e}");
         }
-        let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
-        if leader.complete(outcome).is_none() {
+        if leader.complete().is_none() {
             break;
         }
     }
 }
 
-/// Upper bound for a manual refresh waiting on a covering run. Kodi's widget
-/// IPC timeout is 25s; stay below it so the daemon returns an error instead of
-/// letting the socket time out. Shortened in tests.
+/// Upper bound for a manual refresh. Kodi's REFRESH_WIDGETS socket timeout is
+/// 30s; stay below it so the daemon returns an error instead of letting the
+/// socket time out. Shortened in tests.
 #[cfg(not(test))]
-const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 #[cfg(test)]
 const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Rebuild widgets now, waiting for a run that covers this request. The caller
-/// receives that run's outcome; anything queued afterwards is drained in the
-/// background so a manual/startup caller is not held for unrelated reruns.
+/// Rebuild widgets now. Manual and startup callers run their own pass instead of
+/// waiting behind a background refresh, so two slow runs cannot stack past
+/// Kodi's socket timeout. Concurrent publications are ordered by start
+/// snapshot (`publish_widget_seq`), so the later-started pass wins.
 pub async fn refresh_widgets_now(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    // A run that started before this request cannot prove freshness, so the
-    // coordinator queues a new covering run. Bound the wait below Kodi's socket
-    // timeout for the manual refresh command.
-    let wait = state.begin_widget_refresh_wait(scope);
-    let start = match tokio::time::timeout(WIDGET_NOW_TIMEOUT, wait).await {
-        Ok(start) => start,
-        Err(_) => {
-            return Err(JellyError::Other(
-                "widget refresh timed out waiting for a covering run".into(),
-            ));
-        }
-    };
-    match start {
-        WidgetRefreshWait::Leader(leader) => {
-            let result = refresh_widgets(client, state, leader.scope()).await;
-            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
-            let pending = leader.finish(outcome);
-            if pending {
-                let client = client.clone();
-                let state = Arc::clone(state);
-                tokio::spawn(async move {
-                    drain_pending_widget_refreshes(&client, &state).await;
-                });
-            }
-            result
-        }
-        WidgetRefreshWait::Waited(outcome) => outcome.map_err(JellyError::Other),
-    }
-}
-
-/// Drain queued refresh scopes without inventing work. Exits when another
-/// leader is running or nothing is pending.
-async fn drain_pending_widget_refreshes(client: &JellyfinClient, state: &Arc<AppState>) {
-    while let Some(mut leader) = state.begin_widget_refresh_pending().await {
-        loop {
-            let current = leader.scope();
-            let result = refresh_widgets(client, state, current).await;
-            if let Err(e) = &result {
-                tracing::warn!("queued widget refresh ({current:?}) failed: {e}");
-            }
-            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
-            if leader.complete(outcome).is_none() {
-                break;
-            }
-        }
+    match tokio::time::timeout(WIDGET_NOW_TIMEOUT, refresh_widgets(client, state, scope)).await {
+        Ok(result) => result,
+        Err(_) => Err(JellyError::Other("widget refresh timed out".into())),
     }
 }
 
@@ -413,43 +370,48 @@ async fn refresh_widgets(
             map.insert("in_progress_episodes".into(), value.clone());
             map.insert("tv_in_progress".into(), value);
         }
-        map.insert(
-            "recently_added_movies".into(),
-            serde_json::to_value(&movies)?,
-        );
-        map.insert(
-            "recently_added_episodes".into(),
-            serde_json::to_value(&episodes)?,
-        );
-        map.insert("recent_movies".into(), serde_json::to_value(&movies)?);
-        map.insert("recent_episodes".into(), serde_json::to_value(&episodes)?);
-        map.insert(
-            "favorites_movies".into(),
-            serde_json::to_value(&fav_movies)?,
-        );
-        map.insert("favorites_shows".into(), serde_json::to_value(&fav_shows)?);
-        map.insert("favorites_all".into(), serde_json::to_value(&fav_all)?);
-        map.insert("favorites".into(), serde_json::to_value(&fav_all)?);
-        map.insert(
-            "favorite_collections".into(),
-            serde_json::to_value(&fav_collections)?,
-        );
-        map.insert("recent_all".into(), serde_json::to_value(&recent_all)?);
+        if state.publish_widget_seq(stop_seq) {
+            map.insert(
+                "recently_added_movies".into(),
+                serde_json::to_value(&movies)?,
+            );
+            map.insert(
+                "recently_added_episodes".into(),
+                serde_json::to_value(&episodes)?,
+            );
+            map.insert("recent_movies".into(), serde_json::to_value(&movies)?);
+            map.insert("recent_episodes".into(), serde_json::to_value(&episodes)?);
+            map.insert(
+                "favorites_movies".into(),
+                serde_json::to_value(&fav_movies)?,
+            );
+            map.insert("favorites_shows".into(), serde_json::to_value(&fav_shows)?);
+            map.insert("favorites_all".into(), serde_json::to_value(&fav_all)?);
+            map.insert("favorites".into(), serde_json::to_value(&fav_all)?);
+            map.insert(
+                "favorite_collections".into(),
+                serde_json::to_value(&fav_collections)?,
+            );
+            map.insert("recent_all".into(), serde_json::to_value(&recent_all)?);
+        }
     }
 
     let mut result = Ok(());
     let (random_movies, random_shows, unplayed) = auxiliary;
     {
         let mut map = state.widgets.write().await;
+        let publish = state.publish_widget_seq(stop_seq);
         let mut random_all = Vec::new();
         let mut random_ok = true;
         match random_movies {
             Ok(items) => {
-                map.insert("random_movies".into(), serde_json::to_value(&items)?);
-                map.insert(
-                    "movie_recommendations".into(),
-                    serde_json::to_value(&items)?,
-                );
+                if publish {
+                    map.insert("random_movies".into(), serde_json::to_value(&items)?);
+                    map.insert(
+                        "movie_recommendations".into(),
+                        serde_json::to_value(&items)?,
+                    );
+                }
                 random_all.extend(items);
             }
             Err(e) => {
@@ -459,7 +421,9 @@ async fn refresh_widgets(
         }
         match random_shows {
             Ok(items) => {
-                map.insert("random_tvshows".into(), serde_json::to_value(&items)?);
+                if publish {
+                    map.insert("random_tvshows".into(), serde_json::to_value(&items)?);
+                }
                 random_all.extend(items);
             }
             Err(e) => {
@@ -467,12 +431,14 @@ async fn refresh_widgets(
                 result = Err(e);
             }
         }
-        if random_ok {
+        if random_ok && publish {
             map.insert("random_all".into(), serde_json::to_value(&random_all)?);
         }
         match unplayed {
             Ok(items) => {
-                map.insert("unplayed_movies".into(), serde_json::to_value(&items)?);
+                if publish {
+                    map.insert("unplayed_movies".into(), serde_json::to_value(&items)?);
+                }
             }
             Err(e) => result = Err(e),
         }
@@ -481,11 +447,14 @@ async fn refresh_widgets(
     let mut collections_len = 0;
     if let Some((collections, people)) = library {
         let mut map = state.widgets.write().await;
+        let publish = state.publish_widget_seq(stop_seq);
         let mut both_ok = true;
         match &collections {
             Ok(items) => {
                 collections_len = items.len();
-                map.insert("collections".into(), serde_json::to_value(items)?);
+                if publish {
+                    map.insert("collections".into(), serde_json::to_value(items)?);
+                }
             }
             Err(e) => {
                 both_ok = false;
@@ -494,7 +463,9 @@ async fn refresh_widgets(
         }
         match &people {
             Ok(items) => {
-                map.insert("cast".into(), serde_json::to_value(items)?);
+                if publish {
+                    map.insert("cast".into(), serde_json::to_value(items)?);
+                }
             }
             Err(e) => {
                 both_ok = false;
@@ -1393,87 +1364,46 @@ mod tests {
             mock.paths().is_empty(),
             "a queued request must not touch the network"
         );
-        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
-        assert_eq!(leader.complete(Ok(())), None);
+        assert_eq!(leader.complete(), Some(WidgetScope::Full));
+        assert_eq!(leader.complete(), None);
     }
 
     #[tokio::test]
-    async fn refresh_widgets_now_returns_after_a_covering_run() {
+    async fn manual_refresh_runs_without_waiting_for_an_active_run() {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
-
-        let mut leader = state
-            .begin_widget_refresh(WidgetScope::UserData)
-            .await
-            .expect("leader");
-
-        let now_client = client.clone();
-        let now_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!task.is_finished(), "now must register and wait");
-
-        // UserData does not cover Full, so a Full run is queued and resolves it.
-        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
-        assert_eq!(leader.complete(Ok(())), None);
-
-        task.await.unwrap().unwrap();
-        assert!(
-            mock.paths().is_empty(),
-            "the waiting caller does not fetch widgets itself"
-        );
-    }
-
-    #[tokio::test]
-    async fn refresh_widgets_now_receives_a_covering_run_failure() {
-        let mock = spawn_mock();
-        let (client, state) = client_and_state(&mock);
-
-        let mut leader = state
-            .begin_widget_refresh(WidgetScope::Full)
-            .await
-            .expect("leader");
-        let now_client = client.clone();
-        let now_state = Arc::clone(&state);
-        let task = tokio::spawn(async move {
-            refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!task.is_finished());
-
-        // The in-flight Full run started before registration, so it cannot
-        // satisfy the request; a new Full run is queued.
-        assert_eq!(
-            leader.complete(Err("first".into())),
-            Some(WidgetScope::Full)
-        );
-        assert!(
-            !task.is_finished(),
-            "an earlier run must not satisfy the request"
-        );
-        assert_eq!(leader.complete(Err("boom".into())), None);
-        assert!(task.await.unwrap().is_err());
-    }
-
-    #[tokio::test]
-    async fn refresh_widgets_now_times_out_without_a_covering_run() {
-        let mock = spawn_mock();
-        let (client, state) = client_and_state(&mock);
-        // Hold leadership so the manual request never receives a run.
+        // Hold the coordinator so a waiting manual refresh would block forever.
         let _leader = state
             .begin_widget_refresh(WidgetScope::UserData)
             .await
             .expect("leader");
 
-        let now_client = client.clone();
-        let now_state = Arc::clone(&state);
-        let result = refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await;
+        let started = std::time::Instant::now();
+        refresh_widgets_now(&client, &state, WidgetScope::UserData)
+            .await
+            .unwrap();
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "manual refresh must not wait for the background run"
+        );
+        assert!(mock.saw("/UserItems/Resume"));
+    }
+
+    #[tokio::test]
+    async fn refresh_widgets_now_times_out_on_a_slow_server() {
+        let mock = spawn_mock_with(None, Some(("/UserItems/Resume", 2000)));
+        let (client, state) = client_and_state(&mock);
+
+        let started = std::time::Instant::now();
+        let result = refresh_widgets_now(&client, &state, WidgetScope::UserData).await;
 
         let error = result.expect_err("timed out").to_string();
         assert!(error.contains("timed out"), "unexpected error: {error}");
-        assert!(mock.paths().is_empty(), "no fetch starts without a run");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the daemon returns before Kodi's socket timeout"
+        );
     }
 
     #[tokio::test]
