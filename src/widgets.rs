@@ -2,6 +2,8 @@ use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
 use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetScope};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -448,37 +450,50 @@ async fn refresh_widgets(
     }
 
     let mut result = Ok(());
-    let mut typed_movies_len = 0;
-    let mut typed_episodes_len = 0;
+    let mut pending: FuturesUnordered<futures_util::future::BoxFuture<'_, Result<()>>> =
+        FuturesUnordered::new();
 
-    // Typed progress publishes independently per group.
-    if let Ok(Some(env)) = typed_movies.join().await {
-        let items = typed_widgets(client, env, "movie");
-        typed_movies_len = items.len();
-        let mut map = state.widgets.write().await;
-        if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Movie) {
-            let value = serde_json::to_value(&items)?;
-            map.insert("in_progress_movies".into(), value.clone());
-            map.insert("movies_in_progress".into(), value);
+    // Each group publishes as soon as it completes; none waits for another.
+    pending.push(
+        async move {
+            if let Ok(Some(env)) = typed_movies.join().await {
+                let items = typed_widgets(client, env, "movie");
+                let mut map = state.widgets.write().await;
+                if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Movie) {
+                    let value = serde_json::to_value(&items)?;
+                    map.insert("in_progress_movies".into(), value.clone());
+                    map.insert("movies_in_progress".into(), value);
+                }
+            }
+            Ok(())
         }
-    }
-    if let Ok(Some(env)) = typed_episodes.join().await {
-        let items = typed_widgets(client, env, "episode");
-        typed_episodes_len = items.len();
-        let mut map = state.widgets.write().await;
-        if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Episode) {
-            let value = serde_json::to_value(&items)?;
-            map.insert("in_progress_episodes".into(), value.clone());
-            map.insert("tv_in_progress".into(), value);
+        .boxed(),
+    );
+    pending.push(
+        async move {
+            if let Ok(Some(env)) = typed_episodes.join().await {
+                let items = typed_widgets(client, env, "episode");
+                let mut map = state.widgets.write().await;
+                if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Episode) {
+                    let value = serde_json::to_value(&items)?;
+                    map.insert("in_progress_episodes".into(), value.clone());
+                    map.insert("tv_in_progress".into(), value);
+                }
+            }
+            Ok(())
         }
-    }
-
-    // Auxiliary lists publish independently, each under its own watermark.
-    match auxiliary.join().await {
-        Ok((random_movies, random_shows, unplayed)) => {
+        .boxed(),
+    );
+    pending.push(
+        async move {
+            let (random_movies, random_shows, unplayed) = match auxiliary.join().await {
+                Ok(value) => value,
+                Err(e) => return Err(JellyError::Other(format!("widget aux join: {e}"))),
+            };
             let mut map = state.widgets.write().await;
             let mut random_all = Vec::new();
             let mut random_ok = true;
+            let mut first_error = None;
             let mut published_movies = false;
             let mut published_shows = false;
             match random_movies {
@@ -495,7 +510,7 @@ async fn refresh_widgets(
                 }
                 Err(e) => {
                     random_ok = false;
-                    result = Err(e);
+                    first_error = Some(e);
                 }
             }
             match random_shows {
@@ -508,7 +523,7 @@ async fn refresh_widgets(
                 }
                 Err(e) => {
                     random_ok = false;
-                    result = Err(e);
+                    first_error.get_or_insert(e);
                 }
             }
             // `random_all` combines both inputs from this pass only.
@@ -521,28 +536,39 @@ async fn refresh_widgets(
                         map.insert("unplayed_movies".into(), serde_json::to_value(&items)?);
                     }
                 }
-                Err(e) => result = Err(e),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+            match first_error {
+                Some(e) => Err(e),
+                None => Ok(()),
             }
         }
-        Err(e) => result = Err(JellyError::Other(format!("widget aux join: {e}"))),
-    }
-
-    let mut collections_len = 0;
+        .boxed(),
+    );
     if let Some(mut task) = library {
-        match task.join().await {
-            Ok((collections, people)) => {
+        pending.push(
+            async move {
+                let (collections, people) = match task.join().await {
+                    Ok(value) => value,
+                    Err(e) => {
+                        return Err(JellyError::Other(format!("widget library join: {e}")));
+                    }
+                };
                 let mut map = state.widgets.write().await;
                 let mut both_ok = true;
+                let mut first_error = None;
                 match &collections {
                     Ok(items) => {
-                        collections_len = items.len();
                         if state.publish_collections_seq(stop_seq) {
                             map.insert("collections".into(), serde_json::to_value(items)?);
                         }
                     }
                     Err(e) => {
                         both_ok = false;
-                        result = Err(JellyError::Other(format!("collections widget failed: {e}")));
+                        first_error =
+                            Some(JellyError::Other(format!("collections widget failed: {e}")));
                     }
                 }
                 match &people {
@@ -553,7 +579,8 @@ async fn refresh_widgets(
                     }
                     Err(e) => {
                         both_ok = false;
-                        result = Err(JellyError::Other(format!("people widget failed: {e}")));
+                        first_error
+                            .get_or_insert(JellyError::Other(format!("people widget failed: {e}")));
                     }
                 }
                 // Both fetches succeeded, so the cache has coverage for both
@@ -561,23 +588,30 @@ async fn refresh_widgets(
                 if both_ok {
                     state.ack_library_changed(library_gen);
                 }
+                match first_error {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
-            Err(e) => result = Err(JellyError::Other(format!("widget library join: {e}"))),
+            .boxed(),
+        );
+    }
+
+    while let Some(outcome) = pending.next().await {
+        if let Err(e) = outcome {
+            result = Err(e);
         }
     }
 
     info!(
         ?scope,
-        "widgets refreshed cw={} in_prog_m={} in_prog_e={} nextup={} movies={} episodes={} fav_m={} fav_s={} coll={} fav_coll={}",
+        "widgets refreshed cw={} nextup={} movies={} episodes={} fav_m={} fav_s={} fav_coll={}",
         cw.len(),
-        typed_movies_len,
-        typed_episodes_len,
         nextup_items.len(),
         movies.len(),
         episodes.len(),
         fav_movies.len(),
         fav_shows.len(),
-        collections_len,
         fav_collections.len()
     );
     result
@@ -1491,6 +1525,34 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "the daemon returns before Kodi's socket timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn library_publishes_before_a_slow_auxiliary_group() {
+        let mock = spawn_mock_with(None, Some(("IsUnplayed", 600)));
+        let (client, state) = client_and_state(&mock);
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let task = tokio::spawn(async move { refresh_widgets(&c, &s, WidgetScope::Full).await });
+
+        // Library and typed groups complete independently of the slow unplayed
+        // request; their keys must appear while that request is still running.
+        let mut published = false;
+        for _ in 0..100 {
+            if state.widgets.read().await.contains_key("collections") {
+                published = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(published, "library keys publish without waiting for aux");
+        assert!(
+            !task.is_finished(),
+            "the auxiliary request is still delayed"
+        );
+
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
