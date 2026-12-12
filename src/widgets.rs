@@ -7,7 +7,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
@@ -139,7 +138,12 @@ pub async fn refresh_widgets_prime(
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    match tokio::time::timeout(WIDGET_PRIME_TIMEOUT, refresh_widgets(client, state, scope)).await {
+    match tokio::time::timeout(
+        WIDGET_PRIME_TIMEOUT,
+        refresh_widgets_inner(client, state, scope, true),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(JellyError::Other("widget prime timed out".into())),
     }
@@ -360,6 +364,18 @@ fn record_random(
     }
 }
 
+/// Acknowledge only the library generation covered by both cached Full-only
+/// entries. A rejected or older-generation write leaves the change pending.
+fn acknowledge_covered_library_gen(
+    state: &AppState,
+    map: &std::collections::HashMap<String, Value>,
+) {
+    if map.contains_key("collections") && map.contains_key("cast") {
+        let covered = state.collections_generation().min(state.cast_generation());
+        state.ack_library_changed(covered);
+    }
+}
+
 /// Rebuild the widget map. `UserData` covers everything that can change on a
 /// playback/favorite userdata event; `Full` additionally rebuilds the widgets
 /// derived from the library itself (all BoxSets, People), which only change on
@@ -368,6 +384,18 @@ async fn refresh_widgets(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
+) -> Result<()> {
+    refresh_widgets_inner(client, state, scope, false).await
+}
+
+/// `tolerate_auxiliary_failures` lets startup priming succeed once the required
+/// home widgets are published; auxiliary failures are logged and retried by a
+/// later refresh.
+async fn refresh_widgets_inner(
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+    scope: WidgetScope,
+    tolerate_auxiliary_failures: bool,
 ) -> Result<()> {
     let stop_seq = state.next_widget_snapshot();
     let library_gen = state.library_changed_gen();
@@ -577,14 +605,24 @@ async fn refresh_widgets(
                         return Err(JellyError::Other(format!("widget random movies join: {e}")));
                     }
                 };
-                let mut map = state.widgets.write().await;
-                if state.publish_random_movies_seq(stop_seq) {
-                    let value = serde_json::to_value(&items)?;
-                    map.insert("random_movies".into(), value.clone());
-                    map.insert("movie_recommendations".into(), value);
-                    if let Some(all) = record_random(&pass, true, items) {
-                        map.insert("random_all".into(), serde_json::to_value(&all)?);
+                let mut changed = false;
+                {
+                    let mut map = state.widgets.write().await;
+                    if state.publish_random_movies_seq(stop_seq) {
+                        let value = serde_json::to_value(&items)?;
+                        changed |= map.get("random_movies") != Some(&value);
+                        changed |= map.get("movie_recommendations") != Some(&value);
+                        map.insert("random_movies".into(), value.clone());
+                        map.insert("movie_recommendations".into(), value);
+                        if let Some(all) = record_random(&pass, true, items) {
+                            let all_value = serde_json::to_value(&all)?;
+                            changed |= map.get("random_all") != Some(&all_value);
+                            map.insert("random_all".into(), all_value);
+                        }
                     }
+                }
+                if changed {
+                    state.bump_widget_gen();
                 }
                 Ok(())
             }
@@ -601,12 +639,22 @@ async fn refresh_widgets(
                         return Err(JellyError::Other(format!("widget random shows join: {e}")));
                     }
                 };
-                let mut map = state.widgets.write().await;
-                if state.publish_random_shows_seq(stop_seq) {
-                    map.insert("random_tvshows".into(), serde_json::to_value(&items)?);
-                    if let Some(all) = record_random(&pass, false, items) {
-                        map.insert("random_all".into(), serde_json::to_value(&all)?);
+                let mut changed = false;
+                {
+                    let mut map = state.widgets.write().await;
+                    if state.publish_random_shows_seq(stop_seq) {
+                        let value = serde_json::to_value(&items)?;
+                        changed |= map.get("random_tvshows") != Some(&value);
+                        map.insert("random_tvshows".into(), value);
+                        if let Some(all) = record_random(&pass, false, items) {
+                            let all_value = serde_json::to_value(&all)?;
+                            changed |= map.get("random_all") != Some(&all_value);
+                            map.insert("random_all".into(), all_value);
+                        }
                     }
+                }
+                if changed {
+                    state.bump_widget_gen();
                 }
                 Ok(())
             }
@@ -621,22 +669,27 @@ async fn refresh_widgets(
                     return Err(JellyError::Other(format!("widget unplayed join: {e}")));
                 }
             };
-            let mut map = state.widgets.write().await;
-            if state.publish_unplayed_seq(stop_seq) {
-                map.insert("unplayed_movies".into(), serde_json::to_value(&items)?);
+            let mut changed = false;
+            {
+                let mut map = state.widgets.write().await;
+                if state.publish_unplayed_seq(stop_seq) {
+                    let value = serde_json::to_value(&items)?;
+                    changed = map.get("unplayed_movies") != Some(&value);
+                    map.insert("unplayed_movies".into(), value);
+                }
+            }
+            if changed {
+                state.bump_widget_gen();
             }
             Ok(())
         }
         .boxed(),
     );
 
-    // Both Full-only keys publish independently; acknowledge the library
-    // generation only when this pass wrote both, so a rejected write cannot
-    // record coverage that a different pass supplied.
-    const LIBRARY_BOTH_WRITTEN: u8 = 3;
-    let library_written = Arc::new(AtomicU8::new(0));
+    // Both Full-only keys publish independently. A later-started pass cannot
+    // replace a newer library generation, and the library change is
+    // acknowledged only when both cached entries cover it.
     if let Some(mut task) = collections_task {
-        let written = Arc::clone(&library_written);
         pending.push(
             async move {
                 let items = match task.join().await {
@@ -645,12 +698,18 @@ async fn refresh_widgets(
                         return Err(JellyError::Other(format!("widget collections join: {e}")));
                     }
                 };
-                let mut map = state.widgets.write().await;
-                if state.publish_collections_seq(stop_seq) {
-                    map.insert("collections".into(), serde_json::to_value(&items)?);
-                    if (written.fetch_or(1, Ordering::SeqCst) | 1) == LIBRARY_BOTH_WRITTEN {
-                        state.ack_library_changed(library_gen);
+                let mut changed = false;
+                {
+                    let mut map = state.widgets.write().await;
+                    if state.publish_collections_seq(stop_seq, library_gen) {
+                        let value = serde_json::to_value(&items)?;
+                        changed = map.get("collections") != Some(&value);
+                        map.insert("collections".into(), value);
+                        acknowledge_covered_library_gen(state, &map);
                     }
+                }
+                if changed {
+                    state.bump_widget_gen();
                 }
                 Ok(())
             }
@@ -658,7 +717,6 @@ async fn refresh_widgets(
         );
     }
     if let Some(mut task) = cast_task {
-        let written = Arc::clone(&library_written);
         pending.push(
             async move {
                 let items = match task.join().await {
@@ -667,12 +725,18 @@ async fn refresh_widgets(
                         return Err(JellyError::Other(format!("widget people join: {e}")));
                     }
                 };
-                let mut map = state.widgets.write().await;
-                if state.publish_cast_seq(stop_seq) {
-                    map.insert("cast".into(), serde_json::to_value(&items)?);
-                    if (written.fetch_or(2, Ordering::SeqCst) | 2) == LIBRARY_BOTH_WRITTEN {
-                        state.ack_library_changed(library_gen);
+                let mut changed = false;
+                {
+                    let mut map = state.widgets.write().await;
+                    if state.publish_cast_seq(stop_seq, library_gen) {
+                        let value = serde_json::to_value(&items)?;
+                        changed = map.get("cast") != Some(&value);
+                        map.insert("cast".into(), value);
+                        acknowledge_covered_library_gen(state, &map);
                     }
+                }
+                if changed {
+                    state.bump_widget_gen();
                 }
                 Ok(())
             }
@@ -682,7 +746,11 @@ async fn refresh_widgets(
 
     while let Some(outcome) = pending.next().await {
         if let Err(e) = outcome {
-            result = Err(e);
+            if tolerate_auxiliary_failures {
+                tracing::warn!("widget group failed during prime (left unpublished): {e}");
+            } else {
+                result = Err(e);
+            }
         }
     }
 
@@ -1611,6 +1679,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prime_succeeds_once_home_widgets_publish_with_auxiliary_failure() {
+        let mock = spawn_mock_failing(Some("/Persons"));
+        let (client, state) = client_and_state(&mock);
+
+        refresh_widgets_prime(&client, &state, WidgetScope::Full)
+            .await
+            .expect("an auxiliary failure must not fail the prime");
+
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"));
+        assert!(!map.contains_key("cast"));
+    }
+
+    #[tokio::test]
+    async fn prime_fails_when_a_required_home_group_fails() {
+        let mock = spawn_mock_failing(Some("/Shows/NextUp"));
+        let (client, state) = client_and_state(&mock);
+
+        assert!(
+            refresh_widgets_prime(&client, &state, WidgetScope::Full)
+                .await
+                .is_err(),
+            "a required home failure must fail the prime"
+        );
+    }
+
+    #[tokio::test]
     async fn abort_on_drop_cancels_a_pending_join() {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -1735,7 +1830,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn regular_refresh_does_not_signal_rejected_stop_widgets() {
+    async fn regular_refresh_skips_rejected_stop_widgets() {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
         for group in [
@@ -1750,11 +1845,23 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            state.status_snapshot().await.widget_gen,
-            0,
-            "a rejected stop write must not signal Kodi"
-        );
+        let map = state.widgets.read().await;
+        for key in [
+            "continue_watching",
+            "resume",
+            "next_up",
+            "tv_next_up",
+            "in_progress_episodes",
+            "tv_in_progress",
+            "in_progress_movies",
+            "movies_in_progress",
+        ] {
+            assert!(
+                !map.contains_key(key),
+                "a rejected stop write must not publish {key}"
+            );
+        }
+        assert!(map.contains_key("recent_movies"));
     }
 
     #[tokio::test]

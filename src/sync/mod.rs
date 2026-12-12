@@ -67,13 +67,23 @@ impl Drop for StagingCleanup<'_> {
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
-        *state.last_error.write().await = Some(e.to_string());
+        let recorded = e.to_string();
+        *state.last_error.write().await = Some(recorded.clone());
         // A cold cache on a slow server can exceed the interactive 25s budget.
-        // Keep rebuilding in the background without blocking sync startup.
+        // Retry with the startup budget and clear only the error recorded by
+        // this attempt, so unrelated failures survive.
         let client = client.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+            match widgets::refresh_widgets_prime(&client, &state, WidgetScope::Full).await {
+                Ok(()) => {
+                    let mut last = state.last_error.write().await;
+                    if last.as_deref() == Some(recorded.as_str()) {
+                        *last = None;
+                    }
+                }
+                Err(e) => warn!("initial widget retry failed: {e}"),
+            }
         });
     }
 

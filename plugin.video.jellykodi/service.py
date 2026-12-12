@@ -582,6 +582,7 @@ def run_service() -> None:
     seen_full_sync = None
     seen_needs_restart = False
     seen_widget_gen = None
+    force_widget_refresh = True
     next_prime_attempt = 0.0
     _tick = 0
     try:
@@ -665,6 +666,7 @@ def run_service() -> None:
                     start_new_session=True,
                 )
                 pid_registered = False
+                force_widget_refresh = True
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
                 if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
@@ -676,6 +678,7 @@ def run_service() -> None:
                         start_new_session=True,
                     )
                     pid_registered = False
+                    force_widget_refresh = True
                     xbmc.log(
                         f"[jellykodi] restarted missing daemon pid={proc.pid}",
                         xbmc.LOGWARNING,
@@ -739,7 +742,25 @@ def run_service() -> None:
                     # A stop fast path may publish after the first widget read was
                     # served. Refresh once more when its generation advances.
                     cur_widget_gen = int(st.get("widget_gen") or 0)
-                    if seen_widget_gen is None:
+                    if force_widget_refresh:
+                        # A new daemon starts widget_gen at zero, so comparing
+                        # counters cannot prove its cache was read. Force one
+                        # re-read for the first status from each daemon.
+                        try:
+                            xbmc.executebuiltin("Container.Refresh")
+                        except Exception as exc:
+                            xbmc.log(
+                                f"[jellykodi] new-daemon widget refresh failed: {exc}",
+                                xbmc.LOGWARNING,
+                            )
+                        else:
+                            force_widget_refresh = False
+                            seen_widget_gen = cur_widget_gen
+                            xbmc.log(
+                                "[jellykodi] new daemon; refreshed containers",
+                                xbmc.LOGINFO,
+                            )
+                    elif seen_widget_gen is None:
                         seen_widget_gen = cur_widget_gen
                     elif cur_widget_gen != seen_widget_gen:
                         try:

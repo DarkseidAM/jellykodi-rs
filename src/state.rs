@@ -185,6 +185,9 @@ pub struct AppState {
     /// Per-key watermarks for the Full-only library widgets.
     collections_seq: AtomicU64,
     cast_seq: AtomicU64,
+    /// Library generation covered by each cached Full-only widget.
+    collections_gen: AtomicU64,
+    cast_gen: AtomicU64,
     /// Newest refresh sequence that published each stop-shared group.
     stop_generic_seq: AtomicU64,
     stop_movie_seq: AtomicU64,
@@ -232,6 +235,8 @@ impl AppState {
             unplayed_seq: AtomicU64::new(0),
             collections_seq: AtomicU64::new(0),
             cast_seq: AtomicU64::new(0),
+            collections_gen: AtomicU64::new(0),
+            cast_gen: AtomicU64::new(0),
             stop_generic_seq: AtomicU64::new(0),
             stop_movie_seq: AtomicU64::new(0),
             stop_episode_seq: AtomicU64::new(0),
@@ -562,13 +567,47 @@ impl AppState {
 
     /// `collections` and `cast` are Full-only and independently fetched. A
     /// UserData run never touches them, and a failed fetch must not advance
-    /// their watermark.
-    pub fn publish_collections_seq(&self, seq: u64) -> bool {
-        seq >= self.collections_seq.fetch_max(seq, Ordering::SeqCst)
+    /// their watermark. A later-started pass cannot replace cached data with an
+    /// older library generation.
+    pub fn publish_collections_seq(&self, seq: u64, generation: u64) -> bool {
+        self.publish_library_seq(
+            &self.collections_seq,
+            &self.collections_gen,
+            seq,
+            generation,
+        )
     }
 
-    pub fn publish_cast_seq(&self, seq: u64) -> bool {
-        seq >= self.cast_seq.fetch_max(seq, Ordering::SeqCst)
+    pub fn publish_cast_seq(&self, seq: u64, generation: u64) -> bool {
+        self.publish_library_seq(&self.cast_seq, &self.cast_gen, seq, generation)
+    }
+
+    fn publish_library_seq(
+        &self,
+        seq_watermark: &AtomicU64,
+        generation_watermark: &AtomicU64,
+        seq: u64,
+        generation: u64,
+    ) -> bool {
+        if generation < generation_watermark.load(Ordering::SeqCst) {
+            return false;
+        }
+        if seq >= seq_watermark.fetch_max(seq, Ordering::SeqCst) {
+            generation_watermark.fetch_max(generation, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Library generation covered by the cached `collections` entry.
+    pub fn collections_generation(&self) -> u64 {
+        self.collections_gen.load(Ordering::SeqCst)
+    }
+
+    /// Library generation covered by the cached `cast` entry.
+    pub fn cast_generation(&self) -> u64 {
+        self.cast_gen.load(Ordering::SeqCst)
     }
 
     /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
@@ -831,17 +870,41 @@ mod tests {
         assert!(state.publish_random_movies_seq(older));
         assert!(state.publish_random_shows_seq(older));
         assert!(state.publish_unplayed_seq(older));
-        assert!(state.publish_collections_seq(older));
-        assert!(state.publish_cast_seq(older));
+        assert!(state.publish_collections_seq(older, 0));
+        assert!(state.publish_cast_seq(older, 0));
 
         // A newer pass for the same key still supersedes the older result.
         let newer = state.next_widget_snapshot();
         assert!(state.publish_random_movies_seq(newer));
         assert!(!state.publish_random_movies_seq(older));
-        assert!(state.publish_collections_seq(newer));
-        assert!(!state.publish_collections_seq(older));
-        assert!(state.publish_cast_seq(newer));
-        assert!(!state.publish_cast_seq(older));
+        assert!(state.publish_collections_seq(newer, 0));
+        assert!(!state.publish_collections_seq(older, 0));
+        assert!(state.publish_cast_seq(newer, 0));
+        assert!(!state.publish_cast_seq(older, 0));
+    }
+
+    #[test]
+    fn library_writes_with_older_generations_cannot_replace_newer_cached_data() {
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+
+        assert!(state.publish_collections_seq(older, 1));
+        assert_eq!(state.collections_generation(), 1);
+        // A later-started pass that fetched before the library change must not
+        // replace data that already covers the newer generation.
+        assert!(!state.publish_collections_seq(newer, 0));
+        assert_eq!(state.collections_generation(), 1);
+
+        assert!(state.publish_cast_seq(older, 1));
+        assert!(!state.publish_cast_seq(newer, 0));
+        assert_eq!(state.cast_generation(), 1);
+
+        let newest = state.next_widget_snapshot();
+        assert!(state.publish_collections_seq(newest, 2));
+        assert!(state.publish_cast_seq(newest, 2));
+        assert_eq!(state.collections_generation(), 2);
+        assert_eq!(state.cast_generation(), 2);
     }
 
     #[test]
