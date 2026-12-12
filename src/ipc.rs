@@ -6,6 +6,7 @@ use crate::widgets;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
@@ -91,6 +92,7 @@ async fn dispatch(
     }
     if line == "STATUS" {
         let snap = state.status_snapshot().await;
+        let progress = state.sync_progress_snapshot();
         return Ok(json!({
             "online": snap.online,
             "syncing": snap.syncing,
@@ -99,13 +101,23 @@ async fn dispatch(
             "library_items": snap.library_items,
             "library_gen": snap.library_gen,
             "needs_restart": snap.needs_restart,
+            "sync_progress": {
+                "pass": progress.pass,
+                "written": progress.written,
+                "total": progress.total,
+            },
             "server": client.base_url(),
             "jellyfin_api": "12.x",
         }));
     }
     if line == "RESYNC" {
-        state.resync_notify.notify_one();
-        return Ok(json!({"queued": true}));
+        let already_running = state.syncing.load(Ordering::SeqCst);
+        let newly_queued = state.request_resync();
+        return Ok(json!({
+            "queued": true,
+            "already_running": already_running,
+            "already_pending": !newly_queued,
+        }));
     }
     if let Some(rest) = line.strip_prefix("NEXT ") {
         let mut parts = rest.split_whitespace();

@@ -728,9 +728,17 @@ def main() -> None:
         _notify_action(f"FAVORITE {params.get('id', '')}", "Favorite updated")
     elif mode == "resync":
         try:
-            ipc_call("RESYNC", timeout=2.0, wait_daemon=5.0)
+            resp = ipc_call("RESYNC", timeout=2.0, wait_daemon=5.0)
+            if not isinstance(resp, dict):
+                resp = {}
+            if resp.get("already_running"):
+                msg = "Resync already running"
+            elif resp.get("already_pending"):
+                msg = "Resync already queued"
+            else:
+                msg = "Full resync queued"
             xbmcgui.Dialog().notification(
-                "JellyKodi", "Full resync queued", xbmcgui.NOTIFICATION_INFO, 3000
+                "JellyKodi", msg, xbmcgui.NOTIFICATION_INFO, 3000
             )
         except Exception as exc:
             try:
