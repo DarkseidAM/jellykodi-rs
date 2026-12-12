@@ -1,7 +1,7 @@
-use crate::error::Result;
+use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::{AppState, WidgetScope};
+use crate::state::{AppState, StopWidgetGroup, WidgetRefreshWait, WidgetScope};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,35 +87,41 @@ pub async fn request_widget_refresh(
     };
     loop {
         let current = leader.scope();
-        if let Err(e) = refresh_widgets(client, state, current).await {
+        let result = refresh_widgets(client, state, current).await;
+        if let Err(e) = &result {
             tracing::warn!("widget refresh ({current:?}) failed: {e}");
         }
-        if leader.advance().is_none() {
+        let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+        if leader.complete(outcome).is_none() {
             break;
         }
     }
 }
 
-/// Rebuild widgets now, waiting for any in-flight refresh first. Returns the
-/// outcome of the run that covers this request. Any work queued while it ran is
-/// drained in the background so a manual/startup caller is not held for
-/// unrelated reruns.
+/// Rebuild widgets now, waiting for a run that covers this request. The caller
+/// receives that run's outcome; anything queued afterwards is drained in the
+/// background so a manual/startup caller is not held for unrelated reruns.
 pub async fn refresh_widgets_now(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    let leader = state.begin_widget_refresh_wait(scope).await;
-    let result = refresh_widgets(client, state, leader.scope()).await;
-    drop(leader);
-    if state.has_pending_widget_refresh() {
-        let client = client.clone();
-        let state = Arc::clone(state);
-        tokio::spawn(async move {
-            drain_pending_widget_refreshes(&client, &state).await;
-        });
+    match state.begin_widget_refresh_wait(scope).await {
+        WidgetRefreshWait::Leader(leader) => {
+            let result = refresh_widgets(client, state, leader.scope()).await;
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            let pending = leader.finish(outcome);
+            if pending {
+                let client = client.clone();
+                let state = Arc::clone(state);
+                tokio::spawn(async move {
+                    drain_pending_widget_refreshes(&client, &state).await;
+                });
+            }
+            result
+        }
+        WidgetRefreshWait::Waited(outcome) => outcome.map_err(JellyError::Other),
     }
-    result
 }
 
 /// Drain queued refresh scopes without inventing work. Exits when another
@@ -124,10 +130,12 @@ async fn drain_pending_widget_refreshes(client: &JellyfinClient, state: &Arc<App
     while let Some(mut leader) = state.begin_widget_refresh_pending().await {
         loop {
             let current = leader.scope();
-            if let Err(e) = refresh_widgets(client, state, current).await {
+            let result = refresh_widgets(client, state, current).await;
+            if let Err(e) = &result {
                 tracing::warn!("queued widget refresh ({current:?}) failed: {e}");
             }
-            if leader.advance().is_none() {
+            let outcome = result.as_ref().map(|_| ()).map_err(ToString::to_string);
+            if leader.complete(outcome).is_none() {
                 break;
             }
         }
@@ -150,43 +158,65 @@ pub async fn refresh_stop_critical(
     };
     let started = std::time::Instant::now();
     let stop_seq = state.next_widget_snapshot();
+    let stop_guard = state.begin_stop_refresh();
 
-    // Generic widgets are the user-visible fix; a failing typed resume must not
-    // block them or clobber the previous typed entries.
-    let (generic, typed_env) = tokio::join!(
-        async {
-            tokio::try_join!(
-                client.resume(20, WIDGET_FIELDS),
-                client.next_up(20, WIDGET_FIELDS),
+    // Typed resume runs concurrently but must not delay generic publication.
+    let mut typed_task = typed.map(|(include, media_type)| {
+        let client = client.clone();
+        tokio::spawn(async move {
+            (
+                media_type,
+                client.resume_typed(include, 20, WIDGET_FIELDS).await.ok(),
             )
-        },
-        async {
-            match typed {
-                Some((include, _)) => client.resume_typed(include, 20, WIDGET_FIELDS).await.ok(),
-                None => None,
-            }
-        },
-    );
-    let (resume, nextup) = generic?;
+        })
+    });
 
+    // Publish generic keys as soon as resume + next_up are available, then let
+    // WIDGET readers proceed before waiting on the typed request.
+    let (resume, nextup) = match tokio::try_join!(
+        client.resume(20, WIDGET_FIELDS),
+        client.next_up(20, WIDGET_FIELDS)
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            if let Some(task) = typed_task.take() {
+                task.abort();
+            }
+            return Err(e);
+        }
+    };
     let nextup_items = to_widgets(client, nextup.items.clone());
     let cw = merge_continue_watching(client, resume.items, nextup.items);
-    let typed_items = match (typed_env, typed) {
-        (Some(env), Some((_, media_type))) => {
-            Some((media_type, typed_widgets(client, env, media_type)))
+    {
+        let mut map = state.widgets.write().await;
+        if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
+            let cw_value = serde_json::to_value(&cw)?;
+            map.insert("continue_watching".into(), cw_value.clone());
+            map.insert("resume".into(), cw_value);
+            let nextup_value = serde_json::to_value(&nextup_items)?;
+            map.insert("next_up".into(), nextup_value.clone());
+            map.insert("tv_next_up".into(), nextup_value);
         }
-        _ => None,
-    };
+    }
+    drop(stop_guard);
 
-    let mut map = state.widgets.write().await;
-    if state.publish_stop_snapshot(stop_seq) {
-        let cw_value = serde_json::to_value(&cw)?;
-        map.insert("continue_watching".into(), cw_value.clone());
-        map.insert("resume".into(), cw_value);
-        let nextup_value = serde_json::to_value(&nextup_items)?;
-        map.insert("next_up".into(), nextup_value.clone());
-        map.insert("tv_next_up".into(), nextup_value);
-        if let Some((media_type, items)) = &typed_items {
+    let typed_items = match typed_task {
+        Some(task) => match task.await {
+            Ok((media_type, Some(env))) => {
+                Some((media_type, typed_widgets(client, env, media_type)))
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    if let Some((media_type, items)) = &typed_items {
+        let group = if *media_type == "episode" {
+            StopWidgetGroup::Episode
+        } else {
+            StopWidgetGroup::Movie
+        };
+        let mut map = state.widgets.write().await;
+        if state.publish_stop_snapshot(stop_seq, group) {
             let value = serde_json::to_value(items)?;
             if *media_type == "episode" {
                 map.insert("in_progress_episodes".into(), value.clone());
@@ -197,7 +227,6 @@ pub async fn refresh_stop_critical(
             }
         }
     }
-    drop(map);
 
     info!(
         item_type = item_type.unwrap_or(""),
@@ -219,70 +248,98 @@ async fn refresh_widgets(
     let stop_seq = state.next_widget_snapshot();
     let library_gen = state.library_changed_gen();
 
-    // Primary widgets are what users notice first. Library and auxiliary lists
-    // run concurrently but publish independently, so one failure cannot hide the
-    // rest. Typed resume failures keep their previous entries.
-    let primary = async {
-        tokio::try_join!(
-            client.resume(20, WIDGET_FIELDS),
-            client.next_up(20, WIDGET_FIELDS),
-            refresh_latest(client, "Movie", "movie"),
-            refresh_latest(client, "Episode", "episode"),
-            refresh_filtered(
-                client,
-                "Movie",
-                "IsFavorite",
-                "SortName",
-                "Ascending",
-                "movie"
-            ),
-            refresh_filtered(
-                client,
-                "Series",
-                "IsFavorite",
-                "SortName",
-                "Ascending",
-                "tvshow"
-            ),
-            refresh_filtered(
-                client,
-                "BoxSet",
-                "IsFavorite",
-                "SortName",
-                "Ascending",
-                "set"
-            ),
-        )
+    // Auxiliary groups start immediately. A primary failure aborts them and
+    // returns the known error without waiting for unrelated requests.
+    let typed_movies = {
+        let client = client.clone();
+        tokio::spawn(async move { client.resume_typed("Movie", 20, WIDGET_FIELDS).await.ok() })
     };
-    let typed_movies = async { client.resume_typed("Movie", 20, WIDGET_FIELDS).await.ok() };
-    let typed_episodes = async { client.resume_typed("Episode", 20, WIDGET_FIELDS).await.ok() };
-    let library = async {
-        match scope {
-            WidgetScope::Full => Some(tokio::try_join!(
-                refresh_boxsets(client),
-                refresh_people(client)
-            )),
-            WidgetScope::UserData => None,
+    let typed_episodes = {
+        let client = client.clone();
+        tokio::spawn(async move { client.resume_typed("Episode", 20, WIDGET_FIELDS).await.ok() })
+    };
+    let library = match scope {
+        WidgetScope::Full => {
+            let client = client.clone();
+            Some(tokio::spawn(async move {
+                tokio::join!(refresh_boxsets(&client), refresh_people(&client))
+            }))
         }
+        WidgetScope::UserData => None,
     };
-    let auxiliary = async {
-        tokio::join!(
-            refresh_filtered(client, "Movie", "", "Random", "Ascending", "movie"),
-            refresh_filtered(client, "Series", "", "Random", "Ascending", "tvshow"),
-            refresh_filtered(
-                client,
-                "Movie",
-                "IsUnplayed",
-                "DateCreated",
-                "Descending",
-                "movie"
-            ),
-        )
+    let auxiliary = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            tokio::join!(
+                refresh_filtered(&client, "Movie", "", "Random", "Ascending", "movie"),
+                refresh_filtered(&client, "Series", "", "Random", "Ascending", "tvshow"),
+                refresh_filtered(
+                    &client,
+                    "Movie",
+                    "IsUnplayed",
+                    "DateCreated",
+                    "Descending",
+                    "movie"
+                ),
+            )
+        })
     };
 
-    let (primary, typed_movies, typed_episodes, library, auxiliary) =
-        tokio::join!(primary, typed_movies, typed_episodes, library, auxiliary);
-    let (resume, nextup, movies, episodes, fav_movies, fav_shows, fav_collections) = primary?;
+    let primary = tokio::try_join!(
+        client.resume(20, WIDGET_FIELDS),
+        client.next_up(20, WIDGET_FIELDS),
+        refresh_latest(client, "Movie", "movie"),
+        refresh_latest(client, "Episode", "episode"),
+        refresh_filtered(
+            client,
+            "Movie",
+            "IsFavorite",
+            "SortName",
+            "Ascending",
+            "movie"
+        ),
+        refresh_filtered(
+            client,
+            "Series",
+            "IsFavorite",
+            "SortName",
+            "Ascending",
+            "tvshow"
+        ),
+        refresh_filtered(
+            client,
+            "BoxSet",
+            "IsFavorite",
+            "SortName",
+            "Ascending",
+            "set"
+        ),
+    );
+    let (resume, nextup, movies, episodes, fav_movies, fav_shows, fav_collections) = match primary {
+        Ok(value) => value,
+        Err(e) => {
+            typed_movies.abort();
+            typed_episodes.abort();
+            if let Some(task) = &library {
+                task.abort();
+            }
+            auxiliary.abort();
+            return Err(e);
+        }
+    };
+
+    let typed_movies = typed_movies.await.ok().flatten();
+    let typed_episodes = typed_episodes.await.ok().flatten();
+    let auxiliary = auxiliary
+        .await
+        .map_err(|e| JellyError::Other(format!("widget aux join: {e}")))?;
+    let library = match library {
+        Some(task) => Some(
+            task.await
+                .map_err(|e| JellyError::Other(format!("widget library join: {e}")))?,
+        ),
+        None => None,
+    };
 
     let in_prog_movies = typed_movies.map(|env| typed_widgets(client, env, "movie"));
     let in_prog_eps = typed_episodes.map(|env| typed_widgets(client, env, "episode"));
@@ -301,23 +358,27 @@ async fn refresh_widgets(
     // Publish primary results first; all network waits are finished by now.
     {
         let mut map = state.widgets.write().await;
-        if state.publish_stop_snapshot(stop_seq) {
+        if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
             let cw_value = serde_json::to_value(&cw)?;
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
             let nextup_value = serde_json::to_value(&nextup_items)?;
             map.insert("next_up".into(), nextup_value.clone());
             map.insert("tv_next_up".into(), nextup_value);
-            if let Some(items) = &in_prog_movies {
-                let value = serde_json::to_value(items)?;
-                map.insert("in_progress_movies".into(), value.clone());
-                map.insert("movies_in_progress".into(), value);
-            }
-            if let Some(items) = &in_prog_eps {
-                let value = serde_json::to_value(items)?;
-                map.insert("in_progress_episodes".into(), value.clone());
-                map.insert("tv_in_progress".into(), value);
-            }
+        }
+        if let Some(items) = &in_prog_movies
+            && state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Movie)
+        {
+            let value = serde_json::to_value(items)?;
+            map.insert("in_progress_movies".into(), value.clone());
+            map.insert("movies_in_progress".into(), value);
+        }
+        if let Some(items) = &in_prog_eps
+            && state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Episode)
+        {
+            let value = serde_json::to_value(items)?;
+            map.insert("in_progress_episodes".into(), value.clone());
+            map.insert("tv_in_progress".into(), value);
         }
         map.insert(
             "recently_added_movies".into(),
@@ -384,22 +445,34 @@ async fn refresh_widgets(
         }
     }
 
-    let collections_len = match &library {
-        Some(Ok((collections, _))) => collections.len(),
-        _ => 0,
-    };
-    match library {
-        Some(Ok((collections, people))) => {
-            {
-                let mut map = state.widgets.write().await;
-                map.insert("collections".into(), serde_json::to_value(&collections)?);
-                map.insert("cast".into(), serde_json::to_value(&people)?);
+    let mut collections_len = 0;
+    if let Some((collections, people)) = library {
+        let mut map = state.widgets.write().await;
+        let mut both_ok = true;
+        match &collections {
+            Ok(items) => {
+                collections_len = items.len();
+                map.insert("collections".into(), serde_json::to_value(items)?);
             }
-            // Acknowledge the library generation only after its rebuild published.
+            Err(e) => {
+                both_ok = false;
+                result = Err(JellyError::Other(format!("collections widget failed: {e}")));
+            }
+        }
+        match &people {
+            Ok(items) => {
+                map.insert("cast".into(), serde_json::to_value(items)?);
+            }
+            Err(e) => {
+                both_ok = false;
+                result = Err(JellyError::Other(format!("people widget failed: {e}")));
+            }
+        }
+        // A failed group must not acknowledge the generation; a successful empty
+        // response still replaces (clears) the corresponding widget.
+        if both_ok {
             state.ack_library_changed(library_gen);
         }
-        Some(Err(e)) => result = Err(e),
-        None => {}
     }
 
     info!(
@@ -639,17 +712,10 @@ fn urlencoding_min(s: &str) -> String {
 }
 
 async fn refresh_people(client: &JellyfinClient) -> Result<Vec<KodiWidgetItem>> {
-    match client.persons(20).await {
-        Ok(env) => Ok(env
-            .items
-            .into_iter()
-            .map(|it| to_widget(client, &it))
-            .collect()),
-        Err(e) => {
-            tracing::warn!("people widget skipped: {e}");
-            Ok(Vec::new())
-        }
-    }
+    // Propagate failures so a transient error cannot acknowledge the library
+    // generation with an empty cast list.
+    let env = client.persons(20).await?;
+    Ok(to_widgets(client, env.items))
 }
 
 /// Expand a BoxSet / Series / Season into playable (or nested folder) children.
@@ -852,6 +918,14 @@ fn extract_stream_details(
 }
 
 pub async fn widget_payload(state: &Arc<AppState>, name: &str) -> Value {
+    // A stop fast path publishes between the EVENT reply and the widget re-read.
+    // Let that read wait for the publication (bounded) instead of serving the
+    // previous episode.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        state.wait_for_stop_refresh(),
+    )
+    .await;
     state
         .widgets
         .read()
@@ -1017,21 +1091,28 @@ mod tests {
     }
 
     fn spawn_mock() -> MockJellyfin {
-        spawn_mock_failing(None)
+        spawn_mock_with(None, None)
     }
 
-    /// `fail` makes every request whose path contains the needle return 503.
+    /// `fail` makes matching requests return 503.
     fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
+        spawn_mock_with(fail, None)
+    }
+
+    /// `delay` sleeps before responding to matching requests.
+    fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let paths = Arc::new(Mutex::new(Vec::new()));
         let server_paths = Arc::clone(&paths);
         let fail = fail.map(str::to_string);
+        let delay = delay.map(|(needle, ms)| (needle.to_string(), ms));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut socket) = stream else { break };
                 let paths = Arc::clone(&server_paths);
                 let fail = fail.clone();
+                let delay = delay.clone();
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 2048];
@@ -1050,6 +1131,11 @@ mod tests {
                     let line = req.lines().next().unwrap_or("").to_string();
                     if let Some(path) = line.split_whitespace().nth(1) {
                         paths.lock().unwrap().push(path.to_string());
+                    }
+                    if let Some((needle, ms)) = &delay
+                        && line.contains(needle)
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(*ms));
                     }
                     let failed = fail.as_deref().is_some_and(|needle| line.contains(needle));
                     let (status, body) = if failed {
@@ -1273,26 +1359,19 @@ mod tests {
             mock.paths().is_empty(),
             "a queued request must not touch the network"
         );
-        assert_eq!(leader.advance(), Some(WidgetScope::Full));
-        assert_eq!(leader.advance(), None);
+        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
+        assert_eq!(leader.complete(Ok(())), None);
     }
 
     #[tokio::test]
-    async fn refresh_widgets_now_returns_after_its_covering_run() {
+    async fn refresh_widgets_now_returns_after_a_covering_run() {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
 
-        // Hold leadership and queue Full work so `now` must wait and absorb it.
-        let leader = state
+        let mut leader = state
             .begin_widget_refresh(WidgetScope::UserData)
             .await
             .expect("leader");
-        assert!(
-            state
-                .begin_widget_refresh(WidgetScope::Full)
-                .await
-                .is_none()
-        );
 
         let now_client = client.clone();
         let now_state = Arc::clone(&state);
@@ -1300,19 +1379,39 @@ mod tests {
             refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!task.is_finished(), "now must wait for the leader");
+        assert!(!task.is_finished(), "now must register and wait");
 
-        drop(leader);
+        // UserData does not cover Full, so a Full run is queued and resolves it.
+        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
+        assert_eq!(leader.complete(Ok(())), None);
+
         task.await.unwrap().unwrap();
+        assert!(
+            mock.paths().is_empty(),
+            "the waiting caller does not fetch widgets itself"
+        );
+    }
 
-        // The covering run executes exactly once; the absorbed Full request is
-        // not replayed synchronously. Count only the generic resume query.
-        let resume_calls = mock
-            .paths()
-            .iter()
-            .filter(|p| p.contains("/UserItems/Resume") && !p.contains("IncludeItemTypes="))
-            .count();
-        assert_eq!(resume_calls, 1);
+    #[tokio::test]
+    async fn refresh_widgets_now_receives_a_covering_run_failure() {
+        let mock = spawn_mock();
+        let (client, state) = client_and_state(&mock);
+
+        let mut leader = state
+            .begin_widget_refresh(WidgetScope::Full)
+            .await
+            .expect("leader");
+        let now_client = client.clone();
+        let now_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            refresh_widgets_now(&now_client, &now_state, WidgetScope::Full).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+
+        // The running Full scope covers the waiter even though it started first.
+        assert_eq!(leader.complete(Err("boom".into())), None);
+        assert!(task.await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -1345,6 +1444,91 @@ mod tests {
         assert!(!map.contains_key("random_movies"));
         assert!(!map.contains_key("random_all"));
         assert!(map.contains_key("unplayed_movies"));
+    }
+
+    #[tokio::test]
+    async fn fast_path_publishes_generic_widgets_before_typed_finishes() {
+        let mock = spawn_mock_with(None, Some(("IncludeItemTypes=Episode", 600)));
+        let (client, state) = client_and_state(&mock);
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let task =
+            tokio::spawn(async move { refresh_stop_critical(&c, &s, Some("Episode")).await });
+
+        let mut published = false;
+        for _ in 0..100 {
+            if state.widgets.read().await.contains_key("next_up") {
+                published = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            published,
+            "generic widgets publish before the typed request"
+        );
+        assert!(!task.is_finished(), "typed request is still in flight");
+        {
+            let map = state.widgets.read().await;
+            assert!(map.contains_key("continue_watching"));
+            assert!(map.contains_key("next_up"));
+            assert!(!map.contains_key("in_progress_episodes"));
+        }
+
+        task.await.unwrap().unwrap();
+        assert!(
+            state
+                .widgets
+                .read()
+                .await
+                .contains_key("in_progress_episodes")
+        );
+    }
+
+    #[tokio::test]
+    async fn primary_failure_returns_without_waiting_for_auxiliary() {
+        let mock = spawn_mock_with(Some("/Shows/NextUp"), Some(("IsUnplayed", 2000)));
+        let (client, state) = client_and_state(&mock);
+
+        let started = std::time::Instant::now();
+        let result = refresh_widgets(&client, &state, WidgetScope::UserData).await;
+
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(700),
+            "primary failure must not wait for the delayed auxiliary request"
+        );
+    }
+
+    #[tokio::test]
+    async fn people_failure_retains_cached_cast_and_pending_generation() {
+        let mock = spawn_mock_failing(Some("/Persons"));
+        let (client, state) = client_and_state(&mock);
+        {
+            let mut map = state.widgets.write().await;
+            map.insert("cast".into(), json!([{"title": "cached-cast"}]));
+            map.insert(
+                "collections".into(),
+                json!([{"title": "cached-collection"}]),
+            );
+        }
+        state.mark_library_changed();
+
+        let result = refresh_widgets(&client, &state, WidgetScope::Full).await;
+
+        assert!(result.is_err());
+        assert!(
+            state.has_library_changed(),
+            "a failed People fetch must not acknowledge the generation"
+        );
+        let map = state.widgets.read().await;
+        assert_eq!(map["cast"], json!([{"title": "cached-cast"}]));
+        assert_eq!(
+            map["collections"].as_array().unwrap().len(),
+            200,
+            "successful collections still publish"
+        );
     }
 
     #[tokio::test]

@@ -107,7 +107,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     widgets::request_widget_refresh(&client, &state, scope).await;
                 }
             }
-            Err(e) => warn!("startup delta sync failed: {e}"),
+            Err(e) => {
+                warn!("startup delta sync failed: {e}");
+                // KodiSync can be unavailable while widget endpoints are healthy;
+                // the initial fetch may also have failed. Rebuild widgets without
+                // advancing the checkpoint so the delta is retried later.
+                widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+            }
         }
     }
     // interval_at panics on a zero period; clamp so a misconfigured 0 cannot kill the task.
@@ -783,6 +789,12 @@ fn delta_refresh_scope(structural: bool, library_changed: bool) -> WidgetScope {
     }
 }
 
+/// `ItemsUpdated` can carry library metadata changes (e.g. a renamed BoxSet)
+/// even when reconciliation inserts or deletes nothing.
+fn structural_from_labels(added: u32, removed: u32, metadata_updated: bool) -> bool {
+    added > 0 || removed > 0 || metadata_updated
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DeltaChanges {
     /// The batch contained items that were applied to the local library.
@@ -813,10 +825,17 @@ async fn delta_sync(
             let mut added = 0u32;
             let mut removed = 0u32;
             let mut updated = 0u32;
+            let mut library_metadata_update = false;
             for it in &items {
                 match it.change_type.as_deref() {
                     Some("Removed") => removed += 1,
                     Some("Added") => added += 1,
+                    Some("Updated") => {
+                        // ItemsUpdated covers library metadata (e.g. renamed
+                        // BoxSets) even without a WebSocket LibraryChanged signal.
+                        updated += 1;
+                        library_metadata_update = true;
+                    }
                     _ => updated += 1,
                 }
                 tracing::debug!(
@@ -831,7 +850,7 @@ async fn delta_sync(
                 items.len()
             );
             let applied = !items.is_empty();
-            let mut structural = added > 0 || removed > 0;
+            let mut structural = structural_from_labels(added, removed, library_metadata_update);
             if applied {
                 let result = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
@@ -934,6 +953,9 @@ async fn apply_kodisync(
                     .await
                     .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
                 structural = true;
+                // Record the committed change even if a later item in this batch
+                // fails; the error path then selects a Full rebuild.
+                state.mark_library_changed();
             }
             _ => {
                 let ud_epoch = state.userdata_epoch();
@@ -949,6 +971,7 @@ async fn apply_kodisync(
                         .await
                         .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
                         structural = true;
+                        state.mark_library_changed();
                         continue;
                     }
                     Err(e) => {
@@ -1068,6 +1091,7 @@ async fn apply_kodisync(
                                             |e| JellyError::Other(format!("delete join: {e}")),
                                         )??;
                                         structural = true;
+                                        state.mark_library_changed();
                                         sib_gone = true;
                                     }
                                     Err(e) => {
@@ -1145,6 +1169,7 @@ async fn apply_kodisync(
         )
         .await?;
         structural = true;
+        state.mark_library_changed();
     }
     Ok(structural)
 }
@@ -2758,6 +2783,14 @@ mod tests {
         assert_eq!(delta_refresh_scope(true, false), WidgetScope::Full);
         assert_eq!(delta_refresh_scope(false, true), WidgetScope::Full);
         assert_eq!(delta_refresh_scope(true, true), WidgetScope::Full);
+    }
+
+    #[test]
+    fn updated_items_are_structural_metadata_changes() {
+        assert!(!structural_from_labels(0, 0, false));
+        assert!(structural_from_labels(1, 0, false));
+        assert!(structural_from_labels(0, 1, false));
+        assert!(structural_from_labels(0, 0, true));
     }
 
     #[test]

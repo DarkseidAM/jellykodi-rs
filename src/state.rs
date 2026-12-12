@@ -32,13 +32,44 @@ pub enum WidgetScope {
 #[derive(Default)]
 struct WidgetRefresh {
     running: bool,
+    running_scope: Option<WidgetScope>,
     pending: Option<WidgetScope>,
+    /// Callers blocked until a run covering their scope completes.
+    waiters: Vec<(
+        WidgetScope,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    )>,
 }
 
-/// Leadership of the widget-refresh single-flight. Releasing ownership via
-/// `advance()` returning `None`, or dropping this guard, makes the state idle
-/// again and wakes waiters. Pending work is always preserved for a replacement
-/// leader.
+fn take_covered_waiters(
+    st: &mut WidgetRefresh,
+    scope: WidgetScope,
+) -> Vec<tokio::sync::oneshot::Sender<Result<(), String>>> {
+    let mut resolved = Vec::new();
+    let mut remaining = Vec::new();
+    for (required, tx) in st.waiters.drain(..) {
+        if required <= scope {
+            resolved.push(tx);
+        } else {
+            remaining.push((required, tx));
+        }
+    }
+    st.waiters = remaining;
+    resolved
+}
+
+/// Result of asking the coordinator to refresh now.
+pub enum WidgetRefreshWait<'a> {
+    /// This caller owns the refresh and must run it.
+    Leader(WidgetRefreshLeader<'a>),
+    /// A covering refresh run completed and resolved this caller.
+    Waited(Result<(), String>),
+}
+
+/// Leadership of the widget-refresh single-flight. `complete()` publishes the
+/// run's outcome to covered waiters and hands out the next queued scope.
+/// Dropping a cancelled leader releases ownership and fails its waiters so they
+/// can retry; pending work is preserved.
 pub struct WidgetRefreshLeader<'a> {
     state: &'a AppState,
     scope: WidgetScope,
@@ -50,22 +81,26 @@ impl WidgetRefreshLeader<'_> {
         self.scope
     }
 
-    /// Return the next queued scope, or go idle and wake waiters.
-    pub fn advance(&mut self) -> Option<WidgetScope> {
-        let next = {
+    /// Resolve waiters covered by this run, then take the next pending scope or
+    /// go idle. Returns the next scope to run.
+    pub fn complete(&mut self, outcome: Result<(), String>) -> Option<WidgetScope> {
+        let (next, resolved) = {
             let mut st = self
                 .state
                 .widget_refresh
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match st.pending.take() {
-                Some(scope) => Some(scope),
-                None => {
-                    st.running = false;
-                    None
-                }
+            let resolved = take_covered_waiters(&mut st, self.scope);
+            let next = st.pending.take();
+            st.running_scope = next;
+            if next.is_none() {
+                st.running = false;
             }
+            (next, resolved)
         };
+        for tx in resolved {
+            let _ = tx.send(outcome.clone());
+        }
         match next {
             Some(scope) => {
                 self.scope = scope;
@@ -78,6 +113,29 @@ impl WidgetRefreshLeader<'_> {
             }
         }
     }
+
+    /// Resolve waiters covered by this run and release leadership, preserving
+    /// queued work. Returns true when pending work remains for a background
+    /// drainer.
+    pub fn finish(mut self, outcome: Result<(), String>) -> bool {
+        let (resolved, pending) = {
+            let mut st = self
+                .state
+                .widget_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let resolved = take_covered_waiters(&mut st, self.scope);
+            st.running = false;
+            st.running_scope = None;
+            (resolved, st.pending.is_some())
+        };
+        for tx in resolved {
+            let _ = tx.send(outcome.clone());
+        }
+        self.finished = true;
+        self.state.widget_refresh_done.notify_one();
+        pending
+    }
 }
 
 impl Drop for WidgetRefreshLeader<'_> {
@@ -85,15 +143,51 @@ impl Drop for WidgetRefreshLeader<'_> {
         if self.finished {
             return;
         }
-        {
+        let resolved = {
             let mut st = self
                 .state
                 .widget_refresh
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             st.running = false;
+            st.running_scope = None;
+            std::mem::take(&mut st.waiters)
+                .into_iter()
+                .map(|(_, tx)| tx)
+                .collect::<Vec<_>>()
+        };
+        for tx in resolved {
+            let _ = tx.send(Err("widget refresh cancelled".into()));
         }
         self.state.widget_refresh_done.notify_one();
+    }
+}
+
+/// Independent freshness groups for the stop-shared widget keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWidgetGroup {
+    Generic,
+    Movie,
+    Episode,
+}
+
+/// Keeps `WIDGET` reads blocked until an in-flight stop fast path publishes.
+pub struct StopRefreshGuard<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for StopRefreshGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .state
+            .stop_refresh_in_flight
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+        {
+            self.state
+                .stop_refresh_done
+                .send_modify(|version| *version = version.wrapping_add(1));
+        }
     }
 }
 
@@ -145,8 +239,14 @@ pub struct AppState {
     library_changed_acked: AtomicU64,
     /// Monotonic sequence assigned to each widget refresh start.
     widget_snapshot_seq: AtomicU64,
-    /// Newest refresh sequence that published the stop-shared widget keys.
-    stop_published_seq: AtomicU64,
+    /// Newest refresh sequence that published each stop-shared group.
+    stop_generic_seq: AtomicU64,
+    stop_movie_seq: AtomicU64,
+    stop_episode_seq: AtomicU64,
+    /// Number of in-flight stop fast-path refreshes.
+    stop_refresh_in_flight: AtomicU64,
+    /// Bumped when the last in-flight stop fast path finishes.
+    stop_refresh_done: tokio::sync::watch::Sender<u64>,
 }
 
 impl AppState {
@@ -177,7 +277,11 @@ impl AppState {
             library_changed_gen: AtomicU64::new(0),
             library_changed_acked: AtomicU64::new(0),
             widget_snapshot_seq: AtomicU64::new(0),
-            stop_published_seq: AtomicU64::new(0),
+            stop_generic_seq: AtomicU64::new(0),
+            stop_movie_seq: AtomicU64::new(0),
+            stop_episode_seq: AtomicU64::new(0),
+            stop_refresh_in_flight: AtomicU64::new(0),
+            stop_refresh_done: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -424,11 +528,12 @@ impl AppState {
             st.pending = Some(st.pending.map_or(scope, |pending| pending.max(scope)));
             return None;
         }
-        st.running = true;
         let scope = st
             .pending
             .take()
             .map_or(scope, |pending| pending.max(scope));
+        st.running = true;
+        st.running_scope = Some(scope);
         Some(WidgetRefreshLeader {
             state: self,
             scope,
@@ -448,6 +553,7 @@ impl AppState {
         }
         let scope = st.pending.take()?;
         st.running = true;
+        st.running_scope = Some(scope);
         Some(WidgetRefreshLeader {
             state: self,
             scope,
@@ -455,38 +561,38 @@ impl AppState {
         })
     }
 
-    pub fn has_pending_widget_refresh(&self) -> bool {
-        self.widget_refresh
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending
-            .is_some()
-    }
-
-    /// Wait for the current refresh leader to go idle, then become the leader.
-    /// Used by callers that must return with fresh widgets (manual refresh,
-    /// startup, full sync).
-    pub async fn begin_widget_refresh_wait(&self, scope: WidgetScope) -> WidgetRefreshLeader<'_> {
-        loop {
-            {
-                let mut st = self
-                    .widget_refresh
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !st.running {
-                    st.running = true;
-                    let scope = st
-                        .pending
-                        .take()
-                        .map_or(scope, |pending| pending.max(scope));
-                    return WidgetRefreshLeader {
-                        state: self,
-                        scope,
-                        finished: false,
-                    };
-                }
+    /// Register this request with the coordinator. If idle, the caller becomes
+    /// the leader; otherwise it blocks until a run covering its scope completes
+    /// (a request that the current run cannot cover is queued as pending).
+    pub async fn begin_widget_refresh_wait(&self, scope: WidgetScope) -> WidgetRefreshWait<'_> {
+        let rx = {
+            let mut st = self
+                .widget_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !st.running {
+                let scope = st
+                    .pending
+                    .take()
+                    .map_or(scope, |pending| pending.max(scope));
+                st.running = true;
+                st.running_scope = Some(scope);
+                return WidgetRefreshWait::Leader(WidgetRefreshLeader {
+                    state: self,
+                    scope,
+                    finished: false,
+                });
             }
-            self.widget_refresh_done.notified().await;
+            if !st.running_scope.is_some_and(|current| current >= scope) {
+                st.pending = Some(st.pending.map_or(scope, |pending| pending.max(scope)));
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.waiters.push((scope, tx));
+            rx
+        };
+        match rx.await {
+            Ok(outcome) => WidgetRefreshWait::Waited(outcome),
+            Err(_) => WidgetRefreshWait::Waited(Err("widget refresh cancelled".into())),
         }
     }
 
@@ -519,10 +625,35 @@ impl AppState {
         self.widget_snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// True when `seq` is the newest refresh that started, so its stop-shared
-    /// keys may replace the current ones. Callers hold the widget map write lock.
-    pub fn publish_stop_snapshot(&self, seq: u64) -> bool {
-        seq > self.stop_published_seq.fetch_max(seq, Ordering::SeqCst)
+    /// True when `seq` is the newest refresh that started for this stop group.
+    /// Callers hold the widget map write lock; advancing one group never rejects
+    /// an older result for another group.
+    pub fn publish_stop_snapshot(&self, seq: u64, group: StopWidgetGroup) -> bool {
+        let watermark = match group {
+            StopWidgetGroup::Generic => &self.stop_generic_seq,
+            StopWidgetGroup::Movie => &self.stop_movie_seq,
+            StopWidgetGroup::Episode => &self.stop_episode_seq,
+        };
+        seq > watermark.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
+    /// publication instead of racing it.
+    pub fn begin_stop_refresh(&self) -> StopRefreshGuard<'_> {
+        self.stop_refresh_in_flight.fetch_add(1, Ordering::SeqCst);
+        StopRefreshGuard { state: self }
+    }
+
+    pub async fn wait_for_stop_refresh(&self) {
+        let mut rx = self.stop_refresh_done.subscribe();
+        loop {
+            if self.stop_refresh_in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -698,8 +829,8 @@ mod tests {
                 .is_none()
         );
 
-        assert_eq!(leader.advance(), Some(WidgetScope::Full));
-        assert_eq!(leader.advance(), None);
+        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
+        assert_eq!(leader.complete(Ok(())), None);
         drop(leader);
 
         // Idle again: the next caller becomes the leader.
@@ -720,42 +851,75 @@ mod tests {
                 .await
                 .is_none()
         );
-        assert!(state.has_pending_widget_refresh());
 
         // A cancelled/dropped leader must not wedge the shared state.
         drop(leader);
-        assert!(state.has_pending_widget_refresh());
 
         let mut replacement = state
             .begin_widget_refresh_pending()
             .await
             .expect("replacement takes the pending work");
         assert_eq!(replacement.scope(), WidgetScope::Full);
-        assert_eq!(replacement.advance(), None);
-        assert!(!state.has_pending_widget_refresh());
+        assert_eq!(replacement.complete(Ok(())), None);
+        assert!(state.begin_widget_refresh_pending().await.is_none());
     }
 
     #[tokio::test]
-    async fn widget_refresh_wait_blocks_until_the_leader_finishes() {
+    async fn widget_refresh_wait_resolves_after_a_covering_run() {
         let state = AppState::new();
-        let leader = state
+        let mut leader = state
             .begin_widget_refresh(WidgetScope::UserData)
             .await
             .expect("leader");
 
         let waiter_state = Arc::clone(&state);
         let waiter = tokio::spawn(async move {
-            let leader = waiter_state
+            match waiter_state
                 .begin_widget_refresh_wait(WidgetScope::Full)
-                .await;
-            leader.scope()
+                .await
+            {
+                WidgetRefreshWait::Leader(leader) => (leader.scope(), false),
+                WidgetRefreshWait::Waited(result) => {
+                    result.unwrap();
+                    (WidgetScope::Full, true)
+                }
+            }
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        assert!(!waiter.is_finished(), "waiter must wait for the leader");
+        assert!(!waiter.is_finished(), "waiter must block");
 
-        // Releasing leadership wakes the waiter, which takes over.
-        drop(leader);
-        assert_eq!(waiter.await.unwrap(), WidgetScope::Full);
+        // The running UserData scope does not cover Full, so it queues Full.
+        assert_eq!(leader.complete(Ok(())), Some(WidgetScope::Full));
+        assert!(
+            !waiter.is_finished(),
+            "must not resolve before the covering run"
+        );
+
+        assert_eq!(leader.complete(Ok(())), None);
+        assert_eq!(waiter.await.unwrap(), (WidgetScope::Full, true));
+    }
+
+    #[tokio::test]
+    async fn widget_refresh_wait_is_covered_by_a_stronger_running_scope() {
+        let state = AppState::new();
+        let mut leader = state
+            .begin_widget_refresh(WidgetScope::Full)
+            .await
+            .expect("leader");
+
+        let waiter_state = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            match waiter_state
+                .begin_widget_refresh_wait(WidgetScope::UserData)
+                .await
+            {
+                WidgetRefreshWait::Leader(_) => false,
+                WidgetRefreshWait::Waited(result) => result.is_ok(),
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(leader.complete(Ok(())), None, "no extra run is queued");
+        assert!(waiter.await.unwrap());
     }
 
     #[test]
@@ -779,14 +943,29 @@ mod tests {
     }
 
     #[test]
-    fn stop_snapshot_ordering_rejects_superseded_publications() {
+    fn stop_snapshot_ordering_is_per_group() {
         let state = AppState::new();
         let older = state.next_widget_snapshot();
         let newer = state.next_widget_snapshot();
 
-        assert!(state.publish_stop_snapshot(newer));
-        assert!(!state.publish_stop_snapshot(older));
-        let newest = state.next_widget_snapshot();
-        assert!(state.publish_stop_snapshot(newest));
+        assert!(state.publish_stop_snapshot(newer, StopWidgetGroup::Movie));
+        assert!(!state.publish_stop_snapshot(older, StopWidgetGroup::Movie));
+        // Other groups are independent: a Movie publication must not block them.
+        assert!(state.publish_stop_snapshot(older, StopWidgetGroup::Episode));
+        assert!(state.publish_stop_snapshot(older, StopWidgetGroup::Generic));
+    }
+
+    #[tokio::test]
+    async fn widget_reads_wait_for_an_in_flight_stop_refresh() {
+        let state = AppState::new();
+        let guard = state.begin_stop_refresh();
+
+        let waiter_state = Arc::clone(&state);
+        let task = tokio::spawn(async move { waiter_state.wait_for_stop_refresh().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+
+        drop(guard);
+        task.await.unwrap();
     }
 }
