@@ -447,7 +447,9 @@ async fn refresh_widgets(
     let mut collections_len = 0;
     if let Some((collections, people)) = library {
         let mut map = state.widgets.write().await;
-        let publish = state.publish_widget_seq(stop_seq);
+        // Full-only widgets use their own watermark; a concurrent UserData run
+        // never fetches them and must not shadow this publication.
+        let publish = state.publish_full_seq(stop_seq);
         let mut both_ok = true;
         match &collections {
             Ok(items) => {
@@ -472,9 +474,9 @@ async fn refresh_widgets(
                 result = Err(JellyError::Other(format!("people widget failed: {e}")));
             }
         }
-        // A failed group must not acknowledge the generation; a successful empty
-        // response still replaces (clears) the corresponding widget.
-        if both_ok {
+        // A failed or superseded group must not acknowledge the generation; a
+        // successful empty response still replaces (clears) the widget.
+        if both_ok && publish {
             state.ack_library_changed(library_gen);
         }
     }

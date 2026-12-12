@@ -178,6 +178,8 @@ pub struct AppState {
     widget_snapshot_seq: AtomicU64,
     /// Newest refresh sequence that published non-stop widget keys.
     widget_publish_seq: AtomicU64,
+    /// Newest refresh sequence that published Full-only library widgets.
+    full_publish_seq: AtomicU64,
     /// Newest refresh sequence that published each stop-shared group.
     stop_generic_seq: AtomicU64,
     stop_movie_seq: AtomicU64,
@@ -220,6 +222,7 @@ impl AppState {
             library_changed_acked: AtomicU64::new(0),
             widget_snapshot_seq: AtomicU64::new(0),
             widget_publish_seq: AtomicU64::new(0),
+            full_publish_seq: AtomicU64::new(0),
             stop_generic_seq: AtomicU64::new(0),
             stop_movie_seq: AtomicU64::new(0),
             stop_episode_seq: AtomicU64::new(0),
@@ -534,6 +537,13 @@ impl AppState {
         seq >= self.widget_publish_seq.fetch_max(seq, Ordering::SeqCst)
     }
 
+    /// Full-only widgets (`collections`, `cast`) have their own watermark:
+    /// a UserData run never fetches them, so it must not shadow a Full run's
+    /// publication.
+    pub fn publish_full_seq(&self, seq: u64) -> bool {
+        seq >= self.full_publish_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
     /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
     /// publication instead of racing it. Call this before replying to the stop
     /// event; the returned guard owns the state so it can move into the task.
@@ -780,6 +790,23 @@ mod tests {
         assert!(state.publish_widget_seq(newer));
         let newest = state.next_widget_snapshot();
         assert!(state.publish_widget_seq(newest));
+    }
+
+    #[test]
+    fn userdata_publication_does_not_shadow_full_only_widgets() {
+        let state = AppState::new();
+        let full_seq = state.next_widget_snapshot();
+        let userdata_seq = state.next_widget_snapshot();
+
+        // A UserData run publishes the shared keys first...
+        assert!(state.publish_widget_seq(userdata_seq));
+        // ...but it must not block the older Full run's collections/cast.
+        assert!(state.publish_full_seq(full_seq));
+
+        // A newer Full run still wins over the older Full run.
+        let newer_full = state.next_widget_snapshot();
+        assert!(state.publish_full_seq(newer_full));
+        assert!(!state.publish_full_seq(full_seq));
     }
 
     #[test]
