@@ -306,7 +306,9 @@ impl<T> AbortOnDrop<T> {
     }
 
     async fn join(&mut self) -> std::result::Result<T, tokio::task::JoinError> {
-        self.0.take().expect("joined once").await
+        // Keep the handle in `self` while awaiting so dropping this future lets
+        // Drop abort the task instead of detaching it.
+        self.0.as_mut().expect("joined once").await
     }
 }
 
@@ -1525,6 +1527,29 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "the daemon returns before Kodi's socket timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_a_pending_join() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let _ = tx.send(());
+        });
+        let mut guard = AbortOnDrop::new(handle);
+        let join = tokio::spawn(async move {
+            let _ = guard.join().await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        join.abort();
+
+        // Dropping the pending join drops the guard, which aborts the task and
+        // drops its sender.
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), rx)
+            .await
+            .expect("task was not aborted");
+        assert!(outcome.is_err(), "aborted task must drop its sender");
     }
 
     #[tokio::test]
