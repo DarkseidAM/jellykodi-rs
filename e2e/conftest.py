@@ -3,10 +3,12 @@ import pytest
 import shutil
 import tempfile
 
+from e2e.harness.addon import run_plugin as run_addon_plugin
 from e2e.harness.kodi_db import make_myvideos150
 from e2e.harness.kodi_home import KodiHome
 from e2e.harness.ipc import ipc_send
-from e2e.harness.sidecar import build_sidecar
+from e2e.harness.recorder import KodiRecorder
+from e2e.harness.sidecar import build_sidecar, ensure_binary
 
 @pytest.fixture(scope="session")
 def repo_root() -> pathlib.Path:
@@ -69,3 +71,16 @@ def ipc(sidecar):
     def _ipc(command: str, timeout: float = 30.0):
         return ipc_send(sidecar.socket_path, command, timeout)
     return _ipc
+
+@pytest.fixture()
+def recorder(kodi_home):
+    return KodiRecorder(kodi_home)
+
+@pytest.fixture()
+def run_plugin(repo_root, kodi_home, recorder):
+    # The addon sources (default.py, version_match.py, resources/) must live in
+    # the temp addon layout before the loader can exec them.
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    def _run_plugin(query, argv3: str = "", handle: int = 42):
+        return run_addon_plugin(kodi_home.addon_dir, recorder, query, argv3=argv3, handle=handle)
+    return _run_plugin

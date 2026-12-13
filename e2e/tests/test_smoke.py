@@ -74,3 +74,13 @@ def test_every_documented_command_is_dispatched(ipc):
     for cmd in ("PLAYED jf-movie-1080", "FAVORITE jf-movie-1080", "HELLO 1234", "RESYNC"):
         reply = ipc(cmd)
         assert "error" not in reply, (cmd, reply)
+
+def test_widget_render_produces_directory_items(kodi_home, sidecar, recorder, run_plugin):
+    sidecar.send("PRIME_WIDGETS", timeout=90)
+    run_plugin({"mode": "widget", "type": "recently_added_movies"})
+    assert recorder.content
+    assert recorder.end_of_directory, "endOfDirectory not called"
+    assert recorder.directory_items, "no items rendered"
+    for url, item, is_folder in recorder.directory_items:
+        assert url.startswith("plugin://plugin.video.jellykodi/")
+        assert item.path is None, "directory items must not carry path="
