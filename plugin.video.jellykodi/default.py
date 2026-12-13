@@ -449,6 +449,7 @@ def resolve_play(item_id: str) -> None:
             choice = xbmcgui.Dialog().select("Choose Version", labels)
             if choice < 0:
                 xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+                _fail_dir()
                 return
             selected = avail[choice]
         elif selected is None and auto_version:

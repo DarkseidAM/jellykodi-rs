@@ -253,10 +253,12 @@ def test_cancelled_version_dialog_fails_the_play_resolve(
     assert resolved["listitem"].path is None
     # A failed resolve writes nothing to the home window.
     assert recorder.window_props == {}
-    # The shim fails the play via setResolvedUrl(False) alone and returns
-    # (default.py resolve_play cancel path) — the directory is never touched,
-    # so (contra the brief wording) no endOfDirectory is recorded here.
-    assert recorder.end_of_directory == []
+    # Cancelled version dialog fails the directory (brief Step 4): the cancel
+    # path ends the directory with succeeded=False (default.py -> _fail_dir).
+    assert len(recorder.end_of_directory) == 1
+    eod = recorder.end_of_directory[0]
+    assert eod["handle"] == 42
+    assert eod["succeeded"] is False
 
 
 # ------------------------------------------------------------------- Step 5
