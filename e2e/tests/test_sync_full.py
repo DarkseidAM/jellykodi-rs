@@ -464,10 +464,12 @@ def test_swap_fallback_or_online_backup_stays_coherent(repo_root, kodi_home, fak
         finally:
             lock.close()
 
-    # Third state guard: if the daemon errors instead of swapping, report it
-    # rather than forcing either branch.
+    # Third state guard: a fresh last_full_sync coexisting with a last_error is
+    # a genuine third outcome outside the brief's pair (a swap-time daemon error
+    # never stamps last_full_sync and so fails earlier at the wait) — this must
+    # fail loudly, never green as xfail.
     if status["last_full_sync"] is None or status["last_error"] is not None:
-        pytest.xfail(f"third state instead of a swap outcome: STATUS={status}")
+        pytest.fail(f"third state instead of a swap outcome: STATUS={status}")
 
     # Both branches: the swap applied a complete library and the DB is sound.
     counts = table_counts(db)
