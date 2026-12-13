@@ -128,8 +128,10 @@ def _person(person_id: str, name: str, with_image: bool = False) -> dict:
 
 
 def _people(*people: tuple[str, str, str]) -> list[dict]:
+    # Item People credits carry Type "Actor" (real Jellyfin cast credits);
+    # "Person" is what PERSON ITEMS carry in /Persons (see _person above).
     return [
-        {"Id": pid, "Name": name, "Role": role, "Type": "Person"} for pid, name, role in people
+        {"Id": pid, "Name": name, "Role": role, "Type": "Actor"} for pid, name, role in people
     ]
 
 

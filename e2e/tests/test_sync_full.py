@@ -196,26 +196,21 @@ def test_full_sync_writes_complete_kodi_library(kodi_home, sidecar, ipc):
     # The staging swap must preserve Kodi's schema version row.
     assert scalar(db, "SELECT idVersion FROM version") == 150
 
-    # ---- actor_link (BRIEF CONFLICT — see task-8-report.md) -----------------
-    # The brief asks for populated `actor_link` rows.  Daemon semantics
-    # (schema.rs insert_cast/link_crew) only link People credits whose `Type`
-    # is "Actor"/"Director"/"Writer", but the frozen Task 3 fixture credits all
-    # carry `Type: "Person"` (Roles Lead/Supporting/Director), so every cast
-    # link table is empty after a full sync (actor/actor_link/director_link/
-    # writer_link == 0; genre_link/studio_link above are populated).  The
-    # assertion is implemented exactly as the brief specifies and guarded —
-    # not inverted — so it flips to a real pass if the fixture ever carries
-    # Actor/Director/Writer credits.
+    # Populated actor_link (the brief's literal expectation, running for real
+    # since the Task 8 fix report ruling 1): item People credits carry
+    # Type="Actor" (e2e/fixtures/library.py::_people), which
+    # schema.rs::insert_cast links into actor/actor_link.  Every fixture
+    # credit is a cast credit, so all three credited names must link.
     actor_links = scalar(db, "SELECT COUNT(*) FROM actor_link")
-    if actor_links == 0:
-        pytest.xfail(
-            "plan-text conflict (Task 8 Step 1): 'populated actor_link' is "
-            "unachievable with the frozen fixture — People credits carry "
-            "Type='Person' while schema.rs insert_cast only links Type='Actor' "
-            "(link_crew only 'Director'/'Writer'); actor/actor_link/"
-            "director_link/writer_link are empty after a full sync"
-        )
     assert actor_links > 0, "actor_link must be populated"
+    linked_names = {
+        r[0]
+        for r in rows(
+            db,
+            "SELECT DISTINCT a.name FROM actor_link al JOIN actor a ON a.actor_id=al.actor_id",
+        )
+    }
+    assert linked_names == {"Amara Voss", "Bela Quill", "Corvin Dash"}
 
 
 # --------------------------------------------------------------------------- #
