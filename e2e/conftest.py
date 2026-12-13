@@ -22,13 +22,24 @@ def fake_jellyfin():
     holder = {}
     def runner():
         asyncio.set_event_loop(loop)
-        holder["fake"] = loop.run_until_complete(start_fake(build_library()))
-        ready.set()
-        loop.run_forever()
-    threading.Thread(target=runner, daemon=True).start()
-    ready.wait(30)
+        try:
+            holder["fake"] = loop.run_until_complete(start_fake(build_library()))
+            ready.set()
+            loop.run_forever()
+        except BaseException as exc:
+            holder["error"] = exc
+            ready.set()
+        finally:
+            loop.close()
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    if not ready.wait(30):
+        raise RuntimeError("fake_jellyfin failed to start within 30s")
+    if "error" in holder:
+        raise RuntimeError(f"fake_jellyfin failed to start: {holder['error']!r}") from holder["error"]
     yield holder["fake"]
     loop.call_soon_threadsafe(loop.stop)
+    thread.join(10)
 
 @pytest.fixture()
 def kodi_home(repo_root):
