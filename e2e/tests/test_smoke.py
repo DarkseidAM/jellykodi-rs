@@ -36,6 +36,7 @@ def test_fake_rejects_non_media_browser_auth():
                 raise AssertionError("expected 401")
             except urllib.error.HTTPError as e:
                 assert e.code == 401
+                e.close()
         finally:
             await fake.close()
     asyncio.run(run())
