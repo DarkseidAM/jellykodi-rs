@@ -17,10 +17,11 @@ table writers + ``src/sync/mod.rs`` passes):
 * seasons: ``jf-s0``, ``jf-s1`` -> 2 rows (kind ``season``).
 * episodes: ``jf-ep-intro``, ``jf-ep-missing``, ``jf-ep-unaired``,
   ``jf-ep-a``, ``jf-ep-b``, ``jf-ep-sib`` -> 6 rows (kind ``episode``).
-  ``jf-ep-sib-alt`` is an alternate version (``PrimaryVersionId=jf-ep-sib``)
-  that ``sync/mod.rs::filter_primary_versions`` drops from every pass, so it
-  is not mapped.  The missing/unaired probes ARE mapped: ``items_page`` does
-  not filter ``IsMissing``/``IsVirtualUnaired``.
+  ``jf-ep-sib`` is a merged two-version episode: the sibling id
+  ``jf-ep-sib-alt`` is its second MediaSource Id (the alternate version; the
+  fixture models no separate twin item — see e2e/fixtures/library.py), so it
+  never maps as its own item.  The missing/unaired probes ARE mapped:
+  ``items_page`` does not filter ``IsMissing``/``IsVirtualUnaired``.
 * boxset: ``jf-boxset`` -> 1 row (kind ``set``).
 
 Total = 13 mapped content items (== ``STATUS.library_items`` == the ``map``
@@ -56,7 +57,6 @@ SHRINK_DROP = (
     "jf-ep-a",
     "jf-ep-b",
     "jf-ep-sib",
-    "jf-ep-sib-alt",
 )
 
 TABLES = (
@@ -186,7 +186,9 @@ def test_full_sync_writes_complete_kodi_library(kodi_home, sidecar, ipc):
     assert scalar(db, "SELECT COUNT(*) FROM genre_link") == 5
     assert scalar(db, "SELECT COUNT(*) FROM studio_link") == 4
 
-    assert scalar(db, "SELECT COUNT(*) FROM streamdetails") == 24
+    # 22 for single-source media plus jf-ep-sib's second version file (the
+    # jf-ep-sib-alt alternate carries its own video+audio pair).
+    assert scalar(db, "SELECT COUNT(*) FROM streamdetails") == 26
     # jf-movie-multi's primary source ms-2160: video + audio + 4 subtitles.
     assert scalar(
         db,
@@ -329,8 +331,9 @@ def test_map_db_rows_meta_and_siblings(kodi_home, sidecar, ipc):
 
     # Map row count equals the mapped CONTENT item count: 3 movies + 1 series
     # + 2 seasons + 6 episodes + 1 boxset = 13 (full derivation in the module
-    # docstring: excludes Person items and the dropped alternate episode
-    # jf-ep-sib-alt).  Meta `last_count` carries the same number.
+    # docstring: excludes Person items and the sibling version id
+    # jf-ep-sib-alt, which is a MediaSource of jf-ep-sib, not an item).
+    # Meta `last_count` carries the same number.
     assert scalar(mdb, "SELECT COUNT(*) FROM map") == 13
     assert scalar(mdb, "SELECT v FROM meta WHERE k='last_count'") == "13"
     assert status["library_items"] == 13
@@ -349,23 +352,17 @@ def test_map_db_rows_meta_and_siblings(kodi_home, sidecar, ipc):
     assert ("ms-1080", "jf-movie-multi") in sibling_pairs
     assert ("jf-ms-jf-ep-sib", "jf-ep-sib") in sibling_pairs
 
-    # ---- sibling_map jf-ep-sib-alt -> jf-ep-sib (BRIEF CONFLICT) -----------
-    # The brief asks sibling_map to contain ("jf-ep-sib-alt", "jf-ep-sib").
-    # Daemon semantics: a full sync only records MediaSource aliases
-    # (schema.rs item_sibling_pairs: MediaSources[].Id -> item.id); the
-    # alternate EPISODE item jf-ep-sib-alt (PrimaryVersionId=jf-ep-sib) is
-    # dropped by sync/mod.rs::filter_primary_versions and never reaches the
-    # map DB at all, and the fixture's episode sources are synthetic
-    # "jf-ms-*" ids rather than the alternate item id.  Implemented as the
-    # brief specifies and guarded — not inverted — so it flips to a real pass
-    # if jf-ep-sib's MediaSources ever carry the alternate's id.
-    if ("jf-ep-sib-alt", "jf-ep-sib") not in sibling_pairs:
-        pytest.xfail(
-            "plan-text conflict (Task 8 Step 5): sibling_map cannot contain "
-            "jf-ep-sib-alt -> jf-ep-sib — full sync only records MediaSource "
-            "aliases (item_sibling_pairs) and filter_primary_versions drops "
-            "the alternate episode item before any writer sees it"
-        )
+    # ---- sibling_map jf-ep-sib-alt -> jf-ep-sib -----------------------------
+    # The brief's pair, asserted after full sync exactly as worded.  The
+    # fixture models jf-ep-sib as a merged two-version episode whose second
+    # MediaSource Id is the sibling id jf-ep-sib-alt (e2e/fixtures/library.py),
+    # so the full sync records the row directly from item_sibling_pairs and
+    # delta-time reconcile_siblings (refresh_item_versions) re-asserts it.
+    # Task 9 note: "toggle played on jf-ep-sib-alt only" must drive the
+    # sibling id through the harness's playback-stop EVENT / userdata delta —
+    # a source id is not an item, so POST /__admin/mutate set_played rejects
+    # it; the played state then reaches the PRIMARY's file via
+    # resolve_file_id's lookup_sibling fallback (probe-verified).
     assert ("jf-ep-sib-alt", "jf-ep-sib") in sibling_pairs
 
 

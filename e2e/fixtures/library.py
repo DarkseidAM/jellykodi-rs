@@ -372,6 +372,31 @@ def build_library() -> Library:
             item.update(extra)
         return item
 
+    # -- Sibling versions: jf-ep-sib is a merged two-version episode.  Real
+    #    Jellyfin surfaces the alternate version's id as a MediaSource of the
+    #    primary item (the alternate item itself is hidden from library
+    #    queries), so the sibling id ``jf-ep-sib-alt`` lives here as the second
+    #    version's MediaSource Id instead of a separate twin item.  This is the
+    #    shape that produces the plan's sibling_map row
+    #    ``jf-ep-sib-alt -> jf-ep-sib`` (schema.rs::item_sibling_pairs maps
+    #    MediaSources[].Id -> item.id) and lets a sibling-keyed played state
+    #    reach the primary's file via resolve_file_id's lookup_sibling fallback.
+    sib = episode("jf-ep-sib", "JF Ep Sib", "jf-s1", 1, 3, _user_data())
+    sib["MediaSources"].append(
+        _source(
+            "jf-ep-sib-alt",
+            "jf-ep-sib",
+            "720p AVC AAC",
+            [
+                _video_stream("h264", 1280, 720, 0),
+                _audio_stream("aac", 2, 1),
+            ],
+            bitrate=3_000_000,
+            size=1_000_000_000,
+        )
+    )
+    sib["MediaSourceCount"] = 2
+
     episodes = [
         episode("jf-ep-intro", "JF Ep Intro", "jf-s0", 0, 1, _user_data(), with_primary_image=True,
                 extra={
@@ -397,9 +422,7 @@ def build_library() -> Library:
         episode("jf-ep-b", "JF Ep B", "jf-s1", 1, 2,
                 _user_data(play_count=1, position_ticks=6_000_000_000,
                            last_played="2025-01-10T20:00:00.000Z")),
-        episode("jf-ep-sib", "JF Ep Sib", "jf-s1", 1, 3, _user_data()),
-        episode("jf-ep-sib-alt", "JF Ep Sib", "jf-s1", 1, 3, _user_data(),
-                extra={"PrimaryVersionId": "jf-ep-sib"}),
+        sib,
     ]
 
     # -- BoxSet: two movies, reached via ParentId=jf-boxset&IncludeItemTypes=Movie.
