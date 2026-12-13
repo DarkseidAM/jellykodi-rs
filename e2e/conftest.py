@@ -1,6 +1,60 @@
 import pathlib
 import pytest
+import shutil
+import tempfile
+
+from e2e.harness.kodi_db import make_myvideos150
+from e2e.harness.kodi_home import KodiHome
+from e2e.harness.ipc import ipc_send
+from e2e.harness.sidecar import build_sidecar
 
 @pytest.fixture(scope="session")
 def repo_root() -> pathlib.Path:
     return pathlib.Path(__file__).resolve().parents[1]
+
+@pytest.fixture(scope="session")
+def fake_jellyfin():
+    import asyncio, threading
+    from e2e.fakejellyfin.app import start_fake
+    from e2e.fixtures.library import build_library
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    holder = {}
+    def runner():
+        asyncio.set_event_loop(loop)
+        holder["fake"] = loop.run_until_complete(start_fake(build_library()))
+        ready.set()
+        loop.run_forever()
+    threading.Thread(target=runner, daemon=True).start()
+    ready.wait(30)
+    yield holder["fake"]
+    loop.call_soon_threadsafe(loop.stop)
+
+@pytest.fixture()
+def kodi_home(repo_root):
+    # Unix sockets cap sun_path at 108 bytes and the fixed profile layout
+    # (.../userdata/addon_data/plugin.video.jellykodi/jellykodi.sock = 58 bytes)
+    # cannot fit under pytest's deep tmp_path dirs, so the home lives at a short
+    # per-test temp root instead (cleaned up when the fixture tears down).
+    root = pathlib.Path(tempfile.mkdtemp(prefix="e2e-kh-"))
+    try:
+        home = KodiHome(root)
+        make_myvideos150(home.database / "MyVideos150.db", repo_root)
+        yield home
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+@pytest.fixture()
+def sidecar(repo_root, kodi_home, fake_jellyfin):
+    sc = build_sidecar(repo_root, kodi_home, fake_jellyfin.base_url)
+    try:
+        sc.wait_ready()
+        yield sc
+    finally:
+        sc.stop()
+
+@pytest.fixture()
+def ipc(sidecar):
+    def _ipc(command: str, timeout: float = 30.0):
+        return ipc_send(sidecar.socket_path, command, timeout)
+    return _ipc

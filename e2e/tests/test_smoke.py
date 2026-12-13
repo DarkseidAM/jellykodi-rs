@@ -54,3 +54,22 @@ def test_fake_next_up_enable_resumable_has_observable_effect():
         finally:
             await fake.close()
     asyncio.run(run())
+
+def test_sidecar_starts_and_reports_status(sidecar, ipc):
+    st = ipc("STATUS")
+    assert st["online"] is True
+    assert st["server"] == sidecar.server_url
+    assert st["jellyfin_api"].startswith("12")
+    assert st["syncing"] in (True, False)
+    assert set(st) >= {"online","syncing","last_error","last_full_sync","library_items",
+                       "library_gen","widget_gen","needs_restart","sync_progress","server",
+                       "jellyfin_api","pid","uptime_secs"}
+
+def test_unknown_command_returns_error_shape(ipc):
+    assert ipc("NOPE") == {"error": "unknown command: NOPE"}
+
+def test_every_documented_command_is_dispatched(ipc):
+    # Regression guard: the full command table must stay routable.
+    for cmd in ("PLAYED jf-movie-1080", "FAVORITE jf-movie-1080", "HELLO 1234", "RESYNC"):
+        reply = ipc(cmd)
+        assert "error" not in reply, (cmd, reply)
