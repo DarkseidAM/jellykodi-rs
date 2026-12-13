@@ -1,0 +1,102 @@
+"""Admin control plane for the fake Jellyfin server (``/__admin/*``).
+
+Never hit by the sidecar; the e2e harness uses it to drive the fake:
+``reset``, ``mutate``, ``ws``, ``fault``, ``faults/clear``, ``requests``,
+``state``.  The plane needs no auth, is exempt from fault injection (so the
+harness can always recover), and is not recorded in ``FakeJellyfin.requests``
+(that log is sidecar traffic only).
+"""
+
+from __future__ import annotations
+
+import json
+
+from aiohttp import web
+
+#: Shared application key for the ``FakeJellyfin`` handle.
+FAKE_KEY: web.AppKey = web.AppKey("fake", object)
+
+
+def setup_admin(app: web.Application, fake) -> None:
+    app[FAKE_KEY] = fake
+    app.router.add_post("/__admin/reset", _reset)
+    app.router.add_post("/__admin/mutate", _mutate)
+    app.router.add_post("/__admin/ws", _ws)
+    app.router.add_post("/__admin/fault", _fault)
+    app.router.add_post("/__admin/faults/clear", _faults_clear)
+    app.router.add_get("/__admin/requests", _requests)
+    app.router.add_get("/__admin/state", _state)
+
+
+def _fake(request: web.Request):
+    return request.app[FAKE_KEY]
+
+
+async def _reset(request: web.Request) -> web.Response:
+    _fake(request).reset()
+    return web.json_response({"ok": True})
+
+
+async def _mutate(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    try:
+        body = await _json_body(request)
+        op = body.pop("op", None)
+        if not op:
+            raise ValueError("body must include an 'op' field")
+        item = fake.library.mutate(op, **body)
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "item": item})
+
+
+async def _ws(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    try:
+        message = await _json_body(request)
+    except json.JSONDecodeError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    fake.push_ws(message)
+    return web.json_response({"ok": True, "clients": fake.ws_client_count})
+
+
+async def _fault(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    try:
+        body = await _json_body(request)
+        fault = fake.set_fault(
+            body.get("path_needle", ""),
+            status=body.get("status"),
+            delay_ms=body.get("delay_ms"),
+        )
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    return web.json_response({"ok": True, "fault": fault.as_dict()})
+
+
+async def _faults_clear(request: web.Request) -> web.Response:
+    _fake(request).clear_faults()
+    return web.json_response({"ok": True, "faults": []})
+
+
+async def _requests(request: web.Request) -> web.Response:
+    return web.json_response({"requests": _fake(request).requests})
+
+
+async def _state(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    return web.json_response(
+        {
+            "library": fake.library.state(),
+            "faults": fake.faults.snapshot(),
+            "requests": len(fake.requests),
+            "ws_clients": fake.ws_client_count,
+        }
+    )
+
+
+async def _json_body(request: web.Request) -> dict:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    return body

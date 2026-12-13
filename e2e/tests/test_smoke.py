@@ -1,3 +1,41 @@
 def test_repo_layout(repo_root):
     assert (repo_root / "Cargo.toml").is_file()
     assert (repo_root / "plugin.video.jellykodi" / "default.py").is_file()
+
+import asyncio, json, urllib.request, urllib.error
+from e2e.fakejellyfin.app import start_fake
+from e2e.fixtures.library import build_library
+
+def _get(url):
+    with urllib.request.urlopen(url) as r:
+        return json.loads(r.read())
+
+def test_fake_serves_media_browser_auth_and_items():
+    async def run():
+        fake = await start_fake(build_library())
+        try:
+            info = _get(fake.base_url + "/System/Info/Public")
+            assert info["Version"].startswith("12.")
+            page = _get(fake.base_url + "/Users/u1/Items?Recursive=true&IncludeItemTypes=Movie&StartIndex=0&Limit=10&EnableTotalRecordCount=true")
+            assert page["TotalRecordCount"] >= 3
+            assert all(i["Type"] == "Movie" for i in page["Items"])
+            latest = _get(fake.base_url + "/Users/u1/Items/Latest?Limit=5&GroupItems=false")
+            assert isinstance(latest, list)
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+def test_fake_rejects_non_media_browser_auth():
+    async def run():
+        fake = await start_fake(build_library())
+        try:
+            req = urllib.request.Request(fake.base_url + "/System/Info/Public")
+            req.add_header("Authorization", 'X-Emby-Token abc')
+            try:
+                urllib.request.urlopen(req)
+                raise AssertionError("expected 401")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401
+        finally:
+            await fake.close()
+    asyncio.run(run())
