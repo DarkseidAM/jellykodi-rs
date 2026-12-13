@@ -159,7 +159,12 @@ class Library:
         return self._page(items, q)
 
     def next_up(self, query: dict) -> dict:
-        """``GET /Shows/NextUp``: episodes following an in-progress episode."""
+        """``GET /Shows/NextUp``: episodes following an in-progress episode.
+
+        A resumable candidate (``PlaybackPositionTicks > 0``) is included by
+        default (``EnableResumable`` absent or true) and excluded when
+        ``EnableResumable=false``.
+        """
         q = _norm_query(query)
         ordered = self._series_order(
             [i for i in self._items.values() if i.get("Type") == "Episode"]
@@ -171,7 +176,7 @@ class Library:
                 continue
             for candidate in ordered[pos + 1 :]:
                 data = candidate.get("UserData") or {}
-                if data.get("Played") or self._in_progress(candidate):
+                if data.get("Played"):
                     continue
                 if self._is_missing(candidate) or self._is_unaired(candidate):
                     continue

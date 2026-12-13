@@ -39,3 +39,18 @@ def test_fake_rejects_non_media_browser_auth():
         finally:
             await fake.close()
     asyncio.run(run())
+
+def test_fake_next_up_enable_resumable_has_observable_effect():
+    async def run():
+        library = build_library()
+        fake = await start_fake(library)
+        try:
+            # Make the NextUp candidate after in-progress jf-ep-b resumable.
+            library.mutate("set_position_ticks", id="jf-ep-sib", ticks=1_000_000_000)
+            default = _get(fake.base_url + "/Shows/NextUp")
+            assert [i["Id"] for i in default["Items"]] == ["jf-ep-sib"]
+            excluded = _get(fake.base_url + "/Shows/NextUp?EnableResumable=false")
+            assert "jf-ep-sib" not in [i["Id"] for i in excluded["Items"]]
+        finally:
+            await fake.close()
+    asyncio.run(run())
