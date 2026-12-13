@@ -7,17 +7,17 @@ use crate::state::AppState;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
 pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
-    let mut backoff = Duration::from_secs(1);
+    let tuning = state.tuning();
+    let mut backoff = tuning.ws_reconnect_initial;
     loop {
         match connect_and_serve(&client, &state).await {
             Ok(()) => {
-                backoff = Duration::from_secs(1);
+                backoff = tuning.ws_reconnect_initial;
             }
             Err(e) => {
                 warn!("jellyfin websocket error: {e}");
@@ -25,7 +25,7 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
             }
         }
         sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        backoff = (backoff * 2).min(tuning.ws_reconnect_max);
     }
 }
 

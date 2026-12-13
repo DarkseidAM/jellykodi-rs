@@ -109,6 +109,8 @@ async fn dispatch(
             },
             "server": client.base_url(),
             "jellyfin_api": "12.x",
+            "pid": std::process::id(),
+            "uptime_secs": state.uptime_secs(),
         }));
     }
     if line == "RESYNC" {
@@ -361,4 +363,36 @@ pub async fn apply_stop_local_update(
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn status_reports_pid_and_monotonic_uptime() {
+        let cfg = Config {
+            server_url: "https://example.test".into(),
+            user_id: "u".into(),
+            access_token: "t".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        let first = dispatch("STATUS", &client, &state).await.unwrap();
+        let second = dispatch("STATUS", &client, &state).await.unwrap();
+
+        for status in [&first, &second] {
+            assert_eq!(status["pid"].as_u64(), Some(u64::from(std::process::id())));
+            assert!(status["uptime_secs"].is_u64());
+        }
+        let first_uptime = first["uptime_secs"].as_u64().unwrap();
+        let second_uptime = second["uptime_secs"].as_u64().unwrap();
+        assert!(
+            second_uptime >= first_uptime,
+            "uptime_secs must be monotonic: {second_uptime} < {first_uptime}"
+        );
+    }
 }

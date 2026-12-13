@@ -105,12 +105,8 @@ pub async fn request_widget_refresh(
 
 /// Upper bound for a manual refresh. Kodi's REFRESH_WIDGETS socket timeout is
 /// 30s; stay below it so the daemon returns an error instead of letting the
-/// socket time out. Shortened in tests.
-#[cfg(not(test))]
-const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
-#[cfg(test)]
-const WIDGET_NOW_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
-
+/// socket time out. Configurable via `Config::widget_now_timeout_secs`.
+///
 /// Rebuild widgets now. Manual and startup callers run their own pass instead of
 /// waiting behind a background refresh, so two slow runs cannot stack past
 /// Kodi's socket timeout. Concurrent publications are ordered by start
@@ -120,7 +116,12 @@ pub async fn refresh_widgets_now(
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
-    match tokio::time::timeout(WIDGET_NOW_TIMEOUT, refresh_widgets(client, state, scope)).await {
+    match tokio::time::timeout(
+        state.tuning().widget_now_timeout,
+        refresh_widgets(client, state, scope),
+    )
+    .await
+    {
         Ok(result) => result,
         Err(_) => Err(JellyError::Other("widget refresh timed out".into())),
     }
@@ -128,18 +129,14 @@ pub async fn refresh_widgets_now(
 
 /// Startup prime budget. The service allows 90s for the prime, so a healthy
 /// rebuild that needs more than the interactive command's 25s can complete.
-#[cfg(not(test))]
-const WIDGET_PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(80);
-#[cfg(test)]
-const WIDGET_PRIME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_500);
-
+/// Configurable via `Config::widget_prime_timeout_secs`.
 pub async fn refresh_widgets_prime(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
 ) -> Result<()> {
     match tokio::time::timeout(
-        WIDGET_PRIME_TIMEOUT,
+        state.tuning().widget_prime_timeout,
         refresh_widgets_inner(client, state, scope, true),
     )
     .await
@@ -1341,10 +1338,11 @@ mod tests {
     }
 
     use crate::config::Config;
-    use crate::state::WidgetScope;
+    use crate::state::{Tuning, WidgetScope};
     use serde_json::json;
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     struct MockJellyfin {
         base: String,
@@ -1665,7 +1663,11 @@ mod tests {
     #[tokio::test]
     async fn refresh_widgets_now_times_out_on_a_slow_server() {
         let mock = spawn_mock_with(None, Some(("/UserItems/Resume", 2000)));
-        let (client, state) = client_and_state(&mock);
+        let (client, _) = client_and_state(&mock);
+        let state = AppState::with_tuning(Tuning {
+            widget_now_timeout: Duration::from_millis(300),
+            ..Tuning::default()
+        });
 
         let started = std::time::Instant::now();
         let result = refresh_widgets_now(&client, &state, WidgetScope::UserData).await;

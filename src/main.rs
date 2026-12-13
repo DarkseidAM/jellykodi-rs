@@ -10,7 +10,7 @@ mod widgets;
 use clap::Parser;
 use config::Config;
 use jellyfin::JellyfinClient;
-use state::AppState;
+use state::{AppState, Tuning};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
@@ -67,7 +67,7 @@ async fn main() {
         }
     }
 
-    let state = AppState::new();
+    let state = AppState::with_tuning(Tuning::from_config(&cfg));
     state.set_online(true);
     *state.library_paths.write().await = Some(crate::state::LibraryPaths {
         kodi_db_dir: cfg.kodi_db_dir.clone(),

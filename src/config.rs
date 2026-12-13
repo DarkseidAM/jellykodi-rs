@@ -24,6 +24,41 @@ pub struct Config {
     pub sync_concurrency_playing: usize,
     pub cast_limit: usize,
     pub kodisync_poll_secs: u64,
+    /// Timeout for the interactive widget refresh (REFRESH_WIDGETS).
+    #[serde(default = "default_widget_now_timeout_secs")]
+    pub widget_now_timeout_secs: u64,
+    /// Timeout for the startup widget prime (PRIME_WIDGETS).
+    #[serde(default = "default_widget_prime_timeout_secs")]
+    pub widget_prime_timeout_secs: u64,
+    /// Initial WebSocket reconnect backoff.
+    #[serde(default = "default_ws_reconnect_initial_ms")]
+    pub ws_reconnect_initial_ms: u64,
+    /// Maximum WebSocket reconnect backoff.
+    #[serde(default = "default_ws_reconnect_max_ms")]
+    pub ws_reconnect_max_ms: u64,
+    /// KodiSyncQueue publish delay subtracted from delta checkpoints.
+    #[serde(default = "default_kodisync_publish_delay_secs")]
+    pub kodisync_publish_delay_secs: i64,
+}
+
+fn default_widget_now_timeout_secs() -> u64 {
+    25
+}
+
+fn default_widget_prime_timeout_secs() -> u64 {
+    80
+}
+
+fn default_ws_reconnect_initial_ms() -> u64 {
+    1000
+}
+
+fn default_ws_reconnect_max_ms() -> u64 {
+    60_000
+}
+
+fn default_kodisync_publish_delay_secs() -> i64 {
+    5
 }
 
 impl Default for Config {
@@ -46,6 +81,11 @@ impl Default for Config {
             sync_concurrency_playing: 1,
             cast_limit: 15,
             kodisync_poll_secs: 300,
+            widget_now_timeout_secs: default_widget_now_timeout_secs(),
+            widget_prime_timeout_secs: default_widget_prime_timeout_secs(),
+            ws_reconnect_initial_ms: default_ws_reconnect_initial_ms(),
+            ws_reconnect_max_ms: default_ws_reconnect_max_ms(),
+            kodisync_publish_delay_secs: default_kodisync_publish_delay_secs(),
         }
     }
 }
@@ -89,5 +129,45 @@ mod tests {
         assert_eq!(loaded.user_id, "user");
         assert_eq!(loaded.access_token, "token");
         assert_eq!(loaded.server_url, "https://example.test");
+    }
+
+    #[test]
+    fn legacy_config_without_new_fields_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        // Exactly the 15 fields a deployed device config.json has today.
+        let legacy = serde_json::json!({
+            "server_url": "https://example.test",
+            "user_id": "u",
+            "access_token": "t",
+            "device_id": "d",
+            "device_name": "CoreELEC",
+            "socket_path": "/tmp/s.sock",
+            "kodi_db_dir": "/tmp/db",
+            "staging_dir": "/tmp/staging",
+            "map_db_path": "/tmp/map.db",
+            "playback_timeout_secs": 20,
+            "http_timeout_secs": 60,
+            "sync_page_size": 300,
+            "sync_concurrency": 4,
+            "sync_concurrency_playing": 1,
+            "cast_limit": 15,
+            "kodisync_poll_secs": 300
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.widget_now_timeout_secs, 25);
+        assert_eq!(cfg.widget_prime_timeout_secs, 80);
+        assert_eq!(cfg.ws_reconnect_initial_ms, 1000);
+        assert_eq!(cfg.ws_reconnect_max_ms, 60_000);
+        assert_eq!(cfg.kodisync_publish_delay_secs, 5);
+    }
+
+    #[test]
+    fn config_missing_a_required_field_still_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"server_url":"https://x","user_id":"u","access_token":"t"}"#).unwrap();
+        assert!(Config::load(&path).is_err());
     }
 }

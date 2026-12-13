@@ -1,9 +1,11 @@
+use crate::config::Config;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock};
 
 #[derive(Debug, Clone, Default)]
@@ -17,6 +19,41 @@ pub struct SyncProgress {
     pub pass: String,
     pub written: u64,
     pub total: u64,
+}
+
+/// Timing knobs that the E2E harness shortens for fast, deterministic runs.
+/// `Default` carries the production values used by a deployed device.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    pub widget_now_timeout: Duration,
+    pub widget_prime_timeout: Duration,
+    pub ws_reconnect_initial: Duration,
+    pub ws_reconnect_max: Duration,
+    pub kodisync_publish_delay_secs: i64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            widget_now_timeout: Duration::from_secs(25),
+            widget_prime_timeout: Duration::from_secs(80),
+            ws_reconnect_initial: Duration::from_secs(1),
+            ws_reconnect_max: Duration::from_secs(60),
+            kodisync_publish_delay_secs: 5,
+        }
+    }
+}
+
+impl Tuning {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            widget_now_timeout: Duration::from_secs(cfg.widget_now_timeout_secs),
+            widget_prime_timeout: Duration::from_secs(cfg.widget_prime_timeout_secs),
+            ws_reconnect_initial: Duration::from_millis(cfg.ws_reconnect_initial_ms),
+            ws_reconnect_max: Duration::from_millis(cfg.ws_reconnect_max_ms),
+            kodisync_publish_delay_secs: cfg.kodisync_publish_delay_secs,
+        }
+    }
 }
 
 /// Widget refresh work can be split by what drives it. `Full` also rebuilds
@@ -199,10 +236,21 @@ pub struct AppState {
     /// Bumped when the stop fast path publishes widget data so the Kodi service
     /// can trigger a late re-read if its first read raced the publication.
     widget_gen: AtomicU64,
+    /// Timing knobs fixed at construction (no lock needed).
+    tuning: Tuning,
+    /// Process start, for `STATUS` uptime reporting.
+    started_at: Instant,
 }
 
 impl AppState {
+    /// Construct with production defaults. Production builds use
+    /// `with_tuning` (config-driven); this constructor exists for tests.
+    #[cfg(test)]
     pub fn new() -> Arc<Self> {
+        Self::with_tuning(Tuning::default())
+    }
+
+    pub fn with_tuning(tuning: Tuning) -> Arc<Self> {
         Arc::new(Self {
             online: AtomicBool::new(false),
             playing: AtomicBool::new(false),
@@ -243,7 +291,19 @@ impl AppState {
             stop_refresh_in_flight: AtomicU64::new(0),
             stop_refresh_done: tokio::sync::watch::channel(0).0,
             widget_gen: AtomicU64::new(0),
+            tuning,
+            started_at: Instant::now(),
         })
+    }
+
+    /// Timing knobs fixed at construction.
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
+    }
+
+    /// Seconds elapsed since this `AppState` was constructed.
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
     }
 
     /// Gate held across stop reporting, the follow-up item fetch, and the Kodi write.
@@ -649,6 +709,34 @@ impl Drop for SyncingGuard<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuning_default_is_the_production_values() {
+        let t = Tuning::default();
+        assert_eq!(t.widget_now_timeout, Duration::from_secs(25));
+        assert_eq!(t.widget_prime_timeout, Duration::from_secs(80));
+        assert_eq!(t.ws_reconnect_initial, Duration::from_millis(1000));
+        assert_eq!(t.ws_reconnect_max, Duration::from_millis(60_000));
+        assert_eq!(t.kodisync_publish_delay_secs, 5);
+    }
+
+    #[test]
+    fn tuning_from_config_maps_fields() {
+        let cfg = Config {
+            widget_now_timeout_secs: 1,
+            widget_prime_timeout_secs: 2,
+            ws_reconnect_initial_ms: 3,
+            ws_reconnect_max_ms: 4,
+            kodisync_publish_delay_secs: 0,
+            ..Config::default()
+        };
+        let t = Tuning::from_config(&cfg);
+        assert_eq!(t.widget_now_timeout, Duration::from_secs(1));
+        assert_eq!(t.widget_prime_timeout, Duration::from_secs(2));
+        assert_eq!(t.ws_reconnect_initial, Duration::from_millis(3));
+        assert_eq!(t.ws_reconnect_max, Duration::from_millis(4));
+        assert_eq!(t.kodisync_publish_delay_secs, 0);
+    }
 
     #[tokio::test]
     async fn optimistic_update_cw_updates_and_moves_to_front() {
