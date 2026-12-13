@@ -75,6 +75,7 @@ class FakeJellyfin:
         self.faults = FaultModel()
         self._runner: web.AppRunner | None = None
         self._websockets: set[web.WebSocketResponse] = set()
+        self._ws_transports: dict = {}
         self._ws_queue: asyncio.Queue[str] = asyncio.Queue()
         self._dispatcher: asyncio.Task | None = None
         self._ps_counter = 0
@@ -103,6 +104,25 @@ class FakeJellyfin:
 
     def set_fault(self, path_needle: str, status: int | None = None, delay_ms: int | None = None):
         return self.faults.set(path_needle, status=status, delay_ms=delay_ms)
+
+    async def close_ws_clients(self) -> int:
+        """Force-close every connected WebSocket as a dropped socket (Task 9).
+
+        Closing the underlying transport sends a TCP FIN with no WebSocket
+        CLOSE frame, so the client's read fails like a lost connection (its
+        reconnect path) instead of completing the close handshake.  Driven by
+        ``POST /__admin/ws/close``.
+        """
+        closed = 0
+        for ws in list(self._websockets):
+            transport = self._ws_transports.pop(ws, None)
+            self._websockets.discard(ws)
+            if transport is not None:
+                transport.close()
+            else:
+                await ws.close()
+            closed += 1
+        return closed
 
     def clear_faults(self) -> None:
         self.faults.clear()
@@ -455,6 +475,8 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(autoping=True)
     await ws.prepare(request)
     fake._websockets.add(ws)
+    # Track the transport for FakeJellyfin.close_ws_clients (POST /__admin/ws/close).
+    fake._ws_transports[ws] = request.transport
     try:
         await ws.send_json({"MessageType": "ForceKeepAlive"})
         async for msg in ws:
@@ -470,6 +492,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 break
     finally:
         fake._websockets.discard(ws)
+        fake._ws_transports.pop(ws, None)
     return ws
 
 

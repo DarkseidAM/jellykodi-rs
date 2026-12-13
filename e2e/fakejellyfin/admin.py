@@ -1,8 +1,8 @@
 """Admin control plane for the fake Jellyfin server (``/__admin/*``).
 
 Never hit by the sidecar; the e2e harness uses it to drive the fake:
-``reset``, ``mutate``, ``ws``, ``fault``, ``faults/clear``, ``requests``,
-``state``.  The plane needs no auth, is exempt from fault injection (so the
+``reset``, ``mutate``, ``ws``, ``ws/close``, ``fault``, ``faults/clear``,
+``requests``, ``state``.  The plane needs no auth, is exempt from fault injection (so the
 harness can always recover), and is not recorded in ``FakeJellyfin.requests``
 (that log is sidecar traffic only).
 """
@@ -22,6 +22,7 @@ def setup_admin(app: web.Application, fake) -> None:
     app.router.add_post("/__admin/reset", _reset)
     app.router.add_post("/__admin/mutate", _mutate)
     app.router.add_post("/__admin/ws", _ws)
+    app.router.add_post("/__admin/ws/close", _ws_close)
     app.router.add_post("/__admin/fault", _fault)
     app.router.add_post("/__admin/faults/clear", _faults_clear)
     app.router.add_get("/__admin/requests", _requests)
@@ -58,6 +59,13 @@ async def _ws(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     fake.push_ws(message)
     return web.json_response({"ok": True, "clients": fake.ws_client_count})
+
+
+async def _ws_close(request: web.Request) -> web.Response:
+    """Force-close every client socket (Task 9 reconnect coverage)."""
+    fake = _fake(request)
+    closed = await fake.close_ws_clients()
+    return web.json_response({"ok": True, "closed": closed})
 
 
 async def _fault(request: web.Request) -> web.Response:
