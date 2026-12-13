@@ -2,8 +2,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::RwLock as StdRwLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{Notify, RwLock};
 
 #[derive(Debug, Clone, Default)]
@@ -19,6 +19,114 @@ pub struct SyncProgress {
     pub total: u64,
 }
 
+/// Widget refresh work can be split by what drives it. `Full` also rebuilds
+/// library-derived widgets (all BoxSets, People) that do not change on userdata
+/// events. The derived ordering makes a queued `Full` dominate an earlier
+/// `UserData` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WidgetScope {
+    UserData,
+    Full,
+}
+
+#[derive(Default)]
+struct WidgetRefresh {
+    running: bool,
+    running_scope: Option<WidgetScope>,
+    pending: Option<WidgetScope>,
+}
+
+/// Leadership of the widget-refresh single-flight for event-driven refreshes.
+/// `complete()` hands out the next queued scope or goes idle. Dropping a
+/// cancelled leader releases ownership; pending work is preserved.
+pub struct WidgetRefreshLeader<'a> {
+    state: &'a AppState,
+    scope: WidgetScope,
+    finished: bool,
+}
+
+impl WidgetRefreshLeader<'_> {
+    pub fn scope(&self) -> WidgetScope {
+        self.scope
+    }
+
+    /// Take the next pending scope, or go idle and wake waiters.
+    pub fn complete(&mut self) -> Option<WidgetScope> {
+        let next = {
+            let mut st = self
+                .state
+                .widget_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next = st.pending.take();
+            st.running_scope = next;
+            if next.is_none() {
+                st.running = false;
+            }
+            next
+        };
+        match next {
+            Some(scope) => {
+                self.scope = scope;
+                Some(scope)
+            }
+            None => {
+                self.finished = true;
+                self.state.widget_refresh_done.notify_one();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for WidgetRefreshLeader<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut st = self
+                .state
+                .widget_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.running_scope = None;
+        }
+        self.state.widget_refresh_done.notify_one();
+    }
+}
+
+/// Independent freshness groups for the stop-shared widget keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopWidgetGroup {
+    Generic,
+    Movie,
+    Episode,
+}
+
+/// Keeps `WIDGET` reads blocked until an in-flight stop fast path publishes.
+/// Registered by the IPC handler before it replies, then handed to the fast
+/// path task so it can be released as soon as the generic keys are published.
+pub struct StopRefreshGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for StopRefreshGuard {
+    fn drop(&mut self) {
+        if self
+            .state
+            .stop_refresh_in_flight
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+        {
+            self.state
+                .stop_refresh_done
+                .send_modify(|version| *version = version.wrapping_add(1));
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct StatusSnapshot {
     pub online: bool,
@@ -27,6 +135,7 @@ pub struct StatusSnapshot {
     pub last_full_sync: Option<String>,
     pub library_items: u64,
     pub library_gen: u64,
+    pub widget_gen: u64,
     pub needs_restart: bool,
 }
 
@@ -57,6 +166,39 @@ pub struct AppState {
     stop_gates: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Epoch at which a local userdata update began, keyed by item id.
     userdata_begun: std::sync::Mutex<HashMap<String, u64>>,
+    /// Single-flight bookkeeping for widget refreshes.
+    widget_refresh: StdMutex<WidgetRefresh>,
+    /// Wakes callers waiting for the current widget refresh leader to go idle.
+    widget_refresh_done: Notify,
+    /// Monotonic counter of Jellyfin `LibraryChanged` events.
+    library_changed_gen: AtomicU64,
+    /// Highest `LibraryChanged` generation covered by a successful Full rebuild.
+    library_changed_acked: AtomicU64,
+    /// Monotonic sequence assigned to each widget refresh start.
+    widget_snapshot_seq: AtomicU64,
+    /// Newest refresh sequence that published non-stop primary widget keys.
+    widget_publish_seq: AtomicU64,
+    /// Per-key watermarks for independently published auxiliary widgets.
+    random_movies_seq: AtomicU64,
+    random_shows_seq: AtomicU64,
+    unplayed_seq: AtomicU64,
+    /// Per-key watermarks for the Full-only library widgets.
+    collections_seq: AtomicU64,
+    cast_seq: AtomicU64,
+    /// Library generation covered by each cached Full-only widget.
+    collections_gen: AtomicU64,
+    cast_gen: AtomicU64,
+    /// Newest refresh sequence that published each stop-shared group.
+    stop_generic_seq: AtomicU64,
+    stop_movie_seq: AtomicU64,
+    stop_episode_seq: AtomicU64,
+    /// Number of in-flight stop fast-path refreshes.
+    stop_refresh_in_flight: AtomicU64,
+    /// Bumped when the last in-flight stop fast path finishes.
+    stop_refresh_done: tokio::sync::watch::Sender<u64>,
+    /// Bumped when the stop fast path publishes widget data so the Kodi service
+    /// can trigger a late re-read if its first read raced the publication.
+    widget_gen: AtomicU64,
 }
 
 impl AppState {
@@ -82,6 +224,25 @@ impl AppState {
             userdata_lock: tokio::sync::Mutex::new(()),
             stop_gates: tokio::sync::Mutex::new(HashMap::new()),
             userdata_begun: std::sync::Mutex::new(HashMap::new()),
+            widget_refresh: StdMutex::new(WidgetRefresh::default()),
+            widget_refresh_done: Notify::new(),
+            library_changed_gen: AtomicU64::new(0),
+            library_changed_acked: AtomicU64::new(0),
+            widget_snapshot_seq: AtomicU64::new(0),
+            widget_publish_seq: AtomicU64::new(0),
+            random_movies_seq: AtomicU64::new(0),
+            random_shows_seq: AtomicU64::new(0),
+            unplayed_seq: AtomicU64::new(0),
+            collections_seq: AtomicU64::new(0),
+            cast_seq: AtomicU64::new(0),
+            collections_gen: AtomicU64::new(0),
+            cast_gen: AtomicU64::new(0),
+            stop_generic_seq: AtomicU64::new(0),
+            stop_movie_seq: AtomicU64::new(0),
+            stop_episode_seq: AtomicU64::new(0),
+            stop_refresh_in_flight: AtomicU64::new(0),
+            stop_refresh_done: tokio::sync::watch::channel(0).0,
+            widget_gen: AtomicU64::new(0),
         })
     }
 
@@ -257,6 +418,7 @@ impl AppState {
             last_full_sync: self.last_full_sync.read().await.clone(),
             library_items: *self.library_items.read().await,
             library_gen: self.library_gen.load(Ordering::SeqCst),
+            widget_gen: self.widget_gen.load(Ordering::SeqCst),
             needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }
@@ -310,6 +472,168 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Elect the caller as the widget-refresh leader, or merge the request into
+    /// the pending scope when a refresh is already running. Only the leader
+    /// performs network work; dropping the returned guard releases leadership,
+    /// so a cancelled or aborted leader cannot wedge the shared state.
+    pub async fn begin_widget_refresh(
+        &self,
+        scope: WidgetScope,
+    ) -> Option<WidgetRefreshLeader<'_>> {
+        let mut st = self
+            .widget_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.running {
+            st.pending = Some(st.pending.map_or(scope, |pending| pending.max(scope)));
+            return None;
+        }
+        let scope = st
+            .pending
+            .take()
+            .map_or(scope, |pending| pending.max(scope));
+        st.running = true;
+        st.running_scope = Some(scope);
+        Some(WidgetRefreshLeader {
+            state: self,
+            scope,
+            finished: false,
+        })
+    }
+
+    /// Record a Jellyfin `LibraryChanged` event so the next delta refresh rebuilds
+    /// library-derived widgets too. Acknowledged only when a Full rebuild
+    /// publishes successfully.
+    pub fn mark_library_changed(&self) {
+        self.library_changed_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn library_changed_gen(&self) -> u64 {
+        self.library_changed_gen.load(Ordering::SeqCst)
+    }
+
+    pub fn has_library_changed(&self) -> bool {
+        self.library_changed_gen.load(Ordering::SeqCst)
+            > self.library_changed_acked.load(Ordering::SeqCst)
+    }
+
+    /// Acknowledge every `LibraryChanged` event up to `generation`. Newer events
+    /// that arrived while the rebuild was running remain pending.
+    pub fn ack_library_changed(&self, generation: u64) {
+        self.library_changed_acked
+            .fetch_max(generation, Ordering::SeqCst);
+    }
+
+    /// Sequence assigned to a widget refresh at start time. Later-started
+    /// refreshes publish newer snapshots.
+    pub fn next_widget_snapshot(&self) -> u64 {
+        self.widget_snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// True when `seq` is the newest refresh that started for this stop group.
+    /// Callers hold the widget map write lock; advancing one group never rejects
+    /// an older result for another group.
+    pub fn publish_stop_snapshot(&self, seq: u64, group: StopWidgetGroup) -> bool {
+        let watermark = match group {
+            StopWidgetGroup::Generic => &self.stop_generic_seq,
+            StopWidgetGroup::Movie => &self.stop_movie_seq,
+            StopWidgetGroup::Episode => &self.stop_episode_seq,
+        };
+        seq > watermark.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    /// Publish non-stop primary widget keys only when no newer-started refresh
+    /// has already done so. A manual refresh can run concurrently with a
+    /// background refresh; the later start wins.
+    pub fn publish_widget_seq(&self, seq: u64) -> bool {
+        seq >= self.widget_publish_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    /// Auxiliary widgets publish independently: a newer pass that only wrote
+    /// primary keys must not block an older pass's successful auxiliary result.
+    pub fn publish_random_movies_seq(&self, seq: u64) -> bool {
+        seq >= self.random_movies_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_random_shows_seq(&self, seq: u64) -> bool {
+        seq >= self.random_shows_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_unplayed_seq(&self, seq: u64) -> bool {
+        seq >= self.unplayed_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    /// `collections` and `cast` are Full-only and independently fetched. A
+    /// UserData run never touches them, and a failed fetch must not advance
+    /// their watermark. A later-started pass cannot replace cached data with an
+    /// older library generation.
+    pub fn publish_collections_seq(&self, seq: u64, generation: u64) -> bool {
+        self.publish_library_seq(
+            &self.collections_seq,
+            &self.collections_gen,
+            seq,
+            generation,
+        )
+    }
+
+    pub fn publish_cast_seq(&self, seq: u64, generation: u64) -> bool {
+        self.publish_library_seq(&self.cast_seq, &self.cast_gen, seq, generation)
+    }
+
+    fn publish_library_seq(
+        &self,
+        seq_watermark: &AtomicU64,
+        generation_watermark: &AtomicU64,
+        seq: u64,
+        generation: u64,
+    ) -> bool {
+        if generation < generation_watermark.load(Ordering::SeqCst) {
+            return false;
+        }
+        if seq >= seq_watermark.fetch_max(seq, Ordering::SeqCst) {
+            generation_watermark.fetch_max(generation, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Library generation covered by the cached `collections` entry.
+    pub fn collections_generation(&self) -> u64 {
+        self.collections_gen.load(Ordering::SeqCst)
+    }
+
+    /// Library generation covered by the cached `cast` entry.
+    pub fn cast_generation(&self) -> u64 {
+        self.cast_gen.load(Ordering::SeqCst)
+    }
+
+    /// Marks a stop fast-path refresh in flight so `WIDGET` reads wait for its
+    /// publication instead of racing it. Call this before replying to the stop
+    /// event; the returned guard owns the state so it can move into the task.
+    pub fn begin_stop_refresh(state: &Arc<Self>) -> StopRefreshGuard {
+        state.stop_refresh_in_flight.fetch_add(1, Ordering::SeqCst);
+        StopRefreshGuard {
+            state: Arc::clone(state),
+        }
+    }
+
+    pub async fn wait_for_stop_refresh(&self) {
+        let mut rx = self.stop_refresh_done.subscribe();
+        loop {
+            if self.stop_refresh_in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub fn bump_widget_gen(&self) {
+        self.widget_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -453,5 +777,180 @@ mod tests {
         assert!(state.is_cancelled());
         state.clear_cancel();
         assert!(!state.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn widget_refresh_elects_one_leader_and_keeps_strongest_pending_scope() {
+        let state = AppState::new();
+
+        let mut leader = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("first caller leads");
+        assert_eq!(leader.scope(), WidgetScope::UserData);
+
+        // Requests while a refresh runs are merged; a weaker request cannot downgrade.
+        assert!(
+            state
+                .begin_widget_refresh(WidgetScope::UserData)
+                .await
+                .is_none()
+        );
+        assert!(
+            state
+                .begin_widget_refresh(WidgetScope::Full)
+                .await
+                .is_none()
+        );
+        assert!(
+            state
+                .begin_widget_refresh(WidgetScope::UserData)
+                .await
+                .is_none()
+        );
+
+        assert_eq!(leader.complete(), Some(WidgetScope::Full));
+        assert_eq!(leader.complete(), None);
+        drop(leader);
+
+        // Idle again: the next caller becomes the leader.
+        let next = state.begin_widget_refresh(WidgetScope::UserData).await;
+        assert!(next.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropping_widget_leader_releases_and_preserves_pending() {
+        let state = AppState::new();
+        let leader = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("leader");
+        assert!(
+            state
+                .begin_widget_refresh(WidgetScope::Full)
+                .await
+                .is_none()
+        );
+
+        // A cancelled/dropped leader must not wedge the shared state; pending
+        // work is preserved for the next caller.
+        drop(leader);
+
+        let mut replacement = state
+            .begin_widget_refresh(WidgetScope::UserData)
+            .await
+            .expect("replacement leads");
+        assert_eq!(replacement.scope(), WidgetScope::Full);
+        assert_eq!(replacement.complete(), None);
+    }
+
+    #[test]
+    fn widget_publication_ordering_rejects_older_concurrent_runs() {
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+
+        assert!(state.publish_widget_seq(newer));
+        assert!(!state.publish_widget_seq(older));
+        // Later phases of the same run may still publish.
+        assert!(state.publish_widget_seq(newer));
+        let newest = state.next_widget_snapshot();
+        assert!(state.publish_widget_seq(newest));
+    }
+
+    #[test]
+    fn userdata_publication_does_not_shadow_auxiliary_or_full_only_widgets() {
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let userdata_seq = state.next_widget_snapshot();
+
+        // A newer UserData pass publishes primary keys...
+        assert!(state.publish_widget_seq(userdata_seq));
+        // ...but it must not block an older pass's auxiliary or Full-only keys.
+        assert!(state.publish_random_movies_seq(older));
+        assert!(state.publish_random_shows_seq(older));
+        assert!(state.publish_unplayed_seq(older));
+        assert!(state.publish_collections_seq(older, 0));
+        assert!(state.publish_cast_seq(older, 0));
+
+        // A newer pass for the same key still supersedes the older result.
+        let newer = state.next_widget_snapshot();
+        assert!(state.publish_random_movies_seq(newer));
+        assert!(!state.publish_random_movies_seq(older));
+        assert!(state.publish_collections_seq(newer, 0));
+        assert!(!state.publish_collections_seq(older, 0));
+        assert!(state.publish_cast_seq(newer, 0));
+        assert!(!state.publish_cast_seq(older, 0));
+    }
+
+    #[test]
+    fn library_writes_with_older_generations_cannot_replace_newer_cached_data() {
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+
+        assert!(state.publish_collections_seq(older, 1));
+        assert_eq!(state.collections_generation(), 1);
+        // A later-started pass that fetched before the library change must not
+        // replace data that already covers the newer generation.
+        assert!(!state.publish_collections_seq(newer, 0));
+        assert_eq!(state.collections_generation(), 1);
+
+        assert!(state.publish_cast_seq(older, 1));
+        assert!(!state.publish_cast_seq(newer, 0));
+        assert_eq!(state.cast_generation(), 1);
+
+        let newest = state.next_widget_snapshot();
+        assert!(state.publish_collections_seq(newest, 2));
+        assert!(state.publish_cast_seq(newest, 2));
+        assert_eq!(state.collections_generation(), 2);
+        assert_eq!(state.cast_generation(), 2);
+    }
+
+    #[test]
+    fn library_changed_acknowledges_only_observed_generations() {
+        let state = AppState::new();
+        assert!(!state.has_library_changed());
+
+        state.mark_library_changed();
+        let first = state.library_changed_gen();
+        assert!(state.has_library_changed());
+        state.ack_library_changed(first);
+        assert!(!state.has_library_changed());
+
+        // A newer event during a rebuild stays pending, and a stale ack cannot clear it.
+        state.mark_library_changed();
+        assert!(state.has_library_changed());
+        state.ack_library_changed(first);
+        assert!(state.has_library_changed());
+        state.ack_library_changed(state.library_changed_gen());
+        assert!(!state.has_library_changed());
+    }
+
+    #[test]
+    fn stop_snapshot_ordering_is_per_group() {
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+
+        assert!(state.publish_stop_snapshot(newer, StopWidgetGroup::Movie));
+        assert!(!state.publish_stop_snapshot(older, StopWidgetGroup::Movie));
+        // Other groups are independent: a Movie publication must not block them.
+        assert!(state.publish_stop_snapshot(older, StopWidgetGroup::Episode));
+        assert!(state.publish_stop_snapshot(older, StopWidgetGroup::Generic));
+    }
+
+    #[tokio::test]
+    async fn widget_reads_wait_for_an_in_flight_stop_refresh() {
+        let state = AppState::new();
+        let guard = AppState::begin_stop_refresh(&state);
+
+        let waiter_state = Arc::clone(&state);
+        let task = tokio::spawn(async move { waiter_state.wait_for_stop_refresh().await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!task.is_finished());
+
+        drop(guard);
+        task.await.unwrap();
     }
 }

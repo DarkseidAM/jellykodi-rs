@@ -581,6 +581,9 @@ def run_service() -> None:
     seen_library_gen = None
     seen_full_sync = None
     seen_needs_restart = False
+    seen_widget_gen = None
+    force_widget_refresh = True
+    next_prime_attempt = 0.0
     _tick = 0
     try:
         while not monitor.abortRequested():
@@ -595,25 +598,42 @@ def run_service() -> None:
                     seen_library_gen = int(st0.get("library_gen") or 0)
                     seen_full_sync = st0.get("last_full_sync")
                     seen_needs_restart = bool(st0.get("needs_restart"))
+                    seen_widget_gen = int(st0.get("widget_gen") or 0)
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
             # The flag is keyed by the Kodi pid so a skin reload does not loop,
             # and the next boot (new pid) refreshes again.
-            if not widgets_primed and daemon_healthy():
+            if (
+                not widgets_primed
+                and daemon_healthy()
+                and time.monotonic() >= next_prime_attempt
+            ):
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                         s.settimeout(90.0)
                         s.connect(sock_path())
-                        s.sendall(b"REFRESH_WIDGETS\n")
-                        s.recv(4096)
+                        s.sendall(b"PRIME_WIDGETS\n")
+                        buf = bytearray()
+                        while not buf.endswith(b"\n") and len(buf) < 65536:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                    reply = json.loads(bytes(buf).decode("utf-8").strip()) if buf else {}
+                    if not (isinstance(reply, dict) and reply.get("ok")):
+                        err = reply.get("error") if isinstance(reply, dict) else reply
+                        raise RuntimeError(str(err) if err else "widget prime failed")
                     widgets_primed = True
                     skin_flag = f"/tmp/jellykodi-skin-{os.getppid()}"
                     if not os.path.exists(skin_flag):
                         open(skin_flag, "w").close()
                         xbmc.executebuiltin("ReloadSkin()")
                         xbmc.log("[jellykodi] primed widgets + ReloadSkin", xbmc.LOGINFO)
-                except OSError as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     xbmc.log(f"[jellykodi] widget prime defer: {exc}", xbmc.LOGWARNING)
+                    # Retry with a delay so a persistently slow server is not
+                    # hit again on every loop iteration.
+                    next_prime_attempt = time.monotonic() + 30.0
             restart_flag = os.path.join(profile(), ".restart_daemon")
             if os.path.exists(restart_flag):
                 try:
@@ -646,6 +666,7 @@ def run_service() -> None:
                     start_new_session=True,
                 )
                 pid_registered = False
+                force_widget_refresh = True
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
                 if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
@@ -657,6 +678,7 @@ def run_service() -> None:
                         start_new_session=True,
                     )
                     pid_registered = False
+                    force_widget_refresh = True
                     xbmc.log(
                         f"[jellykodi] restarted missing daemon pid={proc.pid}",
                         xbmc.LOGWARNING,
@@ -717,6 +739,44 @@ def run_service() -> None:
                             )
                         elif not cur_restart:
                             seen_needs_restart = False
+                    # A stop fast path may publish after the first widget read was
+                    # served. Refresh once more when its generation advances.
+                    cur_widget_gen = int(st.get("widget_gen") or 0)
+                    if force_widget_refresh:
+                        # A new daemon starts widget_gen at zero, so comparing
+                        # counters cannot prove its cache was read. Force one
+                        # re-read for the first status from each daemon.
+                        try:
+                            xbmc.executebuiltin("Container.Refresh")
+                        except Exception as exc:
+                            xbmc.log(
+                                f"[jellykodi] new-daemon widget refresh failed: {exc}",
+                                xbmc.LOGWARNING,
+                            )
+                        else:
+                            force_widget_refresh = False
+                            seen_widget_gen = cur_widget_gen
+                            xbmc.log(
+                                "[jellykodi] new daemon; refreshed containers",
+                                xbmc.LOGINFO,
+                            )
+                    elif seen_widget_gen is None:
+                        seen_widget_gen = cur_widget_gen
+                    elif cur_widget_gen != seen_widget_gen:
+                        try:
+                            xbmc.executebuiltin("Container.Refresh")
+                        except Exception as exc:
+                            # Leave the generation unseen so a later poll retries.
+                            xbmc.log(
+                                f"[jellykodi] widget refresh signal failed: {exc}",
+                                xbmc.LOGWARNING,
+                            )
+                        else:
+                            seen_widget_gen = cur_widget_gen
+                            xbmc.log(
+                                "[jellykodi] widget generation advanced; refreshed container",
+                                xbmc.LOGINFO,
+                            )
             if monitor.waitForAbort(2.0):
                 break
     finally:

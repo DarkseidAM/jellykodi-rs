@@ -1,7 +1,7 @@
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::playback;
-use crate::state::AppState;
+use crate::state::{AppState, WidgetScope};
 use crate::widgets;
 use serde_json::json;
 use std::path::Path;
@@ -100,6 +100,7 @@ async fn dispatch(
             "last_full_sync": snap.last_full_sync,
             "library_items": snap.library_items,
             "library_gen": snap.library_gen,
+            "widget_gen": snap.widget_gen,
             "needs_restart": snap.needs_restart,
             "sync_progress": {
                 "pass": progress.pass,
@@ -137,8 +138,13 @@ async fn dispatch(
         client.mark_favorite(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
+    if line == "PRIME_WIDGETS" {
+        // Startup priming may legitimately exceed the interactive socket budget.
+        widgets::refresh_widgets_prime(client, state, WidgetScope::Full).await?;
+        return Ok(json!({"ok": true}));
+    }
     if line == "REFRESH_WIDGETS" {
-        widgets::refresh_all_widgets(client, state).await?;
+        widgets::refresh_widgets_now(client, state, WidgetScope::Full).await?;
         return Ok(json!({"ok": true}));
     }
     Err(JellyError::Other(format!("unknown command: {line}")))
@@ -209,6 +215,9 @@ pub(crate) async fn handle_event(
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
+                // Register before returning the EVENT reply: a widget re-read
+                // triggered by that reply then waits for the fast-path publish.
+                let stop_guard = crate::state::AppState::begin_stop_refresh(state);
                 let gate = s.stop_gate(&iid).await;
                 tokio::spawn(async move {
                     let _stop = gate.lock().await;
@@ -228,11 +237,42 @@ pub(crate) async fn handle_event(
                             false
                         }
                     };
+                    // Generic Next Up must not wait for the detail fetch.
+                    if stopped_ok {
+                        let fc = c.clone();
+                        let fs = Arc::clone(&s);
+                        let log_id = iid.clone();
+                        let _fast = tokio::spawn(async move {
+                            if let Err(e) =
+                                widgets::refresh_stop_critical(&fc, &fs, None, Some(stop_guard))
+                                    .await
+                            {
+                                warn!("widget fast-path failed for {log_id}: {e}");
+                            }
+                        });
+                    } else {
+                        drop(stop_guard);
+                    }
                     let fetched_item = if stopped_ok {
                         c.get_item(&iid).await.ok()
                     } else {
                         None
                     };
+                    let item_type = fetched_item.as_ref().map(|it| it.item_type.clone());
+                    // Typed progress depends on the item type, so it starts after
+                    // the detail fetch; the generic widgets are already published.
+                    if stopped_ok {
+                        let fc = c.clone();
+                        let fs = Arc::clone(&s);
+                        let log_id = iid.clone();
+                        let _typed = tokio::spawn(async move {
+                            if let Err(e) =
+                                widgets::refresh_stop_typed(&fc, &fs, item_type.as_deref()).await
+                            {
+                                warn!("typed widget fast-path failed for {log_id}: {e}");
+                            }
+                        });
+                    }
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
@@ -255,7 +295,9 @@ pub(crate) async fn handle_event(
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
                     }
-                    let _ = widgets::refresh_all_widgets(&c, &s).await;
+                    // Everything else (latest, favorites, random, ...) rebuilds
+                    // once, coalesced with any delta/WebSocket-driven request.
+                    widgets::request_widget_refresh(&c, &s, WidgetScope::UserData).await;
                 });
             }
         }

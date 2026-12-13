@@ -83,7 +83,8 @@ where
             debug!("ws keepalive answered");
         }
         "LibraryChanged" => {
-            info!("LibraryChanged — queue delta sync + widget refresh");
+            info!("LibraryChanged — queue delta sync + full widget refresh");
+            state.mark_library_changed();
             state.delta_notify.notify_one();
         }
         "UserDataChanged" => {
