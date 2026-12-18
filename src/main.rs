@@ -1,16 +1,8 @@
-mod config;
-mod error;
-mod ipc;
-mod jellyfin;
-mod playback;
-mod state;
-mod sync;
-mod widgets;
-
 use clap::Parser;
-use config::Config;
-use jellyfin::JellyfinClient;
-use state::{AppState, Tuning};
+use jellykodi_rs::config::Config;
+use jellykodi_rs::jellyfin::{self, JellyfinClient};
+use jellykodi_rs::state::{self, AppState, Tuning};
+use jellykodi_rs::{ipc, sync};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{error, info};
@@ -69,7 +61,7 @@ async fn main() {
 
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
     state.set_online(true);
-    *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+    *state.library_paths.write().await = Some(state::LibraryPaths {
         kodi_db_dir: cfg.kodi_db_dir.clone(),
         map_db_path: cfg.map_db_path.clone(),
     });

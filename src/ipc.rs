@@ -58,7 +58,7 @@ async fn handle_client(
     Ok(())
 }
 
-async fn dispatch(
+pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
     state: &Arc<AppState>,
@@ -152,7 +152,7 @@ async fn dispatch(
     Err(JellyError::Other(format!("unknown command: {line}")))
 }
 
-pub(crate) async fn handle_event(
+pub async fn handle_event(
     raw: &str,
     client: &JellyfinClient,
     state: &Arc<AppState>,

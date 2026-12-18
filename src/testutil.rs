@@ -1,0 +1,186 @@
+//! Shared test fixtures: a hand-rolled mock Jellyfin HTTP server and item
+//! builders used by the in-crate unit tests and the `tests/` integration
+//! suites (the latter opt in via the `test-util` feature).
+//!
+//! The mock records every request path and can fail or delay matching
+//! requests, which is what the widget refresh tests use to force
+//! deterministic interleavings.
+
+use crate::config::Config;
+use crate::jellyfin::JellyfinClient;
+use crate::state::{AppState, Tuning};
+use serde_json::json;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+pub struct MockJellyfin {
+    pub base: String,
+    paths: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockJellyfin {
+    pub fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+
+    pub fn saw(&self, needle: &str) -> bool {
+        self.paths().iter().any(|p| p.contains(needle))
+    }
+
+    pub fn boxset_crawl_seen(&self) -> bool {
+        self.paths()
+            .iter()
+            .any(|p| p.contains("IncludeItemTypes=BoxSet") && p.contains("Limit=200"))
+    }
+}
+
+pub fn spawn_mock() -> MockJellyfin {
+    spawn_mock_with(None, None)
+}
+
+/// `fail` makes matching requests return 503.
+pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
+    spawn_mock_with(fail, None)
+}
+
+/// `delay` sleeps before responding to matching requests.
+pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let server_paths = Arc::clone(&paths);
+    let fail = fail.map(str::to_string);
+    let delay = delay.map(|(needle, ms)| (needle.to_string(), ms));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { break };
+            let paths = Arc::clone(&server_paths);
+            let fail = fail.clone();
+            let delay = delay.clone();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let line = req.lines().next().unwrap_or("").to_string();
+                if let Some(path) = line.split_whitespace().nth(1) {
+                    paths.lock().unwrap().push(path.to_string());
+                }
+                if let Some((needle, ms)) = &delay
+                    && line.contains(needle)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(*ms));
+                }
+                let failed = fail.as_deref().is_some_and(|needle| line.contains(needle));
+                let (status, body) = if failed {
+                    (
+                        "503 Service Unavailable",
+                        "{\"error\":\"mock failure\"}".to_string(),
+                    )
+                } else {
+                    ("200 OK", mock_response(&line))
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes());
+            });
+        }
+    });
+    MockJellyfin {
+        base: format!("http://{addr}"),
+        paths,
+    }
+}
+
+pub fn mock_response(line: &str) -> String {
+    if line.contains("/Persons") {
+        return json!({"Items": [{"Id": "person1", "Name": "Actor", "Type": "Person"}]})
+            .to_string();
+    }
+    if line.contains("/Shows/NextUp") {
+        return json!({"Items": [next_episode()]}).to_string();
+    }
+    if line.contains("/UserItems/Resume") {
+        if line.contains("IncludeItemTypes=Movie") {
+            return json!({"Items": [movie_item("resume-movie")]}).to_string();
+        }
+        return json!({"Items": [progress_episode()]}).to_string();
+    }
+    if line.contains("/Items/Latest") {
+        return json!([movie_item("latest-movie")]).to_string();
+    }
+    if line.contains("/Users/u1/Items") {
+        if line.contains("IncludeItemTypes=BoxSet") && line.contains("Limit=200") {
+            if line.contains("StartIndex=0") {
+                let items: Vec<_> = (0..200)
+                    .map(|i| {
+                        json!({"Id": format!("box{i}"), "Name": format!("Box {i}"), "Type": "BoxSet"})
+                    })
+                    .collect();
+                return json!({"Items": items}).to_string();
+            }
+            return json!({"Items": []}).to_string();
+        }
+        if line.contains("IncludeItemTypes=BoxSet") {
+            return json!({"Items": [{"Id": "fav-box", "Name": "Fav Box", "Type": "BoxSet"}]})
+                .to_string();
+        }
+        if line.contains("IncludeItemTypes=Series") {
+            return json!({"Items": [{"Id": "series-fav", "Name": "Show", "Type": "Series"}]})
+                .to_string();
+        }
+        return json!({"Items": [movie_item("list-movie")]}).to_string();
+    }
+    "{}".to_string()
+}
+
+pub fn movie_item(id: &str) -> serde_json::Value {
+    json!({"Id": id, "Name": id, "Type": "Movie", "RunTimeTicks": 10_000_000_000i64,
+           "UserData": {"PlaybackPositionTicks": 0, "Played": false}})
+}
+
+pub fn progress_episode() -> serde_json::Value {
+    json!({"Id": "ep-progress", "Name": "Progress", "Type": "Episode",
+           "SeriesId": "series-progress", "SeriesName": "Progress Show",
+           "ParentIndexNumber": 1, "IndexNumber": 2,
+           "RunTimeTicks": 20_000_000_000i64,
+           "UserData": {"PlaybackPositionTicks": 1_000_000_000, "Played": false,
+                        "LastPlayedDate": "2026-12-12T10:00:00Z"}})
+}
+
+pub fn next_episode() -> serde_json::Value {
+    json!({"Id": "ep-next", "Name": "Next", "Type": "Episode",
+           "SeriesId": "series-next", "SeriesName": "Next Show",
+           "ParentIndexNumber": 2, "IndexNumber": 1,
+           "RunTimeTicks": 20_000_000_000i64,
+           "UserData": {"PlaybackPositionTicks": 0, "Played": false,
+                        "LastPlayedDate": "2026-12-12T11:00:00Z"}})
+}
+
+pub fn client_and_state(mock: &MockJellyfin) -> (JellyfinClient, Arc<AppState>) {
+    let cfg = Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..Config::default()
+    };
+    // `AppState::new()` is `#[cfg(test)]`-only; integration tests compile the
+    // lib without it, so build the state through the production constructor.
+    (
+        JellyfinClient::new(&cfg).unwrap(),
+        AppState::with_tuning(Tuning::default()),
+    )
+}

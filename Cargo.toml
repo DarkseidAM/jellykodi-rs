@@ -7,9 +7,16 @@ description = "Rust sidecar for hybrid Jellyfin ↔ Kodi native library + fast w
 license = "MIT"
 repository = "https://github.com/DarkseidAM/jellykodi-rs"
 
+[lib]
+name = "jellykodi_rs"
+path = "src/lib.rs"
+
 [[bin]]
 name = "jellykodi-rs"
 path = "src/main.rs"
+
+[features]
+test-util = []
 
 [dependencies]
 chrono = { version = "0.4.45", features = ["serde"] }
