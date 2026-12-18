@@ -63,6 +63,10 @@ class KodiRecorder:
         self.cond_visibility = []    # {"cond", "value"} from getCondVisibility
         self.select_answers = collections.deque()  # Dialog.select answers (default -1)
         self.keyboard_text = None    # Keyboard answer; None means cancelled
+        # Scripted xbmc.Player return values (method name -> value). Empty means
+        # the stub defaults (Task 10 drives getTime/getTotalTime/isPlayingVideo
+        # per test, so service callbacks see scripted positions).
+        self.player_values = {}
         self.settings = dict(DEFAULT_SETTINGS)      # Kodi string settings
         self.cond_values = dict(DEFAULT_COND_VALUES)  # getCondVisibility table
         self.window_props.clear()

@@ -69,10 +69,12 @@ class Player:
         pass
 
     def _record(self, method, result, *args):
-        get_recorder().player_calls.append(
-            {"method": method, "args": args, "result": result}
-        )
-        return result
+        rec = get_recorder()
+        # Scriptable per recorder: `player_values[method]` overrides the stub
+        # default so tests can drive getTime/getTotalTime/etc. (Task 10).
+        value = rec.player_values.get(method, result)
+        rec.player_calls.append({"method": method, "args": args, "result": value})
+        return value
 
     def isPlayingVideo(self):
         return self._record("isPlayingVideo", False)
