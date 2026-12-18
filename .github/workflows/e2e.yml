@@ -1,0 +1,178 @@
+name: e2e
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule: [{ cron: "0 4 * * 1" }]
+  workflow_dispatch:
+    inputs:
+      run_box: { type: boolean, default: false }
+      run_live_parity: { type: boolean, default: false }
+  workflow_call:
+    inputs:
+      run_box: { type: boolean, default: false }
+      run_live_parity: { type: boolean, default: false }
+    secrets:
+      TS_AUTHKEY: { required: false }
+      BOX_SSH_KEY: { required: false }
+      BOX_SSH_HOST: { required: false }
+      KODI_RPC_USER: { required: false }
+      KODI_RPC_PASS: { required: false }
+      JF_URL: { required: false }
+      JF_TOKEN: { required: false }
+      JF_USER_ID: { required: false }
+
+env:
+  RUST_VERSION: "1.100.0"
+
+jobs:
+  rust:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.0", components: clippy }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo test --all-features
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo build
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+      - run: python3 tests/test_version_match.py
+      - run: python3 tests/test_kodi_playback.py
+
+  host:
+    needs: [rust]
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 -m pytest e2e/tests -q
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with: { name: "e2e-logs-${{ matrix.os }}", path: "**/daemon.log", if-no-files-found: ignore }
+
+  parity-offline:
+    needs: [python]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 -m pytest e2e/parity -q
+
+  kodi-container:
+    needs: [host]
+    runs-on: ubuntu-latest
+    # Runs on every MR but is non-blocking until proven stable; strictly blocking on tags.
+    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: bash e2e/kodi_container/run.sh
+
+  live-parity:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.run_live_parity || github.event_name == 'schedule' }}
+    needs: [host]
+    runs-on: ubuntu-latest
+    env:
+      JF_URL: ${{ secrets.JF_URL }}
+      JF_TOKEN: ${{ secrets.JF_TOKEN }}
+      JF_USER_ID: ${{ secrets.JF_USER_ID }}
+      E2E_SHAPES_DIR: /tmp/shapes
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 e2e/parity/capture_shapes.py --out /tmp/shapes
+      - run: python3 -m pytest e2e/parity -q
+
+  box:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.run_box }}
+    needs: [host, kodi-container]
+    runs-on: ubuntu-24.04-arm
+    # Delete this line for fully unattended tag runs; deploy.sh + rollback.sh are the safety net.
+    environment: e2e-box
+    env:
+      BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
+      KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
+      KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - uses: tailscale/github-action@v3
+        with: { authkey: "${{ secrets.TS_AUTHKEY }}" }
+      - uses: webfactory/ssh-agent@v0.9.0
+        with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
+      - run: bash e2e/box/deploy.sh
+      - run: python3 e2e/box/smoke.py
+      - if: failure()
+        run: bash e2e/box/rollback.sh
+
+  gate:
+    if: always()
+    needs: [rust, python, host, parity-offline, kodi-container, live-parity, box]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce suite results
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          R_RUST: ${{ needs.rust.result }}
+          R_PYTHON: ${{ needs.python.result }}
+          R_HOST: ${{ needs.host.result }}
+          R_PARITY: ${{ needs.parity-offline.result }}
+          R_KODI: ${{ needs.kodi-container.result }}
+          R_LIVE: ${{ needs.live-parity.result }}
+          R_BOX: ${{ needs.box.result }}
+        run: |
+          set -uo pipefail
+          fail=0
+          check() {
+            case "$2" in
+              success) echo "::notice::$1 passed" ;;
+              skipped) echo "::notice::$1 skipped" ;;
+              *)
+                if [ "$1" = "kodi-container" ] && [ "$IS_TAG" != "true" ]; then
+                  echo "::warning::$1 $2 (non-blocking outside tags)"
+                else
+                  echo "::error::$1 $2"; fail=1
+                fi ;;
+            esac
+          }
+          check rust "$R_RUST"
+          check python "$R_PYTHON"
+          check host "$R_HOST"
+          check parity-offline "$R_PARITY"
+          check kodi-container "$R_KODI"
+          check live-parity "$R_LIVE"
+          check box "$R_BOX"
+          exit "$fail"
