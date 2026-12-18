@@ -340,6 +340,19 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self._notify_upnext()
 
     def _notify_upnext(self) -> None:
+        # Skip the whole round trip (send AND payload consumption) when Up Next
+        # is absent — same cond/polarity as the onPlayBackEnded _play_next gate.
+        upnext_installed = False
+        try:
+            upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
+        except Exception:
+            pass
+        if not upnext_installed:
+            xbmc.log(
+                f"[jellykodi] up next notify skipped: service.upnext not installed item={self.item_id}",
+                xbmc.LOGINFO,
+            )
+            return
         try:
             win = xbmcgui.Window(10000)
             if (
@@ -552,6 +565,16 @@ class UnifiedJellyPlayer(xbmc.Player):
             pass
 
 
+def _close_daemon_log(log_fh) -> None:
+    """Close the daemon.log handle quietly. Exactly one handle is live per
+    daemon spawn: closed before a respawn reassigns it, and at service exit."""
+    if log_fh is not None:
+        try:
+            log_fh.close()
+        except Exception:
+            pass
+
+
 def run_service() -> None:
     xbmc.log("[jellykodi] run_service enter", xbmc.LOGINFO)
     cfg = ensure_config()
@@ -658,6 +681,7 @@ def run_service() -> None:
                     f"[jellykodi] daemon exited code={proc.returncode}; restarting",
                     xbmc.LOGWARNING,
                 )
+                _close_daemon_log(log_fh)
                 log_fh = open(daemon_log_path(), "ab", buffering=0)
                 proc = subprocess.Popen(
                     [bin_path, "--config", cfg],
@@ -670,6 +694,7 @@ def run_service() -> None:
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
                 if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+                    _close_daemon_log(log_fh)
                     log_fh = open(daemon_log_path(), "ab", buffering=0)
                     proc = subprocess.Popen(
                         [bin_path, "--config", cfg],
@@ -788,11 +813,7 @@ def run_service() -> None:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if log_fh is not None:
-            try:
-                log_fh.close()
-            except Exception:
-                pass
+        _close_daemon_log(log_fh)
         xbmc.log("[jellykodi] run_service exit", xbmc.LOGINFO)
 
 

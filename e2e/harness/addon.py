@@ -123,7 +123,6 @@ class ServiceRunner:
         self.monitor = None
         self.thread = None
         self.wire = []
-        self._files = []
         # service.py's one-shot ReloadSkin flag is keyed on os.getppid(), which
         # is STABLE within one pytest process: without the setup/teardown reset
         # below, "ReloadSkin recorded exactly once" assertions become
@@ -144,13 +143,6 @@ class ServiceRunner:
             "service", self.kodi_home.addon_dir, ["service.py"], self.recorder
         )
         self.module.socket = WireSpy(socket, self.wire)
-        # service.py reassigns its daemon.log handle on every daemon respawn
-        # and closes only the last one (service.py:661/673): the intermediate
-        # handles would otherwise be finalized unclosed — ResourceWarning noise
-        # under -W error::ResourceWarning.  Track every file the service module
-        # opens and close them all in stop(): keeping the references alive
-        # keeps CPython's finalizer (and its warning) out of the test run.
-        self.module.open = self._tracked_open
         self.player = self.module.UnifiedJellyPlayer()
         self.monitor = self.module.UpNextMonitor()
         self.module.UnifiedJellyPlayer = lambda: self.player
@@ -160,11 +152,6 @@ class ServiceRunner:
         )
         self.thread.start()
         return self
-
-    def _tracked_open(self, *args, **kwargs):
-        fh = open(*args, **kwargs)
-        self._files.append(fh)
-        return fh
 
     def wait_ready(self, timeout: float = 30.0) -> dict:
         """Poll STATUS until the daemon spawned by run_service answers."""
@@ -193,12 +180,6 @@ class ServiceRunner:
         if self.thread is not None:
             self.thread.join(timeout=15)
             self.thread = None
-        for fh in self._files:
-            try:
-                fh.close()
-            except Exception:
-                pass
-        self._files.clear()
         self._remove_skin_flag()
         self._sweep_daemons()
 
