@@ -135,6 +135,7 @@ jobs:
       KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
       # Binds this run's backup group, smoke baseline and rollback together.
       E2E_DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      E2E_DEPLOY_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

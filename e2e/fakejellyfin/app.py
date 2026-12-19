@@ -105,8 +105,14 @@ class FakeJellyfin:
         else:
             self._ws_queue.put_nowait(payload)
 
-    def set_fault(self, path_needle: str, status: int | None = None, delay_ms: int | None = None):
-        return self.faults.set(path_needle, status=status, delay_ms=delay_ms)
+    def set_fault(
+        self,
+        path_needle: str,
+        status: int | None = None,
+        delay_ms: int | None = None,
+        gate: bool = False,
+    ):
+        return self.faults.set(path_needle, status=status, delay_ms=delay_ms, gate=gate)
 
     async def close_ws_clients(self) -> int:
         """Force-close every connected WebSocket as a dropped socket (Task 9).
@@ -260,6 +266,8 @@ def _middleware(fake: FakeJellyfin):
                 return web.json_response({"Error": "invalid Authorization header"}, status=401)
             status = None
             for fault in fake.faults.matching(request.path):
+                if fault.gate:
+                    await fake.faults.wait_gate()
                 if fault.delay_ms:
                     await asyncio.sleep(fault.delay_ms / 1000)
                 if status is None and fault.status is not None:

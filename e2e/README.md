@@ -122,6 +122,7 @@ Names and purposes only — never commit real values:
 | --- | --- | --- |
 | `BOX_SSH_HOST` | `e2e/box/deploy.sh`, `rollback.sh`, `smoke.py` | Tailscale address of the CoreELEC box (required for the box tier). |
 | `E2E_DEPLOY_ID` | `e2e/box/*`, `scripts/e2e.sh box` | Binds one run's backup group, smoke baseline and rollback. CI uses `<run_id>-<run_attempt>`; local runs default to a timestamp. `rollback.sh` requires it (no "newest backup" selection). |
+| `E2E_DEPLOY_TOKEN` | `e2e/box/deploy.sh`, `rollback.sh`, `scripts/e2e.sh box` | Per-invocation token written into `.deploying`; when set, rollback ignores a group whose token differs. `scripts/e2e.sh box` regenerates it every run, so a reused id can never restore an older backup. |
 | `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
 | `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `run_box` manual dispatches — both mutate TV playback. |
 | `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |

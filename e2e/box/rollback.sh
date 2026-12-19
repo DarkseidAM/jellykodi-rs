@@ -28,9 +28,12 @@
 #     re-running this script for the same id is a no-op.
 #
 # Inputs (env; never hardcode box addresses in this public repo):
-#   BOX_SSH_HOST   Tailscale address of the CoreELEC box (REQUIRED)
-#   BOX_SSH_USER   SSH user (default: root)
-#   E2E_DEPLOY_ID  the deploy id whose backup group to restore (REQUIRED)
+#   BOX_SSH_HOST      Tailscale address of the CoreELEC box (REQUIRED)
+#   BOX_SSH_USER      SSH user (default: root)
+#   E2E_DEPLOY_ID     the deploy id whose backup group to restore (REQUIRED)
+#   E2E_DEPLOY_TOKEN  per-invocation token; when set it must match the
+#                     `.deploying` marker or the group is ignored (a reused id
+#                     must never restore an older run's backup)
 
 set -euo pipefail
 
@@ -45,6 +48,10 @@ DEPLOY_ID=${E2E_DEPLOY_ID:-}
 [ -n "$DEPLOY_ID" ] || die "E2E_DEPLOY_ID is required — automatic recovery must restore a specific deployment, not the newest historical backup"
 case "$DEPLOY_ID" in
   *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_ID may only contain [A-Za-z0-9._-]: '$DEPLOY_ID'" ;;
+esac
+DEPLOY_TOKEN=${E2E_DEPLOY_TOKEN:-}
+case "$DEPLOY_TOKEN" in
+  *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_TOKEN may only contain [A-Za-z0-9._-]" ;;
 esac
 
 ADDON_DIR=/storage/.kodi/addons/plugin.video.jellykodi
@@ -71,6 +78,21 @@ state=$(ssh_box "if [ -f '$BACKUP_DIR/$BACKUP_BASE.complete' ] && [ -f '$BACKUP_
     echo missing
   fi") || die "could not inspect the backup group for $DEPLOY_ID — the box may be half-deployed"
 
+if [ "$state" = "missing" ]; then
+  log "no backup group for deployment $DEPLOY_ID — nothing to restore"
+  exit 0
+fi
+
+# The `.deploying` marker carries the token of the invocation that created the
+# group. A reused id (or an inherited E2E_DEPLOY_ID) must never restore an
+# older run's backup.
+marker_token=$(ssh_box "cat '$BACKUP_DIR/$BACKUP_BASE.deploying'") \
+  || die "could not read the deploy marker for $DEPLOY_ID — the box may be half-deployed"
+if [ -n "$DEPLOY_TOKEN" ] && [ "$marker_token" != "$DEPLOY_TOKEN" ]; then
+  log "backup group $BACKUP_BASE belongs to a different invocation — nothing to restore"
+  exit 0
+fi
+
 case "$state" in
   ready) ;;
   incomplete)
@@ -79,10 +101,6 @@ case "$state" in
     # Kodi may have been stopped — bring it back and leave the install alone.
     log "backup for $DEPLOY_ID is incomplete — ensuring Kodi is running (no restore)"
     ssh_box 'systemctl start kodi' || die "could not restart Kodi for the incomplete deployment $DEPLOY_ID"
-    exit 0
-    ;;
-  missing)
-    log "no backup group for deployment $DEPLOY_ID — nothing to restore"
     exit 0
     ;;
   *)

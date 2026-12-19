@@ -8,9 +8,12 @@ case "$tier" in
   kodi)   bash e2e/kodi_container/run.sh ;;
   box)
     # One deploy id binds the backup, the smoke baseline and any recovery:
-    # a failure in either step restores exactly this run's backup.
+    # a failure in either step restores exactly this run's backup. The token
+    # is regenerated per invocation even when an id is reused, so rollback can
+    # never restore a group created by an earlier run.
     E2E_DEPLOY_ID=${E2E_DEPLOY_ID:-$(date -u +%Y%m%d%H%M%S)-$$}
-    export E2E_DEPLOY_ID
+    E2E_DEPLOY_TOKEN="$(date -u +%Y%m%d%H%M%S)-$$-${RANDOM}"
+    export E2E_DEPLOY_ID E2E_DEPLOY_TOKEN
     rc=0
     bash e2e/box/deploy.sh || rc=$?
     if [ "$rc" -eq 0 ]; then

@@ -76,6 +76,7 @@ async def _fault(request: web.Request) -> web.Response:
             body.get("path_needle", ""),
             status=body.get("status"),
             delay_ms=body.get("delay_ms"),
+            gate=bool(body.get("gate", False)),
         )
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)

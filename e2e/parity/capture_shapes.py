@@ -459,9 +459,15 @@ class CaptureError(RuntimeError):
     pass
 
 
-def _origin(url: str) -> tuple[str, str, int | None]:
+def _origin(url: str) -> tuple[str, str, int]:
     parts = urllib.parse.urlsplit(url)
-    return (parts.scheme, (parts.hostname or "").lower(), parts.port)
+    scheme = parts.scheme.lower()
+    port = parts.port
+    if port is None:
+        # An omitted port means the scheme default; `https://h` and
+        # `https://h:443` are the same origin.
+        port = {"http": 80, "https": 443}.get(scheme, 0)
+    return (scheme, (parts.hostname or "").lower(), port)
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -578,8 +584,6 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
         if segmented_episode:
             break
         start += page_size
-        if start >= 500:  # bounded: never walk an unbounded library
-            break
     # No silent fallback: say so, and let the probe target a known-unsegmented
     # episode (the fake models no segments), which the parity diff can still
     # compare field-for-field against the real capture's fallback.

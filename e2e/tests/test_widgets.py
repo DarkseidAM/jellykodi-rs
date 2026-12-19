@@ -46,8 +46,12 @@ class FakeAdmin:
         assert reply.get("ok") is True, reply
         return reply
 
-    def fault(self, path_needle: str, status: int | None = None, delay_ms: int | None = None):
-        return self._json("/__admin/fault", {"path_needle": path_needle, "status": status, "delay_ms": delay_ms})
+    def fault(self, path_needle: str, status: int | None = None, delay_ms: int | None = None,
+              gate: bool = False):
+        return self._json(
+            "/__admin/fault",
+            {"path_needle": path_needle, "status": status, "delay_ms": delay_ms, "gate": gate},
+        )
 
     def clear_faults(self):
         return self._json("/__admin/faults/clear", {})
@@ -201,10 +205,11 @@ def test_prime_refresh_and_resync_commands(ipc, fake_admin):
     assert ipc("PRIME_WIDGETS", timeout=90) == {"ok": True}
     assert ipc("REFRESH_WIDGETS", timeout=90) == {"ok": True}
 
-    # Hold the first RESYNC's worker inside a delayed library fetch, then wait
-    # for STATUS.syncing before sending the second request: the overlap is
-    # established by the daemon's own state, not by timing between sockets.
-    fake_admin.fault("/Users/u1/Items", delay_ms=3000)
+    # Hold the first RESYNC's worker inside a gated library fetch, then wait
+    # for STATUS.syncing before sending the second request. The gate is
+    # released in `finally`, so the overlap is established by the daemon's own
+    # state rather than by timing between sockets.
+    fake_admin.fault("/Users/u1/Items", gate=True)
     try:
         first = ipc("RESYNC")
         assert first["queued"] is True

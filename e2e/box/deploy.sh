@@ -25,6 +25,8 @@
 #   BOX_SSH_USER        SSH user (default: root)
 #   E2E_DEPLOY_ID       unique id for this deployment's backup group
 #                       (default: UTC timestamp; CI passes the run id)
+#   E2E_DEPLOY_TOKEN    per-invocation token written into `.deploying`
+#                       (default: the deploy id; rollback compares it)
 #   BINARY              path to the built aarch64 binary
 #                       (default: <repo>/target/release/jellykodi-rs; $1 also works)
 #   ADDON_SRC           dir with the addon sources
@@ -60,6 +62,12 @@ DEPLOY_ID=${E2E_DEPLOY_ID:-$(date -u +%Y%m%d%H%M%S)}
 case "$DEPLOY_ID" in
   *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_ID may only contain [A-Za-z0-9._-]: '$DEPLOY_ID'" ;;
 esac
+# Per-invocation token recorded in `.deploying`; rollback refuses a group whose
+# token does not match, so a reused id can never restore an older run's backup.
+DEPLOY_TOKEN=${E2E_DEPLOY_TOKEN:-$DEPLOY_ID}
+case "$DEPLOY_TOKEN" in
+  *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_TOKEN may only contain [A-Za-z0-9._-]: '$DEPLOY_TOKEN'" ;;
+esac
 
 # ---- fixed on-box layout (see the project ops docs) ---------------------
 ADDON_DIR=/storage/.kodi/addons/plugin.video.jellykodi
@@ -79,7 +87,8 @@ cleanup_on_error() {
   trap - EXIT
   if [ "$rc" -ne 0 ] && [ "$ROLLBACK_ON_FAILURE" = "1" ]; then
     log "deployment failed after the box was mutated — restoring $BACKUP_BASE"
-    E2E_DEPLOY_ID="$DEPLOY_ID" bash "$SCRIPT_DIR/rollback.sh" \
+    E2E_DEPLOY_ID="$DEPLOY_ID" E2E_DEPLOY_TOKEN="$DEPLOY_TOKEN" \
+      bash "$SCRIPT_DIR/rollback.sh" \
       || log "automatic rollback FAILED — the box needs manual attention"
   fi
   exit "$rc"
@@ -155,10 +164,11 @@ log "pre-deploy movie count: $BASELINE_COUNT"
 # a completion marker only after all copies succeed; rollback refuses a group
 # without that marker.
 log "stopping kodi + jellykodi-rs and taking a quiescent backup group $BACKUP_BASE"
-ssh_box "E2E_DEPLOY_ID='$DEPLOY_ID' E2E_BASELINE='$BASELINE_COUNT' bash -s" <<REMOTE
+ssh_box "E2E_DEPLOY_ID='$DEPLOY_ID' E2E_DEPLOY_TOKEN='$DEPLOY_TOKEN' E2E_BASELINE='$BASELINE_COUNT' bash -s" <<REMOTE
 set -euo pipefail
 BASE="jellykodi-e2e-\$E2E_DEPLOY_ID"
 BASE_COUNT="\$E2E_BASELINE"
+TOKEN="\$E2E_DEPLOY_TOKEN"
 ADDON_DIR=$ADDON_DIR
 MAP_DB=$MAP_DB
 DB_DIR=$DB_DIR
@@ -184,7 +194,7 @@ trap restart_on_error EXIT
 
 # The mutation phase starts here: record it BEFORE stopping Kodi, so a lost
 # SSH session can never leave a stopped box that rollback refuses to touch.
-printf 'deploying\n' > "\$BACKUP_DIR/\$BASE.deploying"
+printf '%s\n' "\$TOKEN" > "\$BACKUP_DIR/\$BASE.deploying"
 
 # stop both writers; "already inactive" is fine, "still active" is not
 MUTATION_STARTED=1

@@ -103,8 +103,10 @@ values.
 
 ## Box-tier procedure (backup / deploy / rollback)
 
-Every run is bound to an `E2E_DEPLOY_ID` (CI uses `<run_id>-<run_attempt>`), and
-the box job serializes on the `e2e-box` concurrency group.
+Every run is bound to an `E2E_DEPLOY_ID` (CI uses `<run_id>-<run_attempt>`) and
+an `E2E_DEPLOY_TOKEN` recorded in the `.deploying` marker; rollback ignores a
+group whose token differs (so a reused id cannot restore an older run). The box
+job serializes on the `e2e-box` concurrency group.
 
 1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
    then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so

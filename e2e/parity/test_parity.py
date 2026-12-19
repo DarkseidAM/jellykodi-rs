@@ -120,6 +120,15 @@ def test_committed_shapes_have_schema_grammar():
 
 # ------------------------------------------------- leak-guard self-tests
 
+def test_redirect_origins_normalize_default_ports():
+    from e2e.parity.capture_shapes import _origin
+
+    assert _origin("https://example.test/x") == _origin("https://example.test:443/y")
+    assert _origin("http://example.test/x") == _origin("http://example.test:80/y")
+    assert _origin("http://example.test") != _origin("https://example.test")
+    assert _origin("https://example.test:8443") != _origin("https://example.test")
+
+
 def test_dynamic_keys_never_reach_output():
     fabricated_id = "0123456789abcdef0123456789abcdef"  # 32-hex, fabricated
     resp = {
