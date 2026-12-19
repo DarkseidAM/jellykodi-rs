@@ -1,0 +1,18 @@
+[
+ "<key>:int",
+ "Items[].<key>.<key>.<key>:str",
+ "Items[].<key>:NoneType",
+ "Items[].<key>:str",
+ "Items[].<key>[]:array",
+ "Items[].Id:str",
+ "Items[].ImageTags.<key>:str",
+ "Items[].MediaType:str",
+ "Items[].Name:str",
+ "Items[].Type:str",
+ "Items[].UserData.<key>:str",
+ "Items[].UserData.IsFavorite:bool",
+ "Items[].UserData.PlayCount:int",
+ "Items[].UserData.PlaybackPositionTicks:int",
+ "Items[].UserData.Played:bool",
+ "Items[]:array"
+]

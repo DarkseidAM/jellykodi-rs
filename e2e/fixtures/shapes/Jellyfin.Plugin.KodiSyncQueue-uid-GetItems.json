@@ -1,0 +1,10 @@
+[
+ "<key>[].<key>:bool",
+ "<key>[].<key>:float",
+ "<key>[].<key>:int",
+ "<key>[].<key>:str",
+ "<key>[]:array",
+ "<key>[]:str",
+ "ItemsRemoved[]:array",
+ "ItemsRemoved[]:str"
+]
