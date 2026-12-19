@@ -208,9 +208,11 @@ removed; a missing group exits 0.
 writers on one box. The automated paths (CI and `scripts/e2e.sh box`) set
 `E2E_HOLD_LOCK_FOR_SMOKE=1`, so deploy retains the lock through smoke; a passing
 smoke releases it, and a failing smoke leaves it for rollback to take over via
-the same id/token. A direct `deploy.sh` + `smoke.py` pair should set that flag
-too. If a run is killed and leaves the lock behind, remove that directory after
-confirming no deployment is active.
+the same id/token. For a direct `deploy.sh` + `smoke.py` pair, export the same
+nonempty `E2E_DEPLOY_ID` and `E2E_DEPLOY_TOKEN` before both commands (deploy's
+generated defaults stay inside its own process), or use `scripts/e2e.sh box`,
+which exports both. If a run is killed and leaves the lock behind, remove that
+directory after confirming no deployment is active.
 
 ## Shim fixes that landed with the harness
 

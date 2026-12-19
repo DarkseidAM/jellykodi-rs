@@ -660,7 +660,8 @@ def release_inherited_box_lock(box: Box) -> None:
         out = box.ssh(
             f"if [ -d '{BOX_LOCK_DIR}' ]; then "
             f"if [ \"$(cat '{BOX_LOCK_DIR}/owner' 2>/dev/null)\" = '{owner}' ]; then "
-            f"rm -rf '{BOX_LOCK_DIR}'; echo released; "
+            f"if rm -rf '{BOX_LOCK_DIR}'; then echo released; "
+            f"else echo release-failed; exit 1; fi; "
             f"else echo foreign; fi; "
             f"else echo absent; fi"
         )

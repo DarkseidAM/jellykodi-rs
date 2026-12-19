@@ -87,7 +87,11 @@ acquire_box_lock() {
     else
       owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)
       if [ \"\$owner\" = '$LOCK_OWNER' ]; then
-        echo acquired-existing
+        if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
+          echo acquired-existing
+        else
+          echo claim-held
+        fi
       else
         echo \"held: \$owner\"
       fi
@@ -99,9 +103,12 @@ acquire_box_lock() {
       ;;
     acquired-existing)
       # deploy.sh retained the lock for smoke; this rollback owns the same
-      # invocation, so it takes the lock over.
+      # invocation, so it takes the lock over under an exclusive claim.
       BOX_LOCK_OWNED=1
       log "box lock taken over from the deploy step ($BOX_LOCK_DIR)"
+      ;;
+    claim-held)
+      die "another rollback for $DEPLOY_ID is already running — wait for it, or remove $BOX_LOCK_DIR if it is stale"
       ;;
     owner-write-failed)
       die "could not record the box lock owner — lock not acquired"

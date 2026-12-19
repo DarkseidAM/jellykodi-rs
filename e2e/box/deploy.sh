@@ -349,4 +349,4 @@ else
   release_box_lock
 fi
 log "deployed $BINARY to $BOX_SSH_USER@$BOX_SSH_HOST:$ADDON_DIR (backup id: $DEPLOY_ID, baseline: $BASELINE_COUNT movies)"
-log "rollback for this deployment: E2E_DEPLOY_ID=$DEPLOY_ID bash e2e/box/rollback.sh"
+log "rollback for this deployment: E2E_DEPLOY_ID=$DEPLOY_ID E2E_DEPLOY_TOKEN=\"\$(ssh $BOX_SSH_USER@$BOX_SSH_HOST cat '$BACKUP_DIR/$BACKUP_GROUP/deploying')\" bash e2e/box/rollback.sh"
