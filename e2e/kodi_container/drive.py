@@ -238,17 +238,30 @@ def main() -> int:
                     return playerid is not None
             return False
 
-        wait_until("video player active", PLAY_WAIT_SECS, active_video_player)
+        # The synthetic AVI is tiny and decodes fast, so the playing window can
+        # be under a second: poll tightly instead of once per second.
+        wait_until("video player active", PLAY_WAIT_SECS, active_video_player, interval=0.05)
+
+        playing = {}
 
         def playing_props():
             p = rpc.call("Player.GetProperties",
                          {"playerid": playerid,
                           "properties": ["type", "speed", "time", "totaltime",
                                          "videostreams", "audiostreams", "subtitles"]})
-            return p if p.get("type") == "video" and p.get("speed") == 1 else None
+            if p.get("type") != "video" or p.get("speed") != 1:
+                return None
+            # Capture the item while the player is alive; it can reach EOF
+            # before a separate follow-up call.
+            playing["item"] = (rpc.call(
+                "Player.GetItem",
+                {"playerid": playerid,
+                 "properties": ["file", "title", "streamdetails"]},
+            ) or {}).get("item") or {}
+            return p
 
         props_playing = wait_until("player reporting a playing video",
-                                   PLAY_WAIT_SECS, playing_props)
+                                   PLAY_WAIT_SECS, playing_props, interval=0.05)
         check("play.GetProperties.playing_video",
               props_playing.get("type") == "video" and props_playing.get("speed") == 1,
               f"type={props_playing.get('type')!r} speed={props_playing.get('speed')!r} "
@@ -256,10 +269,7 @@ def main() -> int:
               f"videostreams={len(props_playing.get('videostreams') or [])} "
               f"subtitles={len(props_playing.get('subtitles') or [])}")
 
-        item = (rpc.call("Player.GetItem",
-                         {"playerid": playerid,
-                          "properties": ["file", "title", "streamdetails"]})
-                or {}).get("item") or {}
+        item = playing.get("item") or {}
         played_file = (item.get("file") or "").rstrip("/")
         check("play.file_matches_resolved_stream_url",
               played_file == EXPECTED_STREAM_URL,
