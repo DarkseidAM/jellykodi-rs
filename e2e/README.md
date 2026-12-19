@@ -121,8 +121,8 @@ Names and purposes only — never commit real values:
 | Variable | Read by | Purpose |
 | --- | --- | --- |
 | `BOX_SSH_HOST` | `e2e/box/deploy.sh`, `rollback.sh`, `smoke.py` | Tailscale address of the CoreELEC box (required for the box tier). |
-| `E2E_DEPLOY_ID` | `e2e/box/*`, `scripts/e2e.sh box` | Binds one run's backup group, smoke baseline and rollback. CI uses `<run_id>-<run_attempt>`; local runs default to a timestamp. `rollback.sh` requires it (no "newest backup" selection). |
-| `E2E_DEPLOY_TOKEN` | `e2e/box/deploy.sh`, `rollback.sh`, `scripts/e2e.sh box` | Per-invocation token written into `.deploying`; when set, rollback ignores a group whose token differs. `scripts/e2e.sh box` regenerates it every run, so a reused id can never restore an older backup. |
+| `E2E_DEPLOY_ID` | `e2e/box/*`, `scripts/e2e.sh box` | Binds one run's backup group directory, smoke baseline and rollback. CI uses `<run_id>-<run_attempt>`; local runs default to a timestamp. `deploy.sh` refuses an id whose group already exists, and `rollback.sh` requires the id (no "newest backup" selection). |
+| `E2E_DEPLOY_TOKEN` | `e2e/box/deploy.sh`, `rollback.sh`, `scripts/e2e.sh box` | Per-invocation token written into `deploying`; when set, rollback ignores a group whose token differs. `scripts/e2e.sh box` regenerates it every run. |
 | `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
 | `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `run_box` manual dispatches — both mutate TV playback. |
 | `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |
@@ -151,18 +151,19 @@ entirely fabricated for the same reason.
 this order:
 
 1. Record the pre-deploy `VideoLibrary.GetMovies` count (JSON-RPC baseline).
-2. Stop Kodi, `killall -9 jellykodi-rs` (the running binary is held open —
-   without this, `scp` fails with "Text file busy"), then back up on the box
-   while both writers are stopped: the add-on dir as
-   `/storage/backup/jellykodi-e2e-<id>.tar`, `MyVideos150.db` (+`-wal`), the
-   daemon's `jellykodi_map.db` (+ sidecars, carrying the delta checkpoint), and
-   the baseline count. The group is assembled under temporary names and
-   published with a `.complete` marker only after every copy succeeds; a
-   `.deploying` marker records the mutation phase.
+2. Claim a **fresh** group directory
+   `/storage/backup/jellykodi-e2e-<id>/` (an existing directory is a hard
+   error, so ids are single-use), write the invocation token to `deploying`,
+   then stop Kodi and `killall -9 jellykodi-rs` (the running binary is held
+   open — without this, `scp` fails with "Text file busy") and copy, while both
+   writers are stopped: `addon.tar`, `MyVideos150.db` (+`-wal`), the daemon's
+   `jellykodi_map.db` (+ sidecars, carrying the delta checkpoint), and
+   `baseline`. Artifacts are assembled in an empty hidden directory and
+   `complete` is written last.
 3. Copy the new binary + `addon.xml` + the four `.py` files, `chmod +x`, start
    Kodi, wait (bounded) for the unit to go active. The binary is refused early
-   unless it is ELF aarch64. Any failure after the group is published restores
-   that same id automatically.
+   unless it is ELF aarch64. Any failure after the group exists restores that
+   same id/token automatically.
 
 `e2e/box/smoke.py` then asserts behaviour, never versions: SSH auth works,
 `JSONRPC.Version` answers, Kodi is active and the sidecar is up, on-box `STATUS`
@@ -175,17 +176,21 @@ baseline, and no new `[jellykodi]` ERROR lines appear. A present IPC tool that
 cannot produce a valid `STATUS` reply is a FAIL; the daemon-log fallback only
 covers the explicit no-tool case. With `E2E_BOX_FULL=1` it requires an idle
 device, plays one item discovered from the box's own library, correlates the
-playing file to that item, stops only that player, and confirms a matching
-`Sessions/Playing/Stopped` report reached Jellyfin.
+playing file to that item, stops only that player, and confirms a
+`Sessions/Playing/Stopped` report for that item and play session reached
+Jellyfin. A missing baseline for a named deployment is a FAIL, and `STATUS` is
+polled until the daemon reports ready (bounded by `--status-timeout`).
 
 `e2e/box/rollback.sh` is the **failure safety net** (the CI `if: failure()` step
 and the local `scripts/e2e.sh box` handler): it restores **only the group for
-the given `E2E_DEPLOY_ID`**, and only when both `.complete` and `.deploying`
-exist — a build failure or an unrelated run never rewinds a historical backup.
-It validates/extracts the archive before stopping Kodi, restores the add-on, the
-Kodi DB and the mapping DB (and its checkpoint) together, drops stale
-`-wal`/`-shm`, and restarts Kodi. It is idempotent; a successful restore removes
-`.deploying`; a missing group means the box was never modified and exits 0.
+the given `E2E_DEPLOY_ID` and token**, and only when both `complete` and
+`deploying` exist — a build failure, a reused id or an unrelated run never
+rewinds a historical backup. It stages and verifies the add-on archive and DB
+files before stopping Kodi, installs them with `mv` (no truncated destination),
+drops stale `-wal`/`-shm`, and starts Kodi only after the consistent set is in
+place. If live files were already changed when a restore fails, Kodi is left
+stopped with the marker retained (rerun to retry). An incomplete group only
+restarts Kodi and is removed; a missing group exits 0.
 
 ## Shim fixes that landed with the harness
 

@@ -493,12 +493,19 @@ class Library:
         return bool(season) and season.get("ParentId") == series_id
 
     def _series_of(self, item: dict) -> str:
-        """The owning series id (episodes may carry only a season ParentId)."""
-        series_id = item.get("SeriesId")
-        if series_id:
-            return str(series_id)
-        season = self._items.get(item.get("ParentId") or "")
-        return str((season or {}).get("ParentId") or "")
+        """The owning series id, resolved consistently for a whole season.
+
+        A known season's own series identity wins, so an episode that carries
+        only ``ParentId`` joins the same partition as its siblings even when
+        their explicit ``SeriesId`` differs from the season's ``ParentId``.
+        The episode's ``SeriesId`` is the fallback when the season is absent.
+        """
+        season = self._items.get(item.get("ParentId") or item.get("SeasonId") or "")
+        if season:
+            owner = season.get("SeriesId") or season.get("ParentId")
+            if owner:
+                return str(owner)
+        return str(item.get("SeriesId") or "")
 
     @staticmethod
     def _series_order(items: list[dict]) -> list[dict]:

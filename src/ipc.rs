@@ -179,7 +179,9 @@ pub async fn handle_event(
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
 
-    info!("ipc event={event} item={item_id} pos={pos:.1}s dur={duration:.1}s");
+    info!(
+        "ipc event={event} item={item_id} psid={play_session_id} pos={pos:.1}s dur={duration:.1}s"
+    );
 
     match event {
         "started" => {
@@ -230,7 +232,7 @@ pub async fn handle_event(
                     {
                         Ok(()) => {
                             info!(
-                                "reporting_stopped confirmed for {iid} at {position_ticks} ticks ({pos:.1}s)"
+                                "reporting_stopped confirmed for {iid} psid={psid} at {position_ticks} ticks ({pos:.1}s)"
                             );
                             true
                         }

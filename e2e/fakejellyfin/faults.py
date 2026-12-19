@@ -39,6 +39,10 @@ class FaultModel:
         # default, so a fault without ``gate`` never blocks.
         self._gate = threading.Event()
         self._gate.set()
+        # A waiter captured before a clear must stay released even if a new
+        # gate is armed before its next poll, so releases are tracked by a
+        # generation counter rather than the event's current state alone.
+        self._release_generation = 0
 
     def set(
         self,
@@ -57,10 +61,14 @@ class FaultModel:
 
     def clear(self) -> None:
         self._faults.clear()
+        self._release_generation += 1
         self._gate.set()
 
     async def wait_gate(self) -> None:
-        while not self._gate.is_set():
+        if self._gate.is_set():
+            return
+        generation = self._release_generation
+        while self._release_generation == generation:
             await asyncio.sleep(0.02)
 
     def matching(self, path: str) -> list[Fault]:

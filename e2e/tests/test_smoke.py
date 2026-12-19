@@ -104,6 +104,53 @@ def test_fake_played_percentage_tracks_position_changes():
     asyncio.run(run())
 
 
+def test_fake_next_up_uses_the_seasons_series_identity():
+    async def run():
+        library = build_library()
+        fake = await start_fake(library)
+        try:
+            # jf-ep-sib (S1E3) is played, so the next unplayed episode in the
+            # in-progress series is the new S1E4. It carries only ParentId (no
+            # SeriesId), matching the fixture's season/SeriesId mismatch.
+            library.mutate("set_played", id="jf-ep-sib", played=True)
+            library.mutate("add_item", item={
+                "Id": "jf-ep-s1e4",
+                "Type": "Episode",
+                "MediaType": "Video",
+                "Name": "JF Ep S1E4",
+                "ParentId": "jf-s1",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 4,
+                "RunTimeTicks": 3_600 * 10_000_000,
+                "UserData": {"Played": False, "PlaybackPositionTicks": 0},
+            })
+            ids = [i["Id"] for i in _get(fake.base_url + "/Shows/NextUp")["Items"]]
+            assert "jf-ep-s1e4" in ids, ids
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
+def test_fault_gate_releases_waiters_even_when_rearmed():
+    from e2e.fakejellyfin.faults import FaultModel
+
+    async def run():
+        model = FaultModel()
+        model.set("/Items", gate=True)
+        waiter = asyncio.create_task(model.wait_gate())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+
+        # Release, then arm a new gate before the waiter's next poll: the
+        # waiter captured before the clear must still return.
+        model.clear()
+        model.set("/Items", gate=True)
+        await asyncio.wait_for(waiter, timeout=1.0)
+        model.clear()
+
+    asyncio.run(run())
+
+
 def test_fake_next_up_stays_within_the_in_progress_series():
     async def run():
         library = build_library()

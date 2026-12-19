@@ -107,6 +107,11 @@ impl Config {
                 "kodisync_publish_delay_secs must be >= 0".into(),
             ));
         }
+        if cfg.ws_reconnect_initial_ms == 0 || cfg.ws_reconnect_max_ms == 0 {
+            return Err(JellyError::Config(
+                "ws_reconnect_initial_ms and ws_reconnect_max_ms must be > 0".into(),
+            ));
+        }
         Ok(cfg)
     }
 
@@ -195,6 +200,24 @@ mod tests {
         };
         std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(Config::load(&path).unwrap().kodisync_publish_delay_secs, 0);
+    }
+
+    #[test]
+    fn zero_reconnect_delays_are_rejected() {
+        for (initial, max) in [(0u64, 1_000u64), (1_000u64, 0u64)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let cfg = Config {
+                user_id: "user".into(),
+                access_token: "token".into(),
+                ws_reconnect_initial_ms: initial,
+                ws_reconnect_max_ms: max,
+                ..Config::default()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err();
+            assert!(err.to_string().contains("ws_reconnect"));
+        }
     }
 
     #[test]

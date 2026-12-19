@@ -25,7 +25,8 @@ Plus, CoreELEC, Kodi 24/7) this asserts *behavior*, never versions:
       (Player.GetProperties), the playing file is correlated to that item, then
       only that player is stopped
     * the daemon confirms a Sessions/Playing/Stopped report for that same item
-      reached Jellyfin (`reporting_stopped confirmed for <item>` in daemon.log)
+      and play session reached Jellyfin
+      (`reporting_stopped confirmed for <item> psid=<session>` in daemon.log)
 
 The play/stop leg is gated behind --full (or E2E_BOX_FULL=1) so the read-only
 subset can run alone (e.g. pre-deploy dry-runs).
@@ -93,6 +94,33 @@ sys.stdout.write(buf.decode("utf-8", "replace"))
 RESULTS: list[tuple[str, str, str]] = []
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect for credentialed Kodi RPC calls.
+
+    Kodi's RPC endpoint never needs a redirect, and CPython copies the
+    ``Authorization`` header onto a redirected request, so following one could
+    hand the credentials to another origin.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _status_ready(status) -> bool:
+    """Daemon startup readiness: online and at least one generation advanced."""
+    if not isinstance(status, dict) or status.get("online") is not True:
+        return False
+    lg, wg = status.get("library_gen"), status.get("widget_gen")
+
+    def sane(v) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    return sane(lg) and sane(wg) and (lg >= 1 or wg >= 1)
+
+
 def check(name: str, ok: bool, detail: str = "", skip: str | None = None) -> bool:
     if skip is not None:
         status = "SKIP"
@@ -120,23 +148,25 @@ class Box:
             )
         return proc.stdout.strip()
 
-    def ipc(self, mech: str, message: str, timeout: float = 15.0) -> object:
+    def ipc(self, mech: str, message: str, timeout: float = 15.0,
+            ssh_timeout: float | None = None) -> object:
         """Send one IPC line to the daemon socket via the given on-box tool."""
+        allowance = timeout + 10 if ssh_timeout is None else ssh_timeout
         if mech == "python3":
             out = self.ssh(
                 f"python3 - {SOCK_PATH} {message!r} {timeout:.0f}",
-                timeout=timeout + 10,
+                timeout=allowance,
                 input_text=REMOTE_IPC_PY,
             )
         elif mech == "socat":
             out = self.ssh(
                 f"printf '%s\\n' {message!r} | socat -T {timeout:.0f} - 'UNIX-CONNECT:{SOCK_PATH}'",
-                timeout=timeout + 10,
+                timeout=allowance,
             )
         elif mech == "nc":
             out = self.ssh(
                 f"printf '%s\\n' {message!r} | nc -U -w {timeout:.0f} '{SOCK_PATH}'",
-                timeout=timeout + 10,
+                timeout=allowance,
             )
         else:
             raise ValueError(f"unknown ipc mechanism {mech!r}")
@@ -159,7 +189,7 @@ class KodiRpc:
             data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json", "Authorization": self.auth},
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _OPENER.open(req, timeout=30) as resp:
             body = json.loads(resp.read().decode())
         if "error" in body:
             raise RuntimeError(f"{method}: {body['error']}")
@@ -210,8 +240,9 @@ def main() -> int:
     ap.add_argument("--jsonrpc-url", default=os.environ.get("KODI_RPC_URL", ""))
     ap.add_argument("--widget-budget", type=float,
                     default=float(os.environ.get("E2E_BOX_WIDGET_BUDGET_SECS", "10")))
-    ap.add_argument("--status-timeout", type=float, default=30.0,
-                    help="bounded retry window for the on-box STATUS reply at startup")
+    ap.add_argument("--status-timeout", type=float, default=90.0,
+                    help="bounded retry window for the daemon to report ready "
+                         "(covers the default 80s startup widget prime)")
     ap.add_argument("--play-timeout", type=float, default=30.0)
     ap.add_argument("--stop-timeout", type=float, default=60.0)
     args = ap.parse_args()
@@ -288,21 +319,47 @@ def main() -> int:
     available = [m for m in ("python3", "socat", "nc") if m in probe.split()]
     if available:
         # A tool exists, so a broken socket must fail the smoke (a PID and a
-        # historical log line do not establish working IPC or widgets). Give
-        # the daemon a bounded startup retry, then record real failures.
+        # historical log line do not establish working IPC or widgets). Poll
+        # until the daemon is actually READY (online + fresh generations) or
+        # the deadline expires; every attempt is bounded by the time remaining.
         deadline = time.monotonic() + args.status_timeout
-        while status is None and time.monotonic() < deadline:
+        last_status = None
+        last_mech = None
+        while time.monotonic() < deadline:
             for candidate in available:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    got = box.ipc(candidate, "STATUS")
+                    got = box.ipc(
+                        candidate, "STATUS",
+                        timeout=max(1.0, min(15.0, remaining - 1.0)),
+                        ssh_timeout=max(1.0, remaining),
+                    )
+                    if time.monotonic() > deadline:
+                        mech_note = (f"{candidate}: reply after the "
+                                     f"{args.status_timeout:.0f}s window")
+                        continue
                     if isinstance(got, dict) and "online" in got:
-                        status, mech = got, candidate
-                        break
-                    mech_note = f"{candidate}: non-STATUS reply"
+                        last_status, last_mech = got, candidate
+                        if _status_ready(got):
+                            status, mech = got, candidate
+                            break
+                        mech_note = (
+                            f"{candidate}: not ready "
+                            f"(library_gen={got.get('library_gen')!r}, "
+                            f"widget_gen={got.get('widget_gen')!r})"
+                        )
+                    else:
+                        mech_note = f"{candidate}: non-STATUS reply"
                 except Exception as exc:  # noqa: BLE001 - try the next mechanism
                     mech_note = f"{candidate}: {exc}"
-            if status is None:
-                time.sleep(1.0)
+            if status is not None:
+                break
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        if status is None and last_status is not None:
+            # Keep the last reply so the readiness checks fail with specifics.
+            status, mech = last_status, last_mech
         if status is None:
             detail = (f"STATUS unavailable via {', '.join(available)} within "
                       f"{args.status_timeout:.0f}s ({mech_note})")
@@ -378,18 +435,26 @@ def main() -> int:
                 if deploy_id:
                     # Bind the baseline to this deployment, so an overlapping
                     # run's baseline cannot certify this one.
-                    candidate = f"{BACKUP_DIR}/jellykodi-e2e-{deploy_id}.baseline"
+                    candidate = f"{BACKUP_DIR}/jellykodi-e2e-{deploy_id}/baseline"
                     baseline_file = box.ssh(
                         f"test -f '{candidate}' && echo '{candidate}' || true"
                     ).strip()
                 else:
                     baseline_file = box.ssh(
-                        f"ls -1 {BACKUP_DIR}/jellykodi-e2e-*.baseline 2>/dev/null | sort | tail -n1 || true"
+                        f"ls -1d {BACKUP_DIR}/jellykodi-e2e-*/baseline 2>/dev/null | sort | tail -n1 || true"
                     ).strip()
                 if not baseline_file:
-                    check("library.movies_vs_baseline", False,
-                          skip=f"no matching {BACKUP_DIR}/jellykodi-e2e-*.baseline on the box "
-                               f"(E2E_DEPLOY_ID={deploy_id or 'unset'}); current count={count}")
+                    if deploy_id:
+                        # A named deployment must have published its baseline;
+                        # a skip here would let smoke pass without checking it.
+                        check("library.movies_vs_baseline", False,
+                              f"baseline for deployment {deploy_id or 'unset'} is missing "
+                              f"at {BACKUP_DIR}/jellykodi-e2e-{deploy_id}/baseline; "
+                              f"current count={count}")
+                    else:
+                        check("library.movies_vs_baseline", False,
+                              skip=f"no {BACKUP_DIR}/jellykodi-e2e-*/baseline on the box "
+                                   f"(standalone run, no E2E_DEPLOY_ID); current count={count}")
                 else:
                     baseline = int(box.ssh(f"cat '{baseline_file}'").strip())
                     check("library.movies_vs_baseline", count >= baseline,
@@ -403,6 +468,7 @@ def main() -> int:
         playerid = None
         opened = False
         target_item_id = ""
+        psid = ""
         active_before = []
         try:
             # The play/stop leg owns the device for its duration: if anything
@@ -480,6 +546,27 @@ def main() -> int:
                 check("play.opened_item_playing", correlated,
                       "playing file references the opened item" if correlated
                       else "playing file does not reference the opened item")
+
+                # Capture THIS run's play session from the daemon's started
+                # event. The stop confirmation is then matched to the session,
+                # so an earlier report for the same item cannot satisfy it.
+                def started_session():
+                    nonlocal psid
+                    for line in log_new_bytes(box, DAEMON_LOG, daemon_log_off).splitlines():
+                        if "event=started" in line and f"item={target_item_id}" in line:
+                            match = re.search(r"psid=(\S+)", line)
+                            if match and match.group(1):
+                                psid = match.group(1)
+                                return True
+                    return False
+
+                try:
+                    wait_until("started event for the opened item",
+                               args.play_timeout, started_session, interval=0.25)
+                    check("play.started_session", True,
+                          "daemon.log recorded the opened item's play session")
+                except (TimeoutError, RuntimeError) as exc:
+                    check("play.started_session", False, str(exc))
         except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
             check("play.round_trip", False, str(exc))
         finally:
@@ -494,20 +581,21 @@ def main() -> int:
                     pass
 
         # Sessions/Playing/Stopped reaching Jellyfin is observable as the
-        # daemon's `reporting_stopped confirmed for <item> ...` line
-        # (src/ipc.rs -> reporting_stopped -> 204 from the server). Match the
-        # opened item so an unrelated stop cannot certify the round trip.
+        # daemon's `reporting_stopped confirmed for <item> psid=<session>`
+        # line (src/ipc.rs -> reporting_stopped -> 204 from the server). Match
+        # both the opened item AND this run's play session, so an unrelated or
+        # earlier report cannot certify the round trip.
         try:
-            needle = f"reporting_stopped confirmed for {target_item_id} "
+            needle = f"reporting_stopped confirmed for {target_item_id} psid={psid} "
 
             def stop_reported():
-                return bool(target_item_id) and needle in log_new_bytes(
+                return bool(target_item_id and psid) and needle in log_new_bytes(
                     box, DAEMON_LOG, daemon_log_off)
 
-            wait_until("Sessions/Playing/Stopped report confirmed for the opened item",
+            wait_until("Sessions/Playing/Stopped report confirmed for the opened session",
                        args.stop_timeout, stop_reported, interval=2.0)
             check("play.stop_reported_to_jellyfin", True,
-                  "daemon.log confirmed the opened item's stop report")
+                  "daemon.log confirmed the opened item's session stop report")
         except (TimeoutError, RuntimeError) as exc:
             check("play.stop_reported_to_jellyfin", False, str(exc))
 

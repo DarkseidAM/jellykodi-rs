@@ -4,29 +4,28 @@
 # Runs from the CI runner (or a dev machine) against the user's live media box
 # over SSH. Sequence (all remote work is non-interactive):
 #   1. Record the pre-deploy movie count over JSON-RPC (Kodi must be running).
-#   2. Stop Kodi and `killall -9 jellykodi-rs`, then take a QUIESCENT backup
-#      group under /storage/backup/jellykodi-e2e-<deploy-id>/: the addon dir as
-#      a tar, MyVideos150.db (+ -wal), the daemon's jellykodi_map.db (+
-#      sidecars) and the baseline count. The group is assembled under temporary
-#      names and published with a `.complete` marker only after every copy
-#      succeeds, plus a `.deploying` marker recording the mutation phase.
+#   2. Claim a fresh backup group directory
+#      /storage/backup/jellykodi-e2e-<deploy-id>/ (refusing an id that already
+#      has one), record the invocation token in `deploying`, then stop Kodi and
+#      `killall -9 jellykodi-rs` and take a QUIESCENT snapshot: addon.tar,
+#      MyVideos150.db (+ -wal), jellykodi_map.db (+ sidecars) and baseline.
+#      `complete` is written last; rollback requires it.
 #   3. scp the new binary + the four .py files + addon.xml.
 #   4. chmod +x the binary and `systemctl start kodi`.
 #
-# Failure safety: once the backup group is published this script has an EXIT
-# trap that invokes rollback.sh with the SAME deploy id. CI does the same on
-# job failure, so scp/start failures can never leave the box half-deployed.
-#
-# A backup id is mandatory for automatic recovery: rollback.sh restores only
-# the group recorded by this run, never a "newest" historical backup.
+# Failure safety: the EXIT trap is armed before the remote backup call and
+# invokes rollback.sh with the SAME deploy id/token. CI does the same on job
+# failure, so scp/start failures (and a lost SSH response after the box was
+# mutated) can never leave the box half-deployed. Rollback restores only the
+# group for this invocation; a reused id or a preflight failure is a no-op.
 #
 # Inputs (env; never hardcode box addresses in this public repo):
 #   BOX_SSH_HOST        Tailscale address of the CoreELEC box (REQUIRED)
 #   BOX_SSH_USER        SSH user (default: root)
 #   E2E_DEPLOY_ID       unique id for this deployment's backup group
 #                       (default: UTC timestamp; CI passes the run id)
-#   E2E_DEPLOY_TOKEN    per-invocation token written into `.deploying`
-#                       (default: the deploy id; rollback compares it)
+#   E2E_DEPLOY_TOKEN    per-invocation token written into `deploying`
+#                       (default: a fresh timestamp+pid; rollback compares it)
 #   BINARY              path to the built aarch64 binary
 #                       (default: <repo>/target/release/jellykodi-rs; $1 also works)
 #   ADDON_SRC           dir with the addon sources
@@ -62,9 +61,9 @@ DEPLOY_ID=${E2E_DEPLOY_ID:-$(date -u +%Y%m%d%H%M%S)}
 case "$DEPLOY_ID" in
   *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_ID may only contain [A-Za-z0-9._-]: '$DEPLOY_ID'" ;;
 esac
-# Per-invocation token recorded in `.deploying`; rollback refuses a group whose
-# token does not match, so a reused id can never restore an older run's backup.
-DEPLOY_TOKEN=${E2E_DEPLOY_TOKEN:-$DEPLOY_ID}
+# Fresh per invocation, even when an id is supplied: a group left by an older
+# run can never match this token, so rollback won't restore it.
+DEPLOY_TOKEN=${E2E_DEPLOY_TOKEN:-$(date -u +%Y%m%d%H%M%S)-$$}
 case "$DEPLOY_TOKEN" in
   *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_TOKEN may only contain [A-Za-z0-9._-]: '$DEPLOY_TOKEN'" ;;
 esac
@@ -75,7 +74,7 @@ ADDON_DATA_DIR=/storage/.kodi/userdata/addon_data/plugin.video.jellykodi
 MAP_DB=$ADDON_DATA_DIR/jellykodi_map.db
 DB_DIR=/storage/.kodi/userdata/Database
 BACKUP_DIR=/storage/backup
-BACKUP_BASE=jellykodi-e2e-$DEPLOY_ID
+BACKUP_GROUP=jellykodi-e2e-$DEPLOY_ID
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 ssh_box() { ssh "${SSH_OPTS[@]}" "$BOX_SSH_USER@$BOX_SSH_HOST" "$@"; }
@@ -86,7 +85,7 @@ cleanup_on_error() {
   local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ] && [ "$ROLLBACK_ON_FAILURE" = "1" ]; then
-    log "deployment failed after the box was mutated — restoring $BACKUP_BASE"
+    log "deployment failed after the box may have been mutated — attempting recovery for $DEPLOY_ID"
     E2E_DEPLOY_ID="$DEPLOY_ID" E2E_DEPLOY_TOKEN="$DEPLOY_TOKEN" \
       bash "$SCRIPT_DIR/rollback.sh" \
       || log "automatic rollback FAILED — the box needs manual attention"
@@ -129,6 +128,12 @@ BASELINE_COUNT=$(KODI_RPC_USER="$KODI_RPC_USER" KODI_RPC_PASS="$KODI_RPC_PASS" \
   python3 - "$KODI_RPC_URL" <<'PY'
 import base64, json, os, sys, urllib.request
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Kodi never needs a redirect; following one could leak the Basic
+    # credentials to another origin.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 url = sys.argv[1].rstrip("/")
 user, pwd = os.environ["KODI_RPC_USER"], os.environ["KODI_RPC_PASS"]
 payload = json.dumps({
@@ -138,8 +143,9 @@ payload = json.dumps({
 req = urllib.request.Request(url + "/jsonrpc", data=payload,
                              headers={"Content-Type": "application/json"})
 req.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{pwd}".encode()).decode())
+opener = urllib.request.build_opener(_NoRedirect)
 try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with opener.open(req, timeout=30) as resp:
         body = json.loads(resp.read().decode())
 except Exception as exc:
     print(f"baseline GetMovies failed: {exc}", file=sys.stderr)
@@ -158,28 +164,40 @@ PY
 log "pre-deploy movie count: $BASELINE_COUNT"
 
 # ---- step 2: quiesce both writers, then take a consistent backup -------
-# The tar and every SQLite file are copied with Kodi stopped and the daemon
-# dead, so the DB, its WAL and the daemon's mapping DB all describe the same
-# instant. The group is assembled under a temporary prefix and published with
-# a completion marker only after all copies succeed; rollback refuses a group
-# without that marker.
-log "stopping kodi + jellykodi-rs and taking a quiescent backup group $BACKUP_BASE"
+# Everything is copied with Kodi stopped and the daemon dead, so the DB, its
+# WAL and the daemon's mapping DB all describe the same instant. The group is
+# assembled under a hidden partial directory and published by writing
+# `complete` only after every copy succeeds; rollback requires it.
+#
+# The local trap is armed BEFORE this call: if SSH reports failure after the
+# remote side stopped Kodi, the recovery path can still run.
+ROLLBACK_ON_FAILURE=1
+log "stopping kodi + jellykodi-rs and taking a quiescent backup group $BACKUP_GROUP"
 ssh_box "E2E_DEPLOY_ID='$DEPLOY_ID' E2E_DEPLOY_TOKEN='$DEPLOY_TOKEN' E2E_BASELINE='$BASELINE_COUNT' bash -s" <<REMOTE
 set -euo pipefail
-BASE="jellykodi-e2e-\$E2E_DEPLOY_ID"
+GROUP="$BACKUP_DIR/jellykodi-e2e-\$E2E_DEPLOY_ID"
 BASE_COUNT="\$E2E_BASELINE"
 TOKEN="\$E2E_DEPLOY_TOKEN"
 ADDON_DIR=$ADDON_DIR
 MAP_DB=$MAP_DB
 DB_DIR=$DB_DIR
 BACKUP_DIR=$BACKUP_DIR
-PARTIAL="\$BACKUP_DIR/.\$BASE.partial"
+PARTIAL="\$BACKUP_DIR/.jellykodi-e2e-\$E2E_DEPLOY_ID.partial"
 
 [ -d "\$ADDON_DIR" ] || { echo "addon dir missing on box: \$ADDON_DIR" >&2; exit 1; }
 [ -f "\$DB_DIR/MyVideos150.db" ] || { echo "Kodi DB missing on box: \$DB_DIR/MyVideos150.db" >&2; exit 1; }
 mkdir -p "\$BACKUP_DIR"
-rm -rf "\$PARTIAL"
-mkdir -p "\$PARTIAL"
+
+# Reject a reused id (or a leftover partial) before touching any marker,
+# artifact or writer. The token check in rollback also prevents an older
+# group from matching this invocation.
+if [ -e "\$GROUP" ] || [ -e "\$PARTIAL" ]; then
+  echo "backup group already exists for deployment \$E2E_DEPLOY_ID — use a fresh id" >&2
+  exit 1
+fi
+mkdir "\$GROUP"
+printf '%s\n' "\$TOKEN" > "\$GROUP/deploying"
+mkdir "\$PARTIAL"
 
 MUTATION_STARTED=0
 restart_on_error() {
@@ -191,10 +209,6 @@ restart_on_error() {
   exit "\$rc"
 }
 trap restart_on_error EXIT
-
-# The mutation phase starts here: record it BEFORE stopping Kodi, so a lost
-# SSH session can never leave a stopped box that rollback refuses to touch.
-printf '%s\n' "\$TOKEN" > "\$BACKUP_DIR/\$BASE.deploying"
 
 # stop both writers; "already inactive" is fine, "still active" is not
 MUTATION_STARTED=1
@@ -212,7 +226,7 @@ if pgrep -f '[j]ellykodi-rs' >/dev/null 2>&1; then
   exit 1
 fi
 
-# quiescent copies into the temporary group
+# quiescent copies into the empty partial directory
 tar -cf "\$PARTIAL/addon.tar" -C /storage/.kodi/addons plugin.video.jellykodi
 cp "\$DB_DIR/MyVideos150.db" "\$PARTIAL/MyVideos150.db"
 if [ -f "\$DB_DIR/MyVideos150.db-wal" ]; then
@@ -225,31 +239,27 @@ if [ -f "\$MAP_DB" ]; then
 fi
 printf '%s\n' "\$BASE_COUNT" > "\$PARTIAL/baseline"
 
-# publish: final names first, the completion marker LAST
-mv "\$PARTIAL/addon.tar" "\$BACKUP_DIR/\$BASE.tar"
-mv "\$PARTIAL/MyVideos150.db" "\$BACKUP_DIR/\$BASE.db"
+# publish: artifacts first, `complete` LAST
+mv "\$PARTIAL/addon.tar" "\$GROUP/addon.tar"
+mv "\$PARTIAL/MyVideos150.db" "\$GROUP/MyVideos150.db"
 if [ -f "\$PARTIAL/MyVideos150.db-wal" ]; then
-  mv "\$PARTIAL/MyVideos150.db-wal" "\$BACKUP_DIR/\$BASE.db-wal"
+  mv "\$PARTIAL/MyVideos150.db-wal" "\$GROUP/MyVideos150.db-wal"
 fi
 if [ -f "\$PARTIAL/jellykodi_map.db" ]; then
-  mv "\$PARTIAL/jellykodi_map.db" "\$BACKUP_DIR/\$BASE.map.db"
+  mv "\$PARTIAL/jellykodi_map.db" "\$GROUP/jellykodi_map.db"
   if [ -f "\$PARTIAL/jellykodi_map.db-wal" ]; then
-    mv "\$PARTIAL/jellykodi_map.db-wal" "\$BACKUP_DIR/\$BASE.map.db-wal"
+    mv "\$PARTIAL/jellykodi_map.db-wal" "\$GROUP/jellykodi_map.db-wal"
   fi
   if [ -f "\$PARTIAL/jellykodi_map.db-shm" ]; then
-    mv "\$PARTIAL/jellykodi_map.db-shm" "\$BACKUP_DIR/\$BASE.map.db-shm"
+    mv "\$PARTIAL/jellykodi_map.db-shm" "\$GROUP/jellykodi_map.db-shm"
   fi
 fi
-mv "\$PARTIAL/baseline" "\$BACKUP_DIR/\$BASE.baseline"
+mv "\$PARTIAL/baseline" "\$GROUP/baseline"
 rm -rf "\$PARTIAL"
-printf 'complete\n' > "\$BACKUP_DIR/\$BASE.complete"
+printf 'complete\n' > "\$GROUP/complete"
 echo "backup published:"
-ls -l "\$BACKUP_DIR/\$BASE"* || true
+ls -l "\$GROUP" || true
 REMOTE
-
-# The group is complete and the box is quiesced: from here on any failure
-# restores this run's backup instead of leaving the box half-deployed.
-ROLLBACK_ON_FAILURE=1
 
 # ---- step 3: copy the new build ---------------------------------------
 log "copying binary + addon files"

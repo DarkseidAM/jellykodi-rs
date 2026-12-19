@@ -103,20 +103,21 @@ values.
 
 ## Box-tier procedure (backup / deploy / rollback)
 
-Every run is bound to an `E2E_DEPLOY_ID` (CI uses `<run_id>-<run_attempt>`) and
-an `E2E_DEPLOY_TOKEN` recorded in the `.deploying` marker; rollback ignores a
-group whose token differs (so a reused id cannot restore an older run). The box
-job serializes on the `e2e-box` concurrency group.
+Every run is bound to a **fresh** `E2E_DEPLOY_ID` (CI uses
+`<run_id>-<run_attempt>`; `deploy.sh` refuses an id whose group directory
+already exists) and an `E2E_DEPLOY_TOKEN` recorded in `deploying`; rollback
+ignores a group whose token differs. The box job serializes on the `e2e-box`
+concurrency group.
 
 1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
    then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so
-   the backup is quiescent: `/storage/backup/jellykodi-e2e-<id>.{tar,db,db-wal,
-   map.db,map.db-wal,baseline}` (`jellykodi_map.db` carries the delta
-   checkpoint). The group is assembled under temporary names and published with
-   a `.complete` marker only after every copy succeeds; a `.deploying` marker
-   records the mutation phase. Then it copies the aarch64 binary + shim files
-   (binary is refused unless ELF aarch64), starts Kodi, and any failure after
-   the group is published runs `rollback.sh` for the same id.
+   the backup is quiescent in a fresh group directory
+   `/storage/backup/jellykodi-e2e-<id>/` (`addon.tar`, `MyVideos150.db`
+   (+`-wal`), `jellykodi_map.db` (+ sidecars; carries the delta checkpoint),
+   `baseline`; `deploying` records the token, `complete` is written last). Then
+   it copies the aarch64 binary + shim files (binary is refused unless ELF
+   aarch64), starts Kodi, and any failure after the group exists runs
+   `rollback.sh` for the same id/token.
 2. `e2e/box/smoke.py` asserts behavior: JSON-RPC alive, sidecar up, on-box
    `STATUS` with delta-fresh evidence (sane `library_gen`/`widget_gen` — NOT
    `last_full_sync`-non-null, per the ruled amendment), widget latency within
