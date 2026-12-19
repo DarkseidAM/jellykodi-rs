@@ -136,6 +136,9 @@ jobs:
       # Binds this run's backup group, smoke baseline and rollback together.
       E2E_DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       E2E_DEPLOY_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
+      # Hold the box lock from deploy through smoke; smoke releases it on
+      # success and rollback takes over the same-owner lock on failure.
+      E2E_HOLD_LOCK_FOR_SMOKE: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

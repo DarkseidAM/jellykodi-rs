@@ -13,7 +13,10 @@ case "$tier" in
     # never restore a group created by an earlier run.
     E2E_DEPLOY_ID=${E2E_DEPLOY_ID:-$(date -u +%Y%m%d%H%M%S)-$$}
     E2E_DEPLOY_TOKEN="$(date -u +%Y%m%d%H%M%S)-$$-${RANDOM}"
-    export E2E_DEPLOY_ID E2E_DEPLOY_TOKEN
+    # Keep the box lock from deploy through smoke (smoke releases it on success;
+    # rollback takes over the same-owner lock on failure).
+    E2E_HOLD_LOCK_FOR_SMOKE=1
+    export E2E_DEPLOY_ID E2E_DEPLOY_TOKEN E2E_HOLD_LOCK_FOR_SMOKE
     rc=0
     bash e2e/box/deploy.sh || rc=$?
     if [ "$rc" -eq 0 ]; then

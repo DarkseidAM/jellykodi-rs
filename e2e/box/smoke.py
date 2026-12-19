@@ -62,6 +62,7 @@ import urllib.request
 
 ADDON_DATA = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi"
 SOCK_PATH = ADDON_DATA + "/jellykodi.sock"
+BOX_LOCK_DIR = "/storage/backup/.jellykodi-e2e-lock"
 DAEMON_LOG = ADDON_DATA + "/daemon.log"
 KODI_LOG = "/storage/.kodi/temp/kodi.log"
 BACKUP_DIR = "/storage/backup"
@@ -632,7 +633,51 @@ def main() -> int:
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         check("log.no_new_jellykodi_errors", False, str(exc))
 
+    # A passing smoke releases the lock deploy retained; a failing smoke keeps
+    # it so rollback can take over. The release result counts in the summary.
+    if not any(status == "FAIL" for status, _, _ in RESULTS):
+        release_inherited_box_lock(box)
     return _summarize()
+
+
+def release_inherited_box_lock(box: Box) -> None:
+    """Release the box lock deploy.sh retained for this smoke run.
+
+    Only the automated paths set E2E_HOLD_LOCK_FOR_SMOKE. A failed smoke keeps
+    the lock, and rollback takes over the same-owner lock.
+    """
+    if os.environ.get("E2E_HOLD_LOCK_FOR_SMOKE") != "1":
+        return
+    deploy_id = os.environ.get("E2E_DEPLOY_ID", "")
+    token = os.environ.get("E2E_DEPLOY_TOKEN", "")
+    if not (re.fullmatch(r"[A-Za-z0-9._-]+", deploy_id) and
+            re.fullmatch(r"[A-Za-z0-9._-]+", token)):
+        check("box.lock_released", False,
+              "E2E_DEPLOY_ID/E2E_DEPLOY_TOKEN missing or invalid; box lock left held")
+        return
+    owner = f"{deploy_id}:{token}"
+    try:
+        out = box.ssh(
+            f"if [ -d '{BOX_LOCK_DIR}' ]; then "
+            f"if [ \"$(cat '{BOX_LOCK_DIR}/owner' 2>/dev/null)\" = '{owner}' ]; then "
+            f"rm -rf '{BOX_LOCK_DIR}'; echo released; "
+            f"else echo foreign; fi; "
+            f"else echo absent; fi"
+        )
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        check("box.lock_released", False, f"could not release the box lock: {exc}")
+        return
+    state = next(
+        (line for line in reversed(out.splitlines()) if line in ("released", "absent", "foreign")),
+        "foreign",
+    )
+    if state == "released":
+        check("box.lock_released", True, "box lock released")
+    elif state == "absent":
+        check("box.lock_released", True, "no box lock was held")
+    else:
+        check("box.lock_released", False,
+              "box lock is held by a different invocation; remove it after confirming it is stale")
 
 
 def _summarize() -> int:

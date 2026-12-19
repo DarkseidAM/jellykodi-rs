@@ -77,15 +77,26 @@ class FaultModel:
             if self._gate.is_set():
                 return
             generation = self._release_generation
+        await self.wait_for_generation(generation)
+
+    async def wait_for_generation(self, generation: int) -> None:
+        """Park until the release generation advances past ``generation``.
+
+        A request should capture its generation once (with its matched fault
+        list) and reuse it for every gated fault it walks, so clearing those
+        faults releases the request even if a new gate is armed meanwhile.
+        """
         while True:
             with self._lock:
                 if self._release_generation != generation:
                     return
             await asyncio.sleep(0.02)
 
-    def matching(self, path: str) -> list[Fault]:
+    def matching_snapshot(self, path: str) -> tuple[list[Fault], int]:
+        """Matched faults plus the release generation, read atomically."""
         with self._lock:
-            return [f for f in self._faults.values() if f.path_needle in path]
+            faults = [f for f in self._faults.values() if f.path_needle in path]
+            return faults, self._release_generation
 
     def snapshot(self) -> list[dict]:
         with self._lock:

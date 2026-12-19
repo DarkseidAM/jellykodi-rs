@@ -104,6 +104,28 @@ def test_fake_played_percentage_tracks_position_changes():
     asyncio.run(run())
 
 
+def test_fault_gate_generation_is_stable_across_one_request():
+    from e2e.fakejellyfin.faults import FaultModel
+
+    async def run():
+        model = FaultModel()
+        model.set("/Users", gate=True)
+        model.set("/Items", gate=True)
+        faults, generation = model.matching_snapshot("/Users/u1/Items")
+        assert sum(1 for f in faults if f.gate) == 2
+
+        # Clear the original faults, then arm an unrelated gate before the
+        # request walks its second match. Both waits use the captured
+        # generation, so the request is released.
+        model.clear()
+        model.set("/Shows", gate=True)
+        await asyncio.wait_for(model.wait_for_generation(generation), timeout=1.0)
+        await asyncio.wait_for(model.wait_for_generation(generation), timeout=1.0)
+        model.clear()
+
+    asyncio.run(run())
+
+
 def test_fake_next_up_uses_the_seasons_series_identity():
     async def run():
         library = build_library()

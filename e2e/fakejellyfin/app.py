@@ -265,9 +265,13 @@ def _middleware(fake: FakeJellyfin):
             if auth is not None and not _valid_auth(auth):
                 return web.json_response({"Error": "invalid Authorization header"}, status=401)
             status = None
-            for fault in fake.faults.matching(request.path):
+            faults, release_generation = fake.faults.matching_snapshot(request.path)
+            for fault in faults:
                 if fault.gate:
-                    await fake.faults.wait_gate()
+                    # Reuse this request's generation for every matched gate:
+                    # clearing the original faults releases the whole request
+                    # even if an unrelated gate is armed while it is parked.
+                    await fake.faults.wait_for_generation(release_generation)
                 if fault.delay_ms:
                     await asyncio.sleep(fault.delay_ms / 1000)
                 if status is None and fault.status is not None:

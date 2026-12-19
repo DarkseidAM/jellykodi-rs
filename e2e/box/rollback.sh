@@ -73,16 +73,38 @@ BOX_LOCK_OWNED=0
 
 acquire_box_lock() {
   local got
+  # The lock lives under BACKUP_DIR; create the parent first so a missing
+  # directory is not mistaken for a held lock (and a missing group still
+  # reaches its successful no-op).
+  ssh_box "mkdir -p '$BACKUP_DIR'" || die "could not create $BACKUP_DIR on the box"
   got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
-      printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'
-      echo acquired
+      if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
+        echo acquired
+      else
+        rm -rf '$BOX_LOCK_DIR'
+        echo owner-write-failed
+      fi
     else
-      echo \"held: \$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)\"
+      owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)
+      if [ \"\$owner\" = '$LOCK_OWNER' ]; then
+        echo acquired-existing
+      else
+        echo \"held: \$owner\"
+      fi
     fi") || die "could not acquire the box-wide rollback lock"
   case "$got" in
     acquired)
       BOX_LOCK_OWNED=1
       log "box lock acquired ($BOX_LOCK_DIR)"
+      ;;
+    acquired-existing)
+      # deploy.sh retained the lock for smoke; this rollback owns the same
+      # invocation, so it takes the lock over.
+      BOX_LOCK_OWNED=1
+      log "box lock taken over from the deploy step ($BOX_LOCK_DIR)"
+      ;;
+    owner-write-failed)
+      die "could not record the box lock owner — lock not acquired"
       ;;
     *)
       die "another deployment/rollback holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
