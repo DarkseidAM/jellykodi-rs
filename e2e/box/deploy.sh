@@ -80,10 +80,45 @@ SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o Serve
 ssh_box() { ssh "${SSH_OPTS[@]}" "$BOX_SSH_USER@$BOX_SSH_HOST" "$@"; }
 scp_box() { scp "${SSH_OPTS[@]}" "$@"; }
 
+# ---- box-wide lock ------------------------------------------------------
+# The CI concurrency group covers CI runs only; this lock also excludes local
+# runs (and a manual rollback) from interleaving writers on one box.
+BOX_LOCK_DIR=$BACKUP_DIR/.jellykodi-e2e-lock
+LOCK_OWNER="$DEPLOY_ID:$DEPLOY_TOKEN"
+BOX_LOCK_OWNED=0
+
+acquire_box_lock() {
+  local got
+  got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
+      printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'
+      echo acquired
+    else
+      echo \"held: \$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)\"
+    fi") || die "could not acquire the box-wide deploy lock"
+  case "$got" in
+    acquired)
+      BOX_LOCK_OWNED=1
+      log "box lock acquired ($BOX_LOCK_DIR)"
+      ;;
+    *)
+      die "another deployment holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
+      ;;
+  esac
+}
+
+release_box_lock() {
+  [ "$BOX_LOCK_OWNED" = "1" ] || return 0
+  ssh_box "if [ \"\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null)\" = '$LOCK_OWNER' ]; then rm -rf '$BOX_LOCK_DIR'; fi" \
+    || log "warning: could not release the box lock (remove $BOX_LOCK_DIR manually)"
+  BOX_LOCK_OWNED=0
+}
+
 ROLLBACK_ON_FAILURE=0
 cleanup_on_error() {
   local rc=$?
   trap - EXIT
+  # Release before rollback: rollback takes the same lock.
+  release_box_lock
   if [ "$rc" -ne 0 ] && [ "$ROLLBACK_ON_FAILURE" = "1" ]; then
     log "deployment failed after the box may have been mutated — attempting recovery for $DEPLOY_ID"
     E2E_DEPLOY_ID="$DEPLOY_ID" E2E_DEPLOY_TOKEN="$DEPLOY_TOKEN" \
@@ -121,6 +156,7 @@ fi
 
 log "preflight: ssh key auth to $BOX_SSH_USER@$BOX_SSH_HOST"
 ssh_box 'echo ok' >/dev/null || die "ssh preflight failed — check BOX_SSH_HOST and key auth"
+acquire_box_lock
 
 # ---- step 1: pre-deploy movie count (JSON-RPC, from the runner) --------
 log "recording pre-deploy VideoLibrary.GetMovies count from $KODI_RPC_URL/jsonrpc"
@@ -206,6 +242,9 @@ restart_on_error() {
     echo "backup failed after Kodi stopped — restarting it" >&2
     systemctl start kodi || true
   fi
+  # The partial dir belongs to this invocation; drop it so a retry with the
+  # same id is not blocked by the guard above.
+  if [ "\$rc" -ne 0 ]; then rm -rf "\$PARTIAL"; fi
   exit "\$rc"
 }
 trap restart_on_error EXIT
@@ -284,5 +323,6 @@ done
 ssh_box 'systemctl is-active --quiet kodi' || die "kodi did not become active within 30s"
 
 ROLLBACK_ON_FAILURE=0
+release_box_lock
 log "deployed $BINARY to $BOX_SSH_USER@$BOX_SSH_HOST:$ADDON_DIR (backup id: $DEPLOY_ID, baseline: $BASELINE_COUNT movies)"
 log "rollback for this deployment: E2E_DEPLOY_ID=$DEPLOY_ID bash e2e/box/rollback.sh"

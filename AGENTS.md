@@ -106,8 +106,10 @@ values.
 Every run is bound to a **fresh** `E2E_DEPLOY_ID` (CI uses
 `<run_id>-<run_attempt>`; `deploy.sh` refuses an id whose group directory
 already exists) and an `E2E_DEPLOY_TOKEN` recorded in `deploying`; rollback
-ignores a group whose token differs. The box job serializes on the `e2e-box`
-concurrency group.
+compares the token when the caller supplies it (manual recovery must too). A
+box-wide lock at `/storage/backup/.jellykodi-e2e-lock` serializes deploy and
+rollback across CI and local runs; remove it only after confirming it is stale.
+The box job also serializes on the `e2e-box` concurrency group.
 
 1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
    then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so

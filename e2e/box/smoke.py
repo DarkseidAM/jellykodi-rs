@@ -570,15 +570,37 @@ def main() -> int:
         except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
             check("play.round_trip", False, str(exc))
         finally:
-            # Stop only the playback this test started: the device was idle
-            # before Player.Open, so the remembered player (or the blind -1
-            # fallback if discovery stalled) is ours.
+            # Stop only playback this test still owns. The idle check describes
+            # the state BEFORE Player.Open; a viewer or another app may have
+            # replaced our video since, so re-check the current item first and
+            # never fall back to stopping an arbitrary player.
             if opened:
-                try:
-                    rpc.call("Player.Stop",
-                             {"playerid": playerid if playerid is not None else -1})
-                except Exception:  # noqa: BLE001 - best effort; assertions decide
-                    pass
+                if playerid is None:
+                    check("play.cleanup_owned_player", False,
+                          "no player id was observed; left playback running")
+                else:
+                    try:
+                        current = (rpc.call(
+                            "Player.GetItem",
+                            {"playerid": playerid, "properties": ["file"]},
+                        ) or {}).get("item") or {}
+                        current_file = current.get("file") or ""
+                    except Exception as exc:  # noqa: BLE001 - ownership unproven
+                        current_file = ""
+                        detail = f"ownership check failed; left playback running ({exc})"
+                    else:
+                        detail = ""
+                    if current_file and target_item_id and target_item_id in current_file:
+                        try:
+                            rpc.call("Player.Stop", {"playerid": playerid})
+                            check("play.cleanup_owned_player", True,
+                                  "stopped the player this test started")
+                        except Exception as exc:  # noqa: BLE001 - report it
+                            check("play.cleanup_owned_player", False,
+                                  f"could not stop the owned player ({exc})")
+                    else:
+                        check("play.cleanup_owned_player", False,
+                              detail or "current playback is not the test video; left it running")
 
         # Sessions/Playing/Stopped reaching Jellyfin is observable as the
         # daemon's `reporting_stopped confirmed for <item> psid=<session>`

@@ -34,6 +34,10 @@ class FaultModel:
 
     def __init__(self):
         self._faults: dict[str, Fault] = {}
+        # One lock guards the fault table and the gate's event/generation
+        # tuple, so a waiter's snapshot can never observe a closed event with
+        # a post-clear generation.
+        self._lock = threading.Lock()
         # Thread-safe hold gate: gated requests poll it inside the server loop
         # and ``clear()`` (from any thread) releases every waiter.  Open by
         # default, so a fault without ``gate`` never blocks.
@@ -54,25 +58,35 @@ class FaultModel:
         if not path_needle:
             raise ValueError("path_needle is required")
         fault = Fault(path_needle=path_needle, status=status, delay_ms=delay_ms, gate=gate)
-        self._faults[path_needle] = fault
-        if gate:
-            self._gate.clear()
+        with self._lock:
+            self._faults[path_needle] = fault
+            if gate:
+                self._gate.clear()
         return fault
 
     def clear(self) -> None:
-        self._faults.clear()
-        self._release_generation += 1
-        self._gate.set()
+        with self._lock:
+            self._faults.clear()
+            self._release_generation += 1
+            self._gate.set()
 
     async def wait_gate(self) -> None:
-        if self._gate.is_set():
-            return
-        generation = self._release_generation
-        while self._release_generation == generation:
+        # Snapshot the event and generation atomically with respect to
+        # clear()/re-arm. Once parked, a generation change is the release.
+        with self._lock:
+            if self._gate.is_set():
+                return
+            generation = self._release_generation
+        while True:
+            with self._lock:
+                if self._release_generation != generation:
+                    return
             await asyncio.sleep(0.02)
 
     def matching(self, path: str) -> list[Fault]:
-        return [f for f in self._faults.values() if f.path_needle in path]
+        with self._lock:
+            return [f for f in self._faults.values() if f.path_needle in path]
 
     def snapshot(self) -> list[dict]:
-        return [f.as_dict() for f in self._faults.values()]
+        with self._lock:
+            return [f.as_dict() for f in self._faults.values()]

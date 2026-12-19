@@ -66,8 +66,48 @@ BACKUP_GROUP=jellykodi-e2e-$DEPLOY_ID
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 ssh_box() { ssh "${SSH_OPTS[@]}" "$BOX_SSH_USER@$BOX_SSH_HOST" "$@"; }
 
+# ---- box-wide lock (shared with deploy.sh) ------------------------------
+BOX_LOCK_DIR=$BACKUP_DIR/.jellykodi-e2e-lock
+LOCK_OWNER="$DEPLOY_ID:$DEPLOY_TOKEN"
+BOX_LOCK_OWNED=0
+
+acquire_box_lock() {
+  local got
+  got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
+      printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'
+      echo acquired
+    else
+      echo \"held: \$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)\"
+    fi") || die "could not acquire the box-wide rollback lock"
+  case "$got" in
+    acquired)
+      BOX_LOCK_OWNED=1
+      log "box lock acquired ($BOX_LOCK_DIR)"
+      ;;
+    *)
+      die "another deployment/rollback holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
+      ;;
+  esac
+}
+
+release_box_lock() {
+  [ "$BOX_LOCK_OWNED" = "1" ] || return 0
+  ssh_box "if [ \"\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null)\" = '$LOCK_OWNER' ]; then rm -rf '$BOX_LOCK_DIR'; fi" \
+    || log "warning: could not release the box lock (remove $BOX_LOCK_DIR manually)"
+  BOX_LOCK_OWNED=0
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  release_box_lock
+  exit "$rc"
+}
+trap cleanup EXIT
+
 log "preflight: ssh key auth to $BOX_SSH_USER@$BOX_SSH_HOST"
 ssh_box 'echo ok' >/dev/null || die "ssh preflight failed — check BOX_SSH_HOST and key auth"
+acquire_box_lock
 
 # ---- is this deployment's backup eligible? -----------------------------
 # A transient SSH failure must NOT read as "nothing to restore": only an rc=0
