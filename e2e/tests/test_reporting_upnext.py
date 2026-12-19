@@ -13,8 +13,9 @@ window props ``jellykodi.item_id`` / ``jellykodi.play_session_id`` the shim
 captures at ``onAVStarted``.
 
 Step 4's skip leg asserts the brief exactly: the whole Up Next round trip is
-skipped when ``System.HasAddon(service.upnext)`` is ``"false"``.  See that
-test's docstring for the spec-vs-shim mismatch it exposes.
+skipped when ``System.HasAddon(service.upnext)`` is ``"false"``.  The shim IS
+gated on that cond (``service.py``'s ``_notify_upnext`` consults it and skips
+the send *and* the payload consumption); that test pins the gate.
 
 All waits are polls with deadlines; the shared session fake is restored via
 ``POST /__admin/reset`` + ``/__admin/faults/clear`` in fixture teardown.
@@ -298,13 +299,11 @@ def test_upnext_notify_skipped_without_upnext_addon(service_runner, recorder):
     ``System.HasAddon(service.upnext)`` ``"false"`` the whole round trip is
     skipped — no NotifyAll and the payload is left unconsumed.
 
-    SPEC-VS-SHIM MISMATCH (expected failure, escalated to the controller):
-    service.py's ``_notify_upnext`` never consults ``System.HasAddon`` — the
-    cond is only read in ``onPlayBackEnded`` (gating the ``_play_next``
-    fallback).  With the harness's cond table overridden to False the shim
-    still sends ``JSONRPC.NotifyAll`` and consumes the payload, so both
-    assertions below fail against the real shim.  Not inverted: the spec
-    assertion is what is implemented here on purpose."""
+    Current contract (pinned here): the shim IS gated on the cond —
+    ``service.py``'s ``_notify_upnext`` reads ``System.HasAddon`` and skips
+    the whole round trip (send AND payload consumption) when Up Next is not
+    installed, same cond/polarity as the ``onPlayBackEnded`` ``_play_next``
+    gate.  Both assertions below pass against the real shim."""
     runner = service_runner
     recorder.cond_values["System.HasAddon(service.upnext)"] = False
     blob = json.dumps(

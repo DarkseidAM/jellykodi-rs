@@ -361,17 +361,33 @@ def main() -> int:
         daemon_log_off = log_size(box, DAEMON_LOG)
         playerid = None
         try:
-            res = rpc.call("VideoLibrary.GetMovies", {"properties": ["file"]}) or {}
+            # resume/playcount are queried with the same call so an unplayed
+            # (zero-resume) item can be preferred: an in-progress item opens
+            # the shim's modal RESUME prompt on the live TV and the player
+            # wait below would expire.
+            res = rpc.call("VideoLibrary.GetMovies",
+                           {"properties": ["file", "resume", "playcount"]}) or {}
             movies = res.get("movies") or []
-            target = next(
-                (m for m in movies if "mode=play&id=" in (m.get("file") or "")), None
-            )
+            candidates = [m for m in movies if "mode=play&id=" in (m.get("file") or "")]
+
+            def resume_pos(m):
+                return (m.get("resume") or {}).get("position") or 0
+
+            unplayed = [m for m in candidates
+                        if resume_pos(m) == 0 and not (m.get("playcount") or 0)]
+            zero_resume = [m for m in candidates if resume_pos(m) == 0]
+            target = next(iter(unplayed or zero_resume or candidates), None)
             check("play.library_item_discovered", target is not None,
                   f"{len(movies)} movie(s) in library")
             if target is not None:
                 # target["file"] is the sticky plugin://...mode=play&id=... URL the
-                # sync wrote into the Kodi DB — no ids/titles logged.
-                opened = rpc.call("Player.Open", {"item": {"file": target["file"]}})
+                # sync wrote into the Kodi DB — no ids/titles logged.  resume=false
+                # makes default.py's resolve_play start at 0 and skip its modal
+                # RESUME prompt.
+                play_file = target["file"]
+                if "resume=" not in play_file:
+                    play_file += "&resume=false" if "?" in play_file else "?resume=false"
+                opened = rpc.call("Player.Open", {"item": {"file": play_file}})
                 check("play.Player.Open", opened == "OK", f"result={opened!r}")
 
                 def active_video_player():
@@ -397,10 +413,24 @@ def main() -> int:
         except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
             check("play.round_trip", False, str(exc))
         finally:
+            # Re-query active players and stop every one found before falling
+            # back: player discovery can stall while playback is already
+            # running, so the remembered playerid (or the blind -1 fallback)
+            # alone may leave the TV playing.
             try:
-                rpc.call("Player.Stop", {"playerid": playerid if playerid is not None else -1})
-            except Exception:  # noqa: BLE001 - best effort; assertion below decides
-                pass
+                active = rpc.call("Player.GetActivePlayers") or []
+            except Exception:  # noqa: BLE001 - best effort; assertions decide
+                active = []
+            for p in active:
+                try:
+                    rpc.call("Player.Stop", {"playerid": p.get("playerid")})
+                except Exception:  # noqa: BLE001 - best effort; assertions decide
+                    pass
+            if not active:
+                try:
+                    rpc.call("Player.Stop", {"playerid": playerid if playerid is not None else -1})
+                except Exception:  # noqa: BLE001 - best effort; assertion below decides
+                    pass
 
         # Sessions/Playing/Stopped reaching Jellyfin is observable as the
         # daemon's `reporting_stopped confirmed ...` line (src/ipc.rs ->

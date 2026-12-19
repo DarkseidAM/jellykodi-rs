@@ -54,16 +54,19 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | --- | --- | --- | --- |
 | `rust` | ✅ blocking | ✅ blocking | `cargo test`, `cargo test --all-features`, clippy `-D warnings`, `cargo build` — on `ubuntu-latest` (x86_64) **and** `ubuntu-24.04-arm` (aarch64). |
 | `python` | ✅ blocking | ✅ blocking | `py_compile` of the four shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py`. |
-| `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; daemon logs uploaded on failure. |
+| `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; on failure, failing tests' `daemon.log` (plus any `*.log` shim/service log in the temp profile) is stashed into `e2e-artifacts/` and uploaded. |
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
 | `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
 | `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch. |
 | `box` | ❌ skipped | ✅ blocking | Deploy + smoke on the live CoreELEC box (`environment: e2e-box` = human approval gate; delete that line for unattended tag runs). Also on manual dispatch with `run_box`. |
-| `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
+| `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
 
 Policy invariants: no job sets `timeout-minutes`; no tag-triggered job sets
-`continue-on-error`; `release.yml` packages/publishes only after the `e2e`
-workflow's `gate` job is green.
+`continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
+tags, `release.yml` packaging and publishing wait on the `e2e` workflow's
+`gate` job; pushes to `main` (and PRs) build `-dev` packages ungated
+(`test-and-build` whitelists a `skipped` e2e result) while the e2e suite runs
+in its own workflow — publishing itself is tag-only.
 
 ## Config knobs (optional `config.json` fields, `src/config.rs`)
 
@@ -108,7 +111,9 @@ builds; the `jellykodi_rs` lib target exists to support these tests.
    `STATUS` with delta-fresh evidence (sane `library_gen`/`widget_gen` — NOT
    `last_full_sync`-non-null, per the ruled amendment), widget latency within
    budget, movie count ≥ baseline, no new `[jellykodi]` ERROR lines. The
-   play/stop leg is opt-in via `E2E_BOX_FULL=1` (mutates playback on the TV).
+   play/stop leg is opt-in via `E2E_BOX_FULL=1` (mutates playback on the TV;
+   CI sets it unconditionally on `v*` tag runs and `run_box` manual
+   dispatches, both of which mutate TV playback).
 3. `e2e/box/rollback.sh` runs on failure (CI `if: failure()`): restores the
    newest backup group (staging-extract + `mv` swap, stale `-wal`/`-shm`
    removed first) and restarts Kodi. Idempotent; "no backup" = box untouched,

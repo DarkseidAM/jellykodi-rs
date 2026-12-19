@@ -1,4 +1,5 @@
 import pathlib
+import re
 import pytest
 import shutil
 import tempfile
@@ -9,6 +10,42 @@ from e2e.harness.kodi_home import KodiHome
 from e2e.harness.ipc import ipc_send
 from e2e.harness.recorder import KodiRecorder
 from e2e.harness.sidecar import build_sidecar, ensure_binary
+
+def _artifacts_dir() -> pathlib.Path:
+    # Repo-local capture target for failing tests' logs (uploaded by the CI
+    # host job; gitignored and cleared at session start).
+    return pathlib.Path(__file__).resolve().parents[1] / "e2e-artifacts"
+
+def pytest_configure(config):
+    shutil.rmtree(_artifacts_dir(), ignore_errors=True)
+
+def _stash_failure_logs(item) -> None:
+    """Copy a failing test's temp-home logs into e2e-artifacts/.
+
+    Runs from pytest_runtest_makereport, i.e. BEFORE kodi_home teardown
+    rmtree's the temp root. Best effort only: a failing copy must never
+    mask the test failure.
+    """
+    try:
+        home = getattr(item, "funcargs", {}).get("kodi_home")
+        if home is None:
+            return
+        logs = sorted(pathlib.Path(home.profile).glob("*.log"))
+        if not logs:
+            return
+        dest = _artifacts_dir() / re.sub(r"[^A-Za-z0-9_.-]+", "_", item.nodeid)
+        dest.mkdir(parents=True, exist_ok=True)
+        for log in logs:
+            shutil.copy2(log, dest / log.name)
+    except Exception:
+        pass
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if report.failed and report.when in ("setup", "call"):
+        _stash_failure_logs(item)
 
 @pytest.fixture(scope="session")
 def repo_root() -> pathlib.Path:

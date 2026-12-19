@@ -70,10 +70,17 @@ def test_unknown_command_returns_error_shape(ipc):
     assert ipc("NOPE") == {"error": "unknown command: NOPE"}
 
 def test_every_documented_command_is_dispatched(ipc):
-    # Regression guard: the full command table must stay routable.
-    for cmd in ("PLAYED jf-movie-1080", "FAVORITE jf-movie-1080", "HELLO 1234", "RESYNC"):
+    # Regression guard: the shim-facing command families must stay routable
+    # over the live daemon + fake. STATUS, PRIME_WIDGETS, REFRESH_WIDGETS,
+    # PLAY and EVENT round-trips over this same socket are pinned by
+    # test_sidecar_starts_and_reports_status, test_widget_render_produces_directory_items,
+    # test_context.py, test_widgets.py and test_resilience.py.
+    for cmd in ("PLAYED jf-movie-1080", "FAVORITE jf-movie-1080", "HELLO 1234", "RESYNC",
+                "SEARCH jf", "BROWSE jf-boxset", "NEXT jf-ep-b jf-show"):
         reply = ipc(cmd)
         assert "error" not in reply, (cmd, reply)
+    widget = ipc("WIDGET continue_watching")
+    assert isinstance(widget, list), widget
 
 def test_widget_render_produces_directory_items(kodi_home, sidecar, recorder, run_plugin):
     sidecar.send("PRIME_WIDGETS", timeout=90)

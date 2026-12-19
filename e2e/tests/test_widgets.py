@@ -4,9 +4,11 @@ Drives the real jellykodi-rs daemon over IPC against the fake Jellyfin server
 and asserts only observable behaviour: ``WIDGET`` payload shapes, the
 ``PRIME_WIDGETS``/``REFRESH_WIDGETS``/``RESYNC`` command surface, fault
 tolerance of the widget refresh, and the ``library_gen``/``widget_gen``
-watermarks.  Brief Steps 1-4 and 7, plus the art-gating carry-over ruling.
+watermarks.  This file covers brief Steps 1-4 and 7 of the task's 8-step
+brief (Steps 5, 6 and 8 — the stop-path instant refresh — live in
+``test_stop_refresh.py``).
 
-One test function per brief step (the art-gating ruling is one extra test).
+One test function per brief step.
 """
 
 from __future__ import annotations

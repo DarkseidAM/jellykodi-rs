@@ -7,6 +7,11 @@
 //! `dispatch` returns `Result<serde_json::Value, JellyError>`, so the
 //! assertions below unwrap the `Result` instead of matching on the wire
 //! string `handle_client` would serialize.
+//!
+//! The routed list below covers every command family except `PLAY`: it needs
+//! `MediaSources` from a real `PlaybackInfo` response, which the testutil
+//! mock does not serve. `PLAY`'s socket routing is pinned by
+//! `e2e/tests/test_context.py` against the live daemon + fake.
 
 use jellykodi_rs::ipc;
 use jellykodi_rs::testutil::{client_and_state, spawn_mock};
@@ -33,6 +38,11 @@ async fn every_documented_command_is_routed() {
         "PLAYED jf-movie-1080",
         "FAVORITE jf-movie-1080",
         "HELLO 4242",
+        "WIDGET continue_watching",
+        "SEARCH jf",
+        "BROWSE jf-boxset",
+        "NEXT jf-ep-b jf-show",
+        "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":0.0}",
     ] {
         let reply = ipc::dispatch(line, &client, &state)
             .await

@@ -40,7 +40,13 @@ log "preflight: ssh key auth to $BOX_SSH_USER@$BOX_SSH_HOST"
 ssh_box 'echo ok' >/dev/null || die "ssh preflight failed — check BOX_SSH_HOST and key auth"
 
 # ---- newest backup group (jellykodi-e2e-<ts> sorts chronologically) ----
-LATEST_TAR=$(ssh_box "ls -1 $BACKUP_DIR/jellykodi-e2e-*.tar 2>/dev/null | sort | tail -n1" || true)
+# A transient SSH failure must NOT read as "no backup": only an rc=0 with
+# empty output means the box was never modified.
+rc=0
+LATEST_TAR=$(ssh_box "ls -1 $BACKUP_DIR/jellykodi-e2e-*.tar 2>/dev/null | sort | tail -n1") || rc=$?
+if [ "$rc" -ne 0 ]; then
+  die "could not enumerate backups (ssh exit code $rc) — the box may be half-deployed"
+fi
 LATEST_TAR=${LATEST_TAR:-}
 if [ -z "$LATEST_TAR" ]; then
   # deploy.sh backs up before it changes anything: no backup == nothing was

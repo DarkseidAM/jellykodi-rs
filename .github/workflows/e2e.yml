@@ -65,7 +65,7 @@ jobs:
       - run: python3 -m pytest e2e/tests -q
       - if: failure()
         uses: actions/upload-artifact@v7
-        with: { name: "e2e-logs-${{ matrix.os }}", path: "**/daemon.log", if-no-files-found: ignore }
+        with: { name: "e2e-logs-${{ matrix.os }}", path: "e2e-artifacts/", if-no-files-found: ignore }
 
   parity-offline:
     needs: [python]

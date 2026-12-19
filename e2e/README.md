@@ -80,6 +80,13 @@ Put it in `e2e/tests/` (Tier 0) and compose the standard fixtures:
   **fresh module per invocation** because `default.py` binds `HANDLE` and
   `ADDON` at import time.
 
+**Failure artifacts:** when a test fails, `e2e/conftest.py` copies that test's
+`daemon.log` (plus any other `*.log` in the temp profile, e.g. a shim/service
+log when present) into `e2e-artifacts/<test-id>/` *before* the temp Kodi home
+is deleted. `e2e-artifacts/` is gitignored and cleared at session start; the
+CI `host` job uploads exactly that directory (`actions/upload-artifact`) on
+failure.
+
 **Mutating the fake:** use the `/__admin` control plane (`/__admin/reset`,
 `/__admin/mutate`, `/__admin/ws`, `/__admin/ws/close`, `/__admin/fault`,
 `/__admin/faults/clear`, `/__admin/requests`, `/__admin/state`). The fake is
@@ -115,10 +122,10 @@ Names and purposes only — never commit real values:
 | --- | --- | --- |
 | `BOX_SSH_HOST` | `e2e/box/deploy.sh`, `rollback.sh`, `smoke.py` | Tailscale address of the CoreELEC box (required for the box tier). |
 | `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
-| `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in; read-only subset runs alone by default). |
+| `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `run_box` manual dispatches — both mutate TV playback. |
 | `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |
 | `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host port for real-Kodi JSON-RPC in the container tier (default `8080`). |
-| `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes here. |
+| `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes via `capture_shapes.py --out` (CI passes `--out $E2E_SHAPES_DIR`, making the two coincide). |
 | `E2E_VERBOSE` | `e2e/harness/sidecar.py` | `1` → `RUST_LOG=debug` on the spawned daemon. |
 | `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. |
 
