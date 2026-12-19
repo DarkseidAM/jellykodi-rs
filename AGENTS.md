@@ -1,0 +1,123 @@
+# AGENTS.md — jellykodi-rs
+
+Hybrid Jellyfin 12 client for CoreELEC: Rust sidecar daemon (`jellykodi-rs`)
++ thin Python Kodi shim (`plugin.video.jellykodi`). This file covers the
+testing/CI machinery; see `README.md` for install/architecture and
+`e2e/README.md` for the full harness guide.
+
+## E2E harness layout
+
+```text
+e2e/
+  conftest.py            # fixtures: fake_jellyfin, kodi_home, sidecar, ipc, recorder, run_plugin
+  harness/               # headless Kodi world (addon loader + ServiceRunner, sidecar runner,
+                         #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
+  fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
+  fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
+  tests/                 # Tier 0 host suite (61 tests)
+  parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
+  kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
+  box/                   # deploy.sh, rollback.sh, smoke.py — live CoreELEC box tier
+```
+
+## Run commands
+
+```bash
+scripts/e2e.sh tier0    # cargo build + pytest e2e/tests (host black-box suite)
+scripts/e2e.sh parity   # pytest e2e/parity (shape-only fake-vs-real parity)
+scripts/e2e.sh kodi     # e2e/kodi_container/run.sh (real Kodi in Docker, fake Jellyfin on host)
+scripts/e2e.sh box      # e2e/box/deploy.sh + e2e/box/smoke.py (live box, see procedure below)
+scripts/e2e.sh all      # tier0 + parity
+```
+
+Unit gate (run all of these before claiming done):
+
+```bash
+cargo test
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo build --release
+python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py \
+  plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+python3 tests/test_version_match.py
+python3 tests/test_kodi_playback.py
+python3 -m pytest e2e/tests -q
+python3 -m pytest e2e/parity -q
+```
+
+## CI policy and jobs matrix
+
+Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
+(packaging; calls `e2e.yml` on tags and gates on its `gate` job).
+
+| Job | MR / push to main | `v*` tag | Notes |
+| --- | --- | --- | --- |
+| `rust` | ✅ blocking | ✅ blocking | `cargo test`, `cargo test --all-features`, clippy `-D warnings`, `cargo build` — on `ubuntu-latest` (x86_64) **and** `ubuntu-24.04-arm` (aarch64). |
+| `python` | ✅ blocking | ✅ blocking | `py_compile` of the four shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py`. |
+| `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; daemon logs uploaded on failure. |
+| `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
+| `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
+| `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch. |
+| `box` | ❌ skipped | ✅ blocking | Deploy + smoke on the live CoreELEC box (`environment: e2e-box` = human approval gate; delete that line for unattended tag runs). Also on manual dispatch with `run_box`. |
+| `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
+
+Policy invariants: no job sets `timeout-minutes`; no tag-triggered job sets
+`continue-on-error`; `release.yml` packages/publishes only after the `e2e`
+workflow's `gate` job is green.
+
+## Config knobs (optional `config.json` fields, `src/config.rs`)
+
+All `#[serde(default)]` — legacy configs parse unchanged.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `widget_now_timeout_secs` | `25` | Interactive widget refresh (`REFRESH_WIDGETS`) timeout. |
+| `widget_prime_timeout_secs` | `80` | Startup widget prime (`PRIME_WIDGETS`) timeout. |
+| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff. |
+| `ws_reconnect_max_ms` | `60000` | Max WebSocket reconnect backoff. |
+| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (E2E sets `0` for deterministic delta tests). |
+
+Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
+`KODI_RPC_USER`, `KODI_RPC_PASS`, `E2E_BOX_FULL`, `E2E_BOX_WIDGET_BUDGET_SECS`,
+`JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`, `E2E_VERBOSE`,
+`JF_URL`, `JF_TOKEN`, `JF_USER_ID` — full table in `e2e/README.md`.
+
+## `test-util` feature
+
+`tests/ipc_commands.rs` (in-process `ipc::dispatch` integration tests) compiles
+only under `--features test-util` (guarded by `#![cfg(feature = "test-util")]`),
+so plain `cargo test` stays green and `cargo test --all-features` is what
+actually runs those tests. **Always run both.** The feature is off in release
+builds; the `jellykodi_rs` lib target exists to support these tests.
+
+## Required GitHub secrets (names only)
+
+`TS_AUTHKEY` (Tailscale for the box job), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
+`KODI_RPC_USER`, `KODI_RPC_PASS` (box tier), `JF_URL`, `JF_TOKEN`,
+`JF_USER_ID` (live parity capture). Never commit their values.
+
+## Box-tier procedure (backup / deploy / rollback)
+
+1. `e2e/box/deploy.sh` backs up **before** touching anything: pre-deploy
+   `VideoLibrary.GetMovies` count → `/storage/backup/jellykodi-e2e-<ts>.baseline`;
+   addon dir → `jellykodi-e2e-<ts>.tar`; `MyVideos150.db` (+`-wal`) copies
+   alongside. Then stops Kodi, `killall -9 jellykodi-rs` (else scp hits
+   "Text file busy"), copies the aarch64 binary + shim files (binary is
+   refused unless ELF aarch64), starts Kodi.
+2. `e2e/box/smoke.py` asserts behavior: JSON-RPC alive, sidecar up, on-box
+   `STATUS` with delta-fresh evidence (sane `library_gen`/`widget_gen` — NOT
+   `last_full_sync`-non-null, per the ruled amendment), widget latency within
+   budget, movie count ≥ baseline, no new `[jellykodi]` ERROR lines. The
+   play/stop leg is opt-in via `E2E_BOX_FULL=1` (mutates playback on the TV).
+3. `e2e/box/rollback.sh` runs on failure (CI `if: failure()`): restores the
+   newest backup group (staging-extract + `mv` swap, stale `-wal`/`-shm`
+   removed first) and restarts Kodi. Idempotent; "no backup" = box untouched,
+   exit 0.
+
+## Hard rule: no real data in git
+
+No real library data, tokens, user ids, item ids, titles, or media file paths
+may ever be committed. Parity shapes are `"<json.path>:<type>"` strings with
+dynamic keys collapsed to `<key>`, guarded by layered leak checks (capture
+aborts on hits; the parity suite self-tests the guard). Keep fixtures
+fabricated.

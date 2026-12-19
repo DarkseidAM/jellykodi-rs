@@ -48,15 +48,35 @@ plugin://plugin.video.jellykodi/?mode=resync
 
 Server path example: `https://jellyfin.example` (no `/emby` prefix).
 
-## Develop
+## Testing
+
+End-to-end verification lives in `e2e/` — a three-tier simulation harness plus
+a shape-parity check. See [`e2e/README.md`](e2e/README.md) for details
+(fixtures, config knobs, how to add a test, the no-real-data rule).
 
 ```bash
-rustup default 1.100.0
-cargo test
-cargo build --release --target aarch64-unknown-linux-gnu
+scripts/e2e.sh tier0    # host black-box suite: real daemon + real addon Python vs the fake Jellyfin
+scripts/e2e.sh parity   # shape-only fake-vs-real Jellyfin parity (no values, no secrets)
+scripts/e2e.sh kodi     # real-Kodi-in-Docker JSON-RPC tier
+scripts/e2e.sh box      # live CoreELEC box deploy + smoke (backup/rollback safety net)
+scripts/e2e.sh all      # tier0 + parity
 ```
 
-GitHub Actions builds the aarch64 add-on zip on every push/tag.
+Unit checks: `cargo test`, `cargo test --all-features` (the latter also runs
+the `test-util`-gated IPC integration tests), `cargo clippy --all-targets
+--all-features -- -D warnings`, `python3 tests/test_version_match.py`,
+`python3 tests/test_kodi_playback.py`.
+
+**CI policy:** every MR and every push to `main` runs the full suite — Rust
+tests + clippy on x86_64 and aarch64, Python unit, host E2E on both
+architectures, offline parity, and the Kodi-container tier (non-blocking
+outside tags). Every `v*` tag runs literally everything — including live
+parity re-capture and the box deploy+smoke — all blocking, and release
+packaging waits on the e2e workflow's `gate` job.
+
+Develop: `rustup default 1.100.0`; `cargo build --release --target
+aarch64-unknown-linux-gnu` (GitHub Actions builds the aarch64 add-on zip on
+every push/tag).
 
 ## License
 

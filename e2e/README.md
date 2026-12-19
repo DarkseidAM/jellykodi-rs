@@ -1,5 +1,180 @@
 # E2E Simulation Harness
 
-This suite will cover the three-tier end-to-end simulation for jellykodi-rs: tier-0 smoke tests, Rust/Python parity checks, the Kodi shim container, and the set-top box deployment smoke.
+Three-tier end-to-end simulation for jellykodi-rs, plus a shape-parity check
+against the real Jellyfin 12 server. Everything runs headless on the host
+except the two tiers that explicitly say otherwise (real-Kodi container, live
+CoreELEC box).
 
-Usage: `scripts/e2e.sh <tier>` where tier is one of `tier0`, `parity`, `kodi`, `box`, or `all`.
+## Tiers and commands
+
+All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
+
+| Command | What it runs | What it proves |
+| --- | --- | --- |
+| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (61 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
+| `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (13 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
+| `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, hosts the fake Jellyfin on the host, runs real Kodi in Docker (`--network host`), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown is trapped on every exit path; the machine's production Docker stack is untouched. |
+| `scripts/e2e.sh box` | `bash e2e/box/deploy.sh && python3 e2e/box/smoke.py` | **Live CoreELEC box tier**: backup-then-deploy of the add-on onto the real set-top box over SSH, then behavioral smoke checks. `e2e/box/rollback.sh` is the failure safety net. |
+| `scripts/e2e.sh all` | tier0 + parity in one pytest pass | The host-provable subset (no Docker, no box). |
+
+Unit-level checks that gate every change (also run in CI):
+
+```bash
+cargo test
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py \
+  plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+python3 tests/test_version_match.py
+python3 tests/test_kodi_playback.py
+```
+
+### `test-util` cargo feature
+
+`tests/ipc_commands.rs` exercises `ipc::dispatch` in-process (the same
+commands Tier 0 asserts over the real socket). It compiles only with the
+`test-util` feature (guarded by `#![cfg(feature = "test-util")]`), so plain
+`cargo test` stays green — and `cargo test --all-features` is required to
+actually run it. In CI both are always run.
+
+## Layout
+
+```text
+e2e/
+  conftest.py            # fixtures: fake_jellyfin, kodi_home, sidecar, ipc, recorder, run_plugin
+  harness/               # headless Kodi world
+    addon.py             #   fresh-module addon loader + ServiceRunner (real service.py, real Popen)
+    sidecar.py           #   builds & runs the real jellykodi-rs daemon against the fake
+    ipc.py               #   IPC client for the daemon's Unix socket
+    kodi_home.py         #   temp Kodi profile layout (userdata/Database/temp/addons)
+    kodi_db.py           #   MyVideos150.db creation + read-only query helpers
+    kodi_stubs/          #   fake xbmc/xbmcaddon/xbmcgui/xbmcplugin/xbmcvfs
+    recorder.py          #   behaviour records (items rendered, dialogs shown, settings read)
+  fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
+  fixtures/
+    library.py           # fabricated library (movies, multi-library series, multi-version, boxsets…)
+    shapes/              # committed real-server shape snapshots (shape strings only)
+  tests/                 # Tier 0 host suite (61 tests)
+  parity/                # capture_shapes.py (live capture) + test_parity.py (offline comparison)
+  kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker tier
+  box/                   # deploy.sh, rollback.sh, smoke.py — live CoreELEC box tier
+```
+
+## How to add a test
+
+Put it in `e2e/tests/` (Tier 0) and compose the standard fixtures:
+
+- `fake_jellyfin` (session-scoped) — the running fake server; `.base_url` is
+  what the sidecar talks to.
+- `kodi_home` — a fresh temp Kodi profile per test with a schema-correct
+  `MyVideos150.db` already created (short-lived temp root: Unix sockets cap
+  `sun_path` at 108 bytes, so pytest's deep `tmp_path` cannot host the
+  socket path).
+- `sidecar` — a real `jellykodi-rs` process, built and started against the
+  fake, stopped on teardown. `E2E_VERBOSE=1` turns its `RUST_LOG` to debug.
+- `ipc` — send an IPC command over the daemon's real socket
+  (`ipc("STATUS")`, `ipc("WIDGET continue_watching")`, …).
+- `recorder` — what the addon actually did (plain lists/dicts, deliberately
+  not `unittest.mock`).
+- `run_plugin` — runs `default.py` headless with a query string. It loads a
+  **fresh module per invocation** because `default.py` binds `HANDLE` and
+  `ADDON` at import time.
+
+**Mutating the fake:** use the `/__admin` control plane (`/__admin/reset`,
+`/__admin/mutate`, `/__admin/ws`, `/__admin/ws/close`, `/__admin/fault`,
+`/__admin/faults/clear`, `/__admin/requests`, `/__admin/state`). The fake is
+shared across the session, so **reset hygiene matters**: a test that mutates
+state must `POST /__admin/reset` (and `/__admin/faults/clear` if it injected
+faults) in fixture setup *and* teardown so nothing leaks into the next test.
+
+**Asserting on the databases:** use the read-only helpers in
+`e2e/harness/kodi_db.py` — `rows(db, sql, params)` / `scalar(db, sql, params)`
+open the DB in `mode=ro`. Assert library state on
+`kodi_home.database / "MyVideos150.db"` and daemon mapping state on
+`kodi_home.profile / "jellykodi_map.db"` (the `map` table: item ↔ Kodi ids).
+
+## Config knobs (all optional, backward compatible)
+
+Five optional `Config` fields (`src/config.rs`) tune harness-relevant
+behaviour. They are `#[serde(default)]` — a legacy `config.json` without them
+parses unchanged and gets the production defaults:
+
+| `config.json` field | Default | Purpose |
+| --- | --- | --- |
+| `widget_now_timeout_secs` | `25` | Timeout for the interactive widget refresh (`REFRESH_WIDGETS`). |
+| `widget_prime_timeout_secs` | `80` | Timeout for the startup widget prime (`PRIME_WIDGETS`). |
+| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff. |
+| `ws_reconnect_max_ms` | `60000` | Maximum WebSocket reconnect backoff. |
+| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints. The E2E config sets it to `0` so delta tests are deterministic; production keeps the 5 s default via serde. |
+
+## Harness environment variables
+
+Names and purposes only — never commit real values:
+
+| Variable | Read by | Purpose |
+| --- | --- | --- |
+| `BOX_SSH_HOST` | `e2e/box/deploy.sh`, `rollback.sh`, `smoke.py` | Tailscale address of the CoreELEC box (required for the box tier). |
+| `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
+| `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in; read-only subset runs alone by default). |
+| `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |
+| `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host port for real-Kodi JSON-RPC in the container tier (default `8080`). |
+| `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes here. |
+| `E2E_VERBOSE` | `e2e/harness/sidecar.py` | `1` → `RUST_LOG=debug` on the spawned daemon. |
+| `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. |
+
+## The hard rule: no real data, ever
+
+**No real library data, tokens, user ids, item ids, titles, or media file
+paths may ever be committed.** The parity tier captures **shapes only**: a key
+is collapsed to a `<key>` placeholder whenever its name or value looks
+dynamic, and committed shapes are `"<json.path>:<type>"` strings — never
+values. Layered leak guards enforce this: the capture script runs a denylist
+leak check that aborts on any hit (`assert_no_leaks`), and `test_parity.py`
+ends with a leak-guard self-test on fabricated data so the machinery cannot
+rot silently offline. The Tier 0 fake library (`e2e/fixtures/library.py`) is
+entirely fabricated for the same reason.
+
+## Box tier: backup, deploy, smoke, rollback
+
+`e2e/box/deploy.sh` is **backup-then-deploy**, in this order:
+
+1. Record the pre-deploy `VideoLibrary.GetMovies` count (JSON-RPC baseline).
+2. Back up on the box: the add-on dir as
+   `/storage/backup/jellykodi-e2e-<ts>.tar`, copies of `MyVideos150.db` (+`-wal`),
+   and the baseline count in `jellykodi-e2e-<ts>.baseline`.
+3. Stop Kodi, `killall -9 jellykodi-rs` (the running binary is held open —
+   without this, `scp` fails with "Text file busy").
+4. Copy the new binary + `addon.xml` + the four `.py` files, `chmod +x`, start
+   Kodi, wait (bounded) for the unit to go active. The binary is refused early
+   unless it is ELF aarch64.
+
+`e2e/box/smoke.py` then asserts behaviour, never versions: SSH auth works,
+`JSONRPC.Version` answers, Kodi is active and the sidecar is up, on-box `STATUS`
+reports `online=true` / `last_error=null` / `needs_restart=false` plus
+**delta-fresh evidence** (sane `library_gen`/`widget_gen` — a non-null
+`last_full_sync` is deliberately *not* required: that timestamp lives in daemon
+memory and a deploy restart runs delta catch-up), `WIDGET continue_watching`
+answers within the latency budget, the movie count is not below the recorded
+baseline, and no new `[jellykodi]` ERROR lines appear. With `E2E_BOX_FULL=1` it
+also plays one item discovered from the box's own library and stops it,
+confirming a `Sessions/Playing/Stopped` report reached Jellyfin.
+
+`e2e/box/rollback.sh` is the **failure safety net** (the CI `if: failure()` step):
+it restores the newest `/storage/backup/jellykodi-e2e-*` group (addon tar +
+DB pair, staging-extracted then swapped with `mv`, stale `-wal`/`-shm` dropped
+first) and restarts Kodi. It is idempotent and safe to run even if deploy died
+mid-way; "no backup found" means the box was never modified and exits 0.
+
+## Shim fixes that landed with the harness
+
+`plugin.video.jellykodi/*` is unmodified except for these three fixes the
+harness surfaced:
+
+1. Version-dialog cancel now ends the directory via `_fail_dir()` — never
+   `Dialog()` from a widget/plugin directory context (SIGSEGV on Back).
+2. Up Next notify is gated on `System.HasAddon(service.upnext)` — the whole
+   round trip (send *and* payload consumption) is skipped when Up Next is not
+   installed.
+3. The daemon respawn path closes its log handles (`_close_daemon_log`) —
+   exactly one live `daemon.log` handle per daemon spawn, closed before a
+   respawn reassigns it and at service exit.
