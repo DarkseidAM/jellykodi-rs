@@ -129,17 +129,16 @@ HOLD_LOCK_FOR_SMOKE=${E2E_HOLD_LOCK_FOR_SMOKE:-0}
 cleanup_on_error() {
   local rc=$?
   trap - EXIT
-  # Release before rollback: rollback takes the same lock. When the lock is
-  # retained for smoke, smoke releases it on success (rollback takes it over
-  # on failure).
-  if [ "$LOCK_RETAINED" != "1" ]; then
-    release_box_lock
-  fi
   if [ "$rc" -ne 0 ] && [ "$ROLLBACK_ON_FAILURE" = "1" ]; then
+    # Keep holding the lock while rollback takes it over via the same
+    # id/token: no other deployment can slip into the failure→recovery gap.
     log "deployment failed after the box may have been mutated — attempting recovery for $DEPLOY_ID"
     E2E_DEPLOY_ID="$DEPLOY_ID" E2E_DEPLOY_TOKEN="$DEPLOY_TOKEN" \
       bash "$SCRIPT_DIR/rollback.sh" \
       || log "automatic rollback FAILED — the box needs manual attention"
+    release_box_lock
+  elif [ "$LOCK_RETAINED" != "1" ]; then
+    release_box_lock
   fi
   exit "$rc"
 }

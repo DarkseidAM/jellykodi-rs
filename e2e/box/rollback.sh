@@ -79,7 +79,11 @@ acquire_box_lock() {
   ssh_box "mkdir -p '$BACKUP_DIR'" || die "could not create $BACKUP_DIR on the box"
   got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
       if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
-        echo acquired
+        if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
+          echo acquired
+        else
+          echo claim-held
+        fi
       else
         rm -rf '$BOX_LOCK_DIR'
         echo owner-write-failed
