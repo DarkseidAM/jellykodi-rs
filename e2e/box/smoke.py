@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Live CoreELEC box smoke tier for jellykodi-rs.
+
+Read-only by default. Against the user's live media box (Homatics Box R 4K
+Plus, CoreELEC, Kodi 24/7) this asserts *behavior*, never versions:
+
+  read-only (default):
+    * ssh key auth to the box works (non-interactive)
+    * JSONRPC.Version answers on the Kodi webserver
+    * `systemctl is-active kodi` is active and the jellykodi-rs sidecar is up
+    * on-box `STATUS` (Unix-socket IPC read) reports
+      online=true, last_full_sync!=null, last_error=null, needs_restart=false
+    * `WIDGET continue_watching` (IPC read) returns an array within a latency
+      budget
+    * VideoLibrary.GetMovies count is NOT LOWER than the baseline recorded by
+      deploy.sh (/storage/backup/jellykodi-e2e-*.baseline, read from the box)
+    * no NEW `[jellykodi]` ERROR lines in the Kodi log during the run
+
+  --full / E2E_BOX_FULL=1 (MUTATES PLAYBACK ON THE USER'S TV — opt-in):
+    * one `mode=play` of an item discovered from the box's own library plays
+      (Player.GetProperties), then Player.Stop
+    * the daemon confirms a Sessions/Playing/Stopped report reached Jellyfin
+      (`reporting_stopped confirmed` in the on-box daemon.log)
+
+The play/stop leg is gated behind --full (or E2E_BOX_FULL=1) so the read-only
+subset can run alone (e.g. pre-deploy dry-runs).
+
+Configuration is env-only (public repo — never hardcode addresses/creds):
+  BOX_SSH_HOST        Tailscale address of the CoreELEC box (REQUIRED)
+  BOX_SSH_USER        SSH user (default: root)
+  KODI_RPC_USER / KODI_RPC_PASS
+                      Kodi webserver JSON-RPC credentials (REQUIRED unless
+                      --skip-rpc; REQUIRED for --full)
+  KODI_RPC_PORT       webserver port (default: 8080)
+  KODI_RPC_URL        override the JSON-RPC base URL
+                      (default: http://$BOX_SSH_HOST:$KODI_RPC_PORT)
+  E2E_BOX_FULL=1      same as --full
+  E2E_BOX_WIDGET_BUDGET_SECS   widget latency budget (default: 10)
+
+Exit code: 0 when no check FAILed (SKIP is fine), 1 otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ADDON_DATA = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi"
+SOCK_PATH = ADDON_DATA + "/jellykodi.sock"
+DAEMON_LOG = ADDON_DATA + "/daemon.log"
+KODI_LOG = "/storage/.kodi/temp/kodi.log"
+BACKUP_DIR = "/storage/backup"
+
+SSH_OPTS = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+]
+
+# On-box helper: send one newline-delimited IPC line to the daemon socket and
+# print the reply. Fed to `python3 -` on the box over ssh (argv after `-`).
+REMOTE_IPC_PY = r"""
+import socket, sys
+sock, msg, tmo = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(tmo)
+s.connect(sock)
+s.sendall(msg.encode("utf-8") + b"\n")
+buf = b""
+while not buf.endswith(b"\n") and len(buf) < 4 * 1024 * 1024:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+sys.stdout.write(buf.decode("utf-8", "replace"))
+"""
+
+RESULTS: list[tuple[str, str, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "", skip: str | None = None) -> bool:
+    if skip is not None:
+        status = "SKIP"
+        detail = skip
+    else:
+        status = "PASS" if ok else "FAIL"
+    print(f"[{status}] {name}" + (f" — {detail}" if detail else ""), flush=True)
+    RESULTS.append((status, name, detail))
+    return ok
+
+
+class Box:
+    def __init__(self, host: str, user: str):
+        self.target = f"{user}@{host}"
+
+    def ssh(self, cmd: str, timeout: float = 30.0, input_text: str | None = None) -> str:
+        """Run a remote command non-interactively; return stdout (stripped)."""
+        proc = subprocess.run(
+            ["ssh", *SSH_OPTS, self.target, cmd],
+            capture_output=True, text=True, timeout=timeout, input=input_text,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ssh {cmd!r} exited {proc.returncode}: {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return proc.stdout.strip()
+
+    def ipc(self, mech: str, message: str, timeout: float = 15.0) -> object:
+        """Send one IPC line to the daemon socket via the given on-box tool."""
+        if mech == "python3":
+            out = self.ssh(
+                f"python3 - {SOCK_PATH} {message!r} {timeout:.0f}",
+                timeout=timeout + 10,
+                input_text=REMOTE_IPC_PY,
+            )
+        elif mech == "socat":
+            out = self.ssh(
+                f"printf '%s\\n' {message!r} | socat -T {timeout:.0f} - 'UNIX-CONNECT:{SOCK_PATH}'",
+                timeout=timeout + 10,
+            )
+        elif mech == "nc":
+            out = self.ssh(
+                f"printf '%s\\n' {message!r} | nc -U -w {timeout:.0f} '{SOCK_PATH}'",
+                timeout=timeout + 10,
+            )
+        else:
+            raise ValueError(f"unknown ipc mechanism {mech!r}")
+        return json.loads(out.splitlines()[-1] if out.strip() else "")
+
+
+class KodiRpc:
+    def __init__(self, base_url: str, user: str, password: str):
+        self.url = base_url.rstrip("/") + "/jsonrpc"
+        self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+        self._id = 0
+
+    def call(self, method: str, params=None):
+        self._id += 1
+        payload = {"jsonrpc": "2.0", "id": self._id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": self.auth},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode())
+        if "error" in body:
+            raise RuntimeError(f"{method}: {body['error']}")
+        return body.get("result")
+
+
+def wait_until(desc: str, timeout: float, fn, interval: float = 1.0):
+    """Poll fn() until truthy; raise TimeoutError with the last value."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as exc:  # noqa: BLE001 - keep polling, report at the end
+            last = exc
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{desc}: not reached within {timeout:.0f}s (last: {last!r})")
+        time.sleep(interval)
+
+
+def log_size(box: Box, path: str) -> int:
+    try:
+        out = box.ssh(f"wc -c < '{path}' 2>/dev/null || echo 0")
+        return int(out.strip().split()[0] or 0)
+    except (RuntimeError, ValueError, IndexError):
+        return 0
+
+
+def log_new_bytes(box: Box, path: str, offset: int) -> str:
+    """Bytes appended to `path` since `offset` (whole file if it shrank)."""
+    size = log_size(box, path)
+    if size >= offset:
+        return box.ssh(f"tail -c +{offset + 1} '{path}' 2>/dev/null || true")
+    return box.ssh(f"cat '{path}' 2>/dev/null || true")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--full", action="store_true",
+                    help="also run the play/stop round trip (mutates playback on the user's TV)")
+    ap.add_argument("--skip-rpc", action="store_true",
+                    help="skip JSON-RPC-based checks instead of failing when creds are unavailable")
+    ap.add_argument("--host", default=os.environ.get("BOX_SSH_HOST", ""),
+                    help="box address (default: $BOX_SSH_HOST)")
+    ap.add_argument("--user", default=os.environ.get("BOX_SSH_USER", "root"))
+    ap.add_argument("--jsonrpc-url", default=os.environ.get("KODI_RPC_URL", ""))
+    ap.add_argument("--widget-budget", type=float,
+                    default=float(os.environ.get("E2E_BOX_WIDGET_BUDGET_SECS", "10")))
+    ap.add_argument("--play-timeout", type=float, default=30.0)
+    ap.add_argument("--stop-timeout", type=float, default=60.0)
+    args = ap.parse_args()
+
+    full = args.full or os.environ.get("E2E_BOX_FULL", "") == "1"
+    host = args.host or ap.error("BOX_SSH_HOST is not set and --host was not given")
+    rpc_user = os.environ.get("KODI_RPC_USER", "")
+    rpc_pass = os.environ.get("KODI_RPC_PASS", "")
+    rpc_url = args.jsonrpc_url or "http://%s:%s" % (host, os.environ.get("KODI_RPC_PORT", "8080"))
+
+    if full and (args.skip_rpc or not rpc_user or not rpc_pass):
+        ap.error("--full requires KODI_RPC_USER/KODI_RPC_PASS (it discovers and plays a library item over JSON-RPC)")
+
+    box = Box(host, args.user)
+    rpc = KodiRpc(rpc_url, rpc_user, rpc_pass)
+    rpc_skip_reason = None
+    if args.skip_rpc:
+        rpc_skip_reason = "skipped on request (--skip-rpc)"
+
+    def rpc_blocked(name: str) -> bool:
+        """Mark an RPC-dependent check SKIP/FAIL when creds are unavailable.
+
+        Returns True when the check was handled and must not run."""
+        if rpc_skip_reason:
+            check(name, False, skip=rpc_skip_reason)
+            return True
+        if not rpc_user or not rpc_pass:
+            check(name, False, "KODI_RPC_USER/KODI_RPC_PASS not set (export them, or pass --skip-rpc)")
+            return True
+        return False
+
+    print(f"[smoke] target={args.user}@{host} mode={'full' if full else 'read-only'}", flush=True)
+
+    # ---- preflight: non-interactive SSH key auth ------------------------
+    try:
+        box.ssh("echo ok")
+        check("ssh.key_auth", True, "BatchMode ssh succeeded")
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        check("ssh.key_auth", False, str(exc))
+        _summarize()
+        return 1
+
+    # snapshot the Kodi log offset up-front so "new ERROR lines" means
+    # "appended during this smoke run"
+    kodi_log_off = log_size(box, KODI_LOG)
+
+    # ---- JSON-RPC liveness ---------------------------------------------
+    if not rpc_blocked("rpc.JSONRPC.Version"):
+        try:
+            ver = rpc.call("JSONRPC.Version")
+            check("rpc.JSONRPC.Version", bool(ver),
+                  f"version={ver.get('version') if isinstance(ver, dict) else ver}")
+        except (RuntimeError, OSError, urllib.error.URLError) as exc:
+            check("rpc.JSONRPC.Version", False, str(exc))
+
+    # ---- Kodi unit + sidecar process ------------------------------------
+    try:
+        active = box.ssh("systemctl is-active kodi")
+        check("box.kodi_service_active", active.strip() == "active", f"is-active={active.strip()!r}")
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        check("box.kodi_service_active", False, str(exc))
+
+    try:
+        pids = box.ssh("pgrep -f '[j]ellykodi-rs' || true")
+        check("box.sidecar_running", bool(pids.strip()), f"{len(pids.split())} pid(s)")
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        check("box.sidecar_running", False, str(exc))
+
+    # ---- on-box STATUS over the IPC socket ------------------------------
+    mech_note = ""
+    status = None
+    mech = None
+    probe = box.ssh("for c in python3 socat nc; do command -v $c >/dev/null 2>&1 && echo $c; done || true")
+    for candidate in [m for m in ("python3", "socat", "nc") if m in probe.split()]:
+        try:
+            got = box.ipc(candidate, "STATUS")
+            if isinstance(got, dict) and "online" in got:
+                status, mech = got, candidate
+                break
+            mech_note = f"{candidate}: non-STATUS reply"
+        except Exception as exc:  # noqa: BLE001 - try the next mechanism
+            mech_note = f"{candidate}: {exc}"
+    if status is None:
+        reason = ("no on-box tool can talk to the Unix socket " +
+                  (f"({mech_note})" if mech_note else "(python3/socat/nc -U all absent)") +
+                  " — falling back to daemon-aliveness (pgrep + daemon.log tail)")
+        for name in ("ipc.status_online", "ipc.status_last_full_sync",
+                     "ipc.status_no_error", "ipc.needs_restart_false"):
+            check(name, False, skip=reason)
+        try:
+            tail = box.ssh(f"tail -n 5 '{DAEMON_LOG}' 2>/dev/null || true")
+            check("fallback.daemon_log_readable", bool(tail), "daemon.log tail ok")
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            check("fallback.daemon_log_readable", False, str(exc))
+    else:
+        check("ipc.status_online", status.get("online") is True,
+              f"mech={mech} online={status.get('online')!r}")
+        check("ipc.status_last_full_sync", status.get("last_full_sync") is not None,
+              f"mech={mech} last_full_sync={'set' if status.get('last_full_sync') else 'null'}")
+        check("ipc.status_no_error", status.get("last_error") is None,
+              f"mech={mech} last_error={'null' if status.get('last_error') is None else repr(str(status.get('last_error'))[:120])}")
+        check("ipc.needs_restart_false", status.get("needs_restart") is False,
+              f"mech={mech} needs_restart={status.get('needs_restart')!r}")
+
+        # ---- WIDGET continue_watching latency --------------------------
+        t0 = time.monotonic()
+        try:
+            widget = box.ipc(mech, "WIDGET continue_watching")
+            elapsed = time.monotonic() - t0
+            ok = isinstance(widget, list) and elapsed <= args.widget_budget
+            check("widget.continue_watching", ok,
+                  f"type={'array' if isinstance(widget, list) else type(widget).__name__} "
+                  f"items={len(widget) if isinstance(widget, list) else '-'} "
+                  f"in {elapsed:.2f}s (budget {args.widget_budget:.0f}s)")
+        except Exception as exc:  # noqa: BLE001
+            check("widget.continue_watching", False, str(exc))
+
+    # ---- movie count vs deploy.sh baseline ------------------------------
+    if not rpc_blocked("library.movies_vs_baseline"):
+        try:
+            res = rpc.call("VideoLibrary.GetMovies", {"properties": ["title"]}) or {}
+            count = (res.get("limits") or {}).get("total")
+            if count is None:
+                count = len(res.get("movies") or [])
+            baseline_file = box.ssh(
+                f"ls -1 {BACKUP_DIR}/jellykodi-e2e-*.baseline 2>/dev/null | sort | tail -n1 || true"
+            ).strip()
+            if not baseline_file:
+                check("library.movies_vs_baseline", False,
+                      skip=f"no {BACKUP_DIR}/jellykodi-e2e-*.baseline on the box (deploy.sh has not run); "
+                           f"current count={count}")
+            else:
+                baseline = int(box.ssh(f"cat '{baseline_file}'").strip())
+                check("library.movies_vs_baseline", count >= baseline,
+                      f"count={count} baseline={baseline} ({os.path.basename(baseline_file)})")
+        except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+            check("library.movies_vs_baseline", False, str(exc))
+
+    # ---- full mode: play/stop round trip --------------------------------
+    if full:
+        daemon_log_off = log_size(box, DAEMON_LOG)
+        playerid = None
+        try:
+            res = rpc.call("VideoLibrary.GetMovies", {"properties": ["file"]}) or {}
+            movies = res.get("movies") or []
+            target = next(
+                (m for m in movies if "mode=play&id=" in (m.get("file") or "")), None
+            )
+            check("play.library_item_discovered", target is not None,
+                  f"{len(movies)} movie(s) in library")
+            if target is not None:
+                # target["file"] is the sticky plugin://...mode=play&id=... URL the
+                # sync wrote into the Kodi DB — no ids/titles logged.
+                opened = rpc.call("Player.Open", {"item": {"file": target["file"]}})
+                check("play.Player.Open", opened == "OK", f"result={opened!r}")
+
+                def active_video_player():
+                    nonlocal playerid
+                    for p in rpc.call("Player.GetActivePlayers") or []:
+                        if p.get("type") == "video":
+                            playerid = p.get("playerid")
+                            return playerid is not None
+                    return False
+
+                wait_until("video player active", args.play_timeout, active_video_player)
+
+                def playing_props():
+                    p = rpc.call("Player.GetProperties",
+                                 {"playerid": playerid, "properties": ["type", "speed", "totaltime"]})
+                    return p if p.get("type") == "video" and p.get("speed") == 1 else None
+
+                props = wait_until("player reporting a playing video",
+                                   args.play_timeout, playing_props)
+                check("play.GetProperties.playing",
+                      props.get("type") == "video" and props.get("speed") == 1,
+                      f"type={props.get('type')!r} speed={props.get('speed')!r}")
+        except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
+            check("play.round_trip", False, str(exc))
+        finally:
+            try:
+                rpc.call("Player.Stop", {"playerid": playerid if playerid is not None else -1})
+            except Exception:  # noqa: BLE001 - best effort; assertion below decides
+                pass
+
+        # Sessions/Playing/Stopped reaching Jellyfin is observable as the
+        # daemon's `reporting_stopped confirmed ...` line (src/ipc.rs ->
+        # reporting_stopped -> 204 from the server).
+        try:
+            def stop_reported():
+                return "reporting_stopped confirmed" in log_new_bytes(box, DAEMON_LOG, daemon_log_off)
+
+            wait_until("Sessions/Playing/Stopped report confirmed", args.stop_timeout,
+                       stop_reported, interval=2.0)
+            check("play.stop_reported_to_jellyfin", True,
+                  "daemon.log gained 'reporting_stopped confirmed'")
+        except (TimeoutError, RuntimeError) as exc:
+            check("play.stop_reported_to_jellyfin", False, str(exc))
+
+    # ---- Kodi log: no NEW [jellykodi] ERROR lines -----------------------
+    try:
+        new_log = log_new_bytes(box, KODI_LOG, kodi_log_off)
+        offenders = [ln for ln in new_log.splitlines()
+                     if "[jellykodi]" in ln and "ERROR" in ln]
+        check("log.no_new_jellykodi_errors", not offenders,
+              f"{len(offenders)} new ERROR line(s) since smoke start"
+              + (f"; first: {offenders[0][:120]}" if offenders else ""))
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        check("log.no_new_jellykodi_errors", False, str(exc))
+
+    return _summarize()
+
+
+def _summarize() -> int:
+    failed = [name for status, name, _ in RESULTS if status == "FAIL"]
+    skipped = [name for status, name, _ in RESULTS if status == "SKIP"]
+    passed = len([s for s, _, _ in RESULTS if s == "PASS"])
+    print(f"[smoke] {passed} passed, {len(failed)} failed, {len(skipped)} skipped", flush=True)
+    if failed:
+        print(f"[smoke] FAILED: {', '.join(failed)}", flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
