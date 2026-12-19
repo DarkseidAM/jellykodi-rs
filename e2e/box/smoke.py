@@ -9,7 +9,9 @@ Plus, CoreELEC, Kodi 24/7) this asserts *behavior*, never versions:
     * JSONRPC.Version answers on the Kodi webserver
     * `systemctl is-active kodi` is active and the jellykodi-rs sidecar is up
     * on-box `STATUS` (Unix-socket IPC read) reports
-      online=true, last_full_sync!=null, last_error=null, needs_restart=false
+      online=true, last_error=null, needs_restart=false, plus DELTA-FRESH
+      evidence (sane library_gen/widget_gen; non-null last_full_sync is NOT
+      required — see the ruling comment at the check)
     * `WIDGET continue_watching` (IPC read) returns an array within a latency
       budget
     * VideoLibrary.GetMovies count is NOT LOWER than the baseline recorded by
@@ -290,7 +292,7 @@ def main() -> int:
         reason = ("no on-box tool can talk to the Unix socket " +
                   (f"({mech_note})" if mech_note else "(python3/socat/nc -U all absent)") +
                   " — falling back to daemon-aliveness (pgrep + daemon.log tail)")
-        for name in ("ipc.status_online", "ipc.status_last_full_sync",
+        for name in ("ipc.status_online", "ipc.status_delta_fresh",
                      "ipc.status_no_error", "ipc.needs_restart_false"):
             check(name, False, skip=reason)
         try:
@@ -301,8 +303,20 @@ def main() -> int:
     else:
         check("ipc.status_online", status.get("online") is True,
               f"mech={mech} online={status.get('online')!r}")
-        check("ipc.status_last_full_sync", status.get("last_full_sync") is not None,
-              f"mech={mech} last_full_sync={'set' if status.get('last_full_sync') else 'null'}")
+        # Ruling (task 15 fix): the brief's non-null `last_full_sync` assertion
+        # is DROPPED — the daemon sets it only when a FULL sync completes in its
+        # lifetime (src/sync/mod.rs), and a deploy restart runs delta catch-up
+        # only, so it stays null. Assert DELTA-FRESH evidence instead: sane
+        # library_gen/widget_gen (the startup widget prime makes widget_gen>=1
+        # whenever the daemon is healthy) plus the live widget check below.
+        lg, wg = status.get("library_gen"), status.get("widget_gen")
+
+        def _sane_gen(v) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+        check("ipc.status_delta_fresh",
+              _sane_gen(lg) and _sane_gen(wg) and (lg >= 1 or wg >= 1),
+              f"mech={mech} library_gen={lg!r} widget_gen={wg!r}")
         check("ipc.status_no_error", status.get("last_error") is None,
               f"mech={mech} last_error={'null' if status.get('last_error') is None else repr(str(status.get('last_error'))[:120])}")
         check("ipc.needs_restart_false", status.get("needs_restart") is False,

@@ -139,6 +139,8 @@ jobs:
         with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
       - run: bash e2e/box/deploy.sh
       - run: python3 e2e/box/smoke.py
+        env:
+          E2E_BOX_FULL: "1"
       - if: failure()
         run: bash e2e/box/rollback.sh
 
