@@ -28,7 +28,9 @@ from .faults import FaultModel
 from .library import Library
 
 _MEDIA_BROWSER_RE = re.compile(r"^MediaBrowser\b")
-_TOKEN_RE = re.compile(r'Token="([^"]+)"')
+# Match the complete `Token` parameter, not the `Token` suffix in
+# `X-Emby-Token` (a parameter boundary is required before the name).
+_TOKEN_RE = re.compile(r'(?<![-\w])Token="([^"]+)"')
 
 
 def _valid_auth(header: str) -> bool:
@@ -66,8 +68,9 @@ class FakeJellyfin:
     (``push_ws``, ``close``) marshal onto the server loop.
     """
 
-    def __init__(self, library: Library):
+    def __init__(self, library: Library, bind_host: str = "127.0.0.1"):
         self.base_url = ""
+        self._bind_host = bind_host
         self.requests: list[dict] = []
         self.ws_messages: list[dict] = []
         self.session_reports: list[dict] = []
@@ -202,20 +205,24 @@ class FakeJellyfin:
         setup_admin(app, self)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
+        site = web.TCPSite(runner, self._bind_host, 0)
         await site.start()
-        self.base_url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        self.base_url = f"http://{self._bind_host}:{runner.addresses[0][1]}"
         self._runner = runner
         self._dispatcher = asyncio.create_task(self._dispatch_ws())
 
 
-async def start_fake(library: Library) -> FakeJellyfin:
+async def start_fake(library: Library, bind_host: str = "127.0.0.1") -> FakeJellyfin:
     """Start the fake server on an ephemeral port and return its handle.
+
+    ``bind_host`` defaults to loopback; the Kodi container tier binds the
+    Docker bridge gateway so the container can reach the fake without host
+    networking (and without exposing it to the LAN).
 
     The server runs on a dedicated daemon thread; the returned handle is safe to
     use from the caller's thread/loop, including blocking HTTP calls.
     """
-    fake = FakeJellyfin(library)
+    fake = FakeJellyfin(library, bind_host=bind_host)
     thread = threading.Thread(target=fake._serve, name="fake-jellyfin", daemon=True)
     fake._thread = thread
     thread.start()

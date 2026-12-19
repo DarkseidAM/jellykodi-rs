@@ -102,6 +102,11 @@ impl Config {
                 "user_id and access_token are required".into(),
             ));
         }
+        if cfg.kodisync_publish_delay_secs < 0 {
+            return Err(JellyError::Config(
+                "kodisync_publish_delay_secs must be >= 0".into(),
+            ));
+        }
         Ok(cfg)
     }
 
@@ -161,6 +166,35 @@ mod tests {
         assert_eq!(cfg.ws_reconnect_initial_ms, 1000);
         assert_eq!(cfg.ws_reconnect_max_ms, 60_000);
         assert_eq!(cfg.kodisync_publish_delay_secs, 5);
+    }
+
+    #[test]
+    fn negative_publish_delay_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            user_id: "user".into(),
+            access_token: "token".into(),
+            kodisync_publish_delay_secs: -1,
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("kodisync_publish_delay_secs"));
+    }
+
+    #[test]
+    fn zero_publish_delay_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            user_id: "user".into(),
+            access_token: "token".into(),
+            kodisync_publish_delay_secs: 0,
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(Config::load(&path).unwrap().kodisync_publish_delay_secs, 0);
     }
 
     #[test]

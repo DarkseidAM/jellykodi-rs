@@ -13,8 +13,8 @@ All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
 | --- | --- | --- |
 | `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (61 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
 | `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (13 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
-| `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, hosts the fake Jellyfin on the host, runs real Kodi in Docker (`--network host`), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown is trapped on every exit path; the machine's production Docker stack is untouched. |
-| `scripts/e2e.sh box` | `bash e2e/box/deploy.sh && python3 e2e/box/smoke.py` | **Live CoreELEC box tier**: backup-then-deploy of the add-on onto the real set-top box over SSH, then behavioral smoke checks. `e2e/box/rollback.sh` is the failure safety net. |
+| `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, runs the fake Jellyfin and real Kodi as containers on a dedicated bridge network (only Kodi's webserver is published, on host loopback), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown removes only the containers/network this run created; the machine's production Docker stack is untouched. |
+| `scripts/e2e.sh box` | `bash e2e/box/deploy.sh` + `python3 e2e/box/smoke.py` (one `E2E_DEPLOY_ID`) | **Live CoreELEC box tier**: backup-then-deploy of the add-on onto the real set-top box over SSH, then behavioral smoke checks. Any deploy/smoke failure runs `e2e/box/rollback.sh` for that same deploy id. |
 | `scripts/e2e.sh all` | tier0 + parity in one pytest pass | The host-provable subset (no Docker, no box). |
 
 Unit-level checks that gate every change (also run in CI):
@@ -121,10 +121,13 @@ Names and purposes only — never commit real values:
 | Variable | Read by | Purpose |
 | --- | --- | --- |
 | `BOX_SSH_HOST` | `e2e/box/deploy.sh`, `rollback.sh`, `smoke.py` | Tailscale address of the CoreELEC box (required for the box tier). |
+| `E2E_DEPLOY_ID` | `e2e/box/*`, `scripts/e2e.sh box` | Binds one run's backup group, smoke baseline and rollback. CI uses `<run_id>-<run_attempt>`; local runs default to a timestamp. `rollback.sh` requires it (no "newest backup" selection). |
 | `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
 | `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `run_box` manual dispatches — both mutate TV playback. |
 | `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |
-| `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host port for real-Kodi JSON-RPC in the container tier (default `8080`). |
+| `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host loopback port for real-Kodi JSON-RPC in the container tier (default `8080`). |
+| `JELLYKODI_E2E_NETWORK` | `e2e/kodi_container/run.sh` | Docker bridge network for the container tier (default `jellykodi-e2e-net`; the fake runs in a container on it, never on a host interface). |
+| `JELLYKODI_E2E_FAKE_CONTAINER` | `e2e/kodi_container/run.sh` | Container name for the tier's fake Jellyfin (default `jellykodi-e2e-fake`; also the hostname the sidecar resolves). |
 | `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes via `capture_shapes.py --out` (CI passes `--out $E2E_SHAPES_DIR`, making the two coincide). |
 | `E2E_VERBOSE` | `e2e/harness/sidecar.py` | `1` → `RUST_LOG=debug` on the spawned daemon. |
 | `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. |
@@ -143,17 +146,22 @@ entirely fabricated for the same reason.
 
 ## Box tier: backup, deploy, smoke, rollback
 
-`e2e/box/deploy.sh` is **backup-then-deploy**, in this order:
+`e2e/box/deploy.sh` is **backup-then-deploy**, bound to one `E2E_DEPLOY_ID`, in
+this order:
 
 1. Record the pre-deploy `VideoLibrary.GetMovies` count (JSON-RPC baseline).
-2. Back up on the box: the add-on dir as
-   `/storage/backup/jellykodi-e2e-<ts>.tar`, copies of `MyVideos150.db` (+`-wal`),
-   and the baseline count in `jellykodi-e2e-<ts>.baseline`.
-3. Stop Kodi, `killall -9 jellykodi-rs` (the running binary is held open —
-   without this, `scp` fails with "Text file busy").
-4. Copy the new binary + `addon.xml` + the four `.py` files, `chmod +x`, start
+2. Stop Kodi, `killall -9 jellykodi-rs` (the running binary is held open —
+   without this, `scp` fails with "Text file busy"), then back up on the box
+   while both writers are stopped: the add-on dir as
+   `/storage/backup/jellykodi-e2e-<id>.tar`, `MyVideos150.db` (+`-wal`), the
+   daemon's `jellykodi_map.db` (+ sidecars, carrying the delta checkpoint), and
+   the baseline count. The group is assembled under temporary names and
+   published with a `.complete` marker only after every copy succeeds; a
+   `.deploying` marker records the mutation phase.
+3. Copy the new binary + `addon.xml` + the four `.py` files, `chmod +x`, start
    Kodi, wait (bounded) for the unit to go active. The binary is refused early
-   unless it is ELF aarch64.
+   unless it is ELF aarch64. Any failure after the group is published restores
+   that same id automatically.
 
 `e2e/box/smoke.py` then asserts behaviour, never versions: SSH auth works,
 `JSONRPC.Version` answers, Kodi is active and the sidecar is up, on-box `STATUS`
@@ -162,15 +170,21 @@ reports `online=true` / `last_error=null` / `needs_restart=false` plus
 `last_full_sync` is deliberately *not* required: that timestamp lives in daemon
 memory and a deploy restart runs delta catch-up), `WIDGET continue_watching`
 answers within the latency budget, the movie count is not below the recorded
-baseline, and no new `[jellykodi]` ERROR lines appear. With `E2E_BOX_FULL=1` it
-also plays one item discovered from the box's own library and stops it,
-confirming a `Sessions/Playing/Stopped` report reached Jellyfin.
+baseline, and no new `[jellykodi]` ERROR lines appear. A present IPC tool that
+cannot produce a valid `STATUS` reply is a FAIL; the daemon-log fallback only
+covers the explicit no-tool case. With `E2E_BOX_FULL=1` it requires an idle
+device, plays one item discovered from the box's own library, correlates the
+playing file to that item, stops only that player, and confirms a matching
+`Sessions/Playing/Stopped` report reached Jellyfin.
 
-`e2e/box/rollback.sh` is the **failure safety net** (the CI `if: failure()` step):
-it restores the newest `/storage/backup/jellykodi-e2e-*` group (addon tar +
-DB pair, staging-extracted then swapped with `mv`, stale `-wal`/`-shm` dropped
-first) and restarts Kodi. It is idempotent and safe to run even if deploy died
-mid-way; "no backup found" means the box was never modified and exits 0.
+`e2e/box/rollback.sh` is the **failure safety net** (the CI `if: failure()` step
+and the local `scripts/e2e.sh box` handler): it restores **only the group for
+the given `E2E_DEPLOY_ID`**, and only when both `.complete` and `.deploying`
+exist — a build failure or an unrelated run never rewinds a historical backup.
+It validates/extracts the archive before stopping Kodi, restores the add-on, the
+Kodi DB and the mapping DB (and its checkpoint) together, drops stale
+`-wal`/`-shm`, and restarts Kodi. It is idempotent; a successful restore removes
+`.deploying`; a missing group means the box was never modified and exits 0.
 
 ## Shim fixes that landed with the harness
 

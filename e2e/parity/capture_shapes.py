@@ -459,12 +459,37 @@ class CaptureError(RuntimeError):
     pass
 
 
+def _origin(url: str) -> tuple[str, str, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    return (parts.scheme, (parts.hostname or "").lower(), parts.port)
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only while they stay on the Jellyfin origin.
+
+    CPython copies the ``Authorization`` header onto a redirected request, so
+    a cross-origin redirect would hand the API token to whatever host the
+    redirect names.  Returning ``None`` refuses the redirect (urllib surfaces
+    it as an ``HTTPError``); same-origin redirects behave exactly as before.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != _origin(req.full_url):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
 def request(base: str, token: str, probe: Probe):
     """Send one probe and return the parsed JSON.  Errors never include the
     URL (ids live in URLs) — only the endpoint file name and HTTP status."""
     url = base + probe.path
     if probe.query:
         url += "?" + urllib.parse.urlencode(probe.query)
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise CaptureError(f"{probe.file}: unsupported URL scheme")
     headers = {"Accept": "application/json"}
     if token:
         # Jellyfin 12 with EnableLegacyAuthorization=false: modern MediaBrowser
@@ -479,7 +504,7 @@ def request(base: str, token: str, probe: Probe):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=probe.method)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with _OPENER.open(req, timeout=60) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise CaptureError(f"{probe.file}: HTTP {exc.code}") from None
@@ -500,10 +525,10 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
             print("note: multiple users exist; using the first (ids never shown)")
         user_id = str(users[0]["Id"])
 
-    def ids_of(item_type: str, limit: int) -> list:
+    def ids_of(item_type: str, limit: int, start: int = 0) -> list:
         probe = Probe(
             "_discover", "GET", f"/Users/{user_id}/Items",
-            [("Recursive", "true"), ("IncludeItemTypes", item_type), ("StartIndex", "0"),
+            [("Recursive", "true"), ("IncludeItemTypes", item_type), ("StartIndex", str(start)),
              ("Limit", str(limit)), ("Fields", "Id"), ("EnableTotalRecordCount", "false"),
              ("SortBy", "SortName"), ("SortOrder", "Ascending"),
              ("ExcludeItemTypes", "Person,Studio,Genre,LiveTvChannel")],
@@ -532,14 +557,38 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
     if not series_episode:
         series_episode = episodes[0]
 
+    # The discovery rule is "an episode with MediaSegments if one exists", so
+    # page the whole episode list instead of trusting the first six.
     segmented_episode = ""
-    for ep in episodes[:6]:
-        probe = Probe("_discover", "GET", f"/MediaSegments/{ep}")
-        resp = request(base, token, probe)
-        items = resp if isinstance(resp, list) else (resp or {}).get("Items")
-        if items:
-            segmented_episode = ep
+    page_size = 50
+    scanned = 0
+    start = 0
+    while True:
+        page = ids_of("Episode", page_size, start)
+        if not page:
             break
+        scanned += len(page)
+        for ep in page:
+            probe = Probe("_discover", "GET", f"/MediaSegments/{ep}")
+            resp = request(base, token, probe)
+            items = resp if isinstance(resp, list) else (resp or {}).get("Items")
+            if items:
+                segmented_episode = ep
+                break
+        if segmented_episode:
+            break
+        start += page_size
+        if start >= 500:  # bounded: never walk an unbounded library
+            break
+    # No silent fallback: say so, and let the probe target a known-unsegmented
+    # episode (the fake models no segments), which the parity diff can still
+    # compare field-for-field against the real capture's fallback.
+    if not segmented_episode:
+        print(
+            f"note: no episode with MediaSegments found (paged {scanned} episode(s)); "
+            "the MediaSegments probe uses an unsegmented episode",
+            file=sys.stderr,
+        )
 
     return {
         "uid": user_id,
@@ -550,6 +599,7 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
         "boxsets": boxsets,
         "series_episode": series_episode,
         "segmented_episode": segmented_episode,
+        "segmented_episode_found": bool(segmented_episode),
     }
 
 

@@ -55,7 +55,7 @@ async def _ws(request: web.Request) -> web.Response:
     fake = _fake(request)
     try:
         message = await _json_body(request)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     fake.push_ws(message)
     return web.json_response({"ok": True, "clients": fake.ws_client_count})

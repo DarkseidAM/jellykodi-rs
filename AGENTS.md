@@ -96,28 +96,43 @@ builds; the `jellykodi_rs` lib target exists to support these tests.
 ## Required GitHub secrets (names only)
 
 `TS_AUTHKEY` (Tailscale for the box job), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
-`KODI_RPC_USER`, `KODI_RPC_PASS` (box tier), `JF_URL`, `JF_TOKEN`,
-`JF_USER_ID` (live parity capture). Never commit their values.
+`BOX_SSH_HOST_KEY` (a known_hosts line for the box; the job installs it before
+SSH and fails if it is missing), `KODI_RPC_USER`, `KODI_RPC_PASS` (box tier),
+`JF_URL`, `JF_TOKEN`, `JF_USER_ID` (live parity capture). Never commit their
+values.
 
 ## Box-tier procedure (backup / deploy / rollback)
 
-1. `e2e/box/deploy.sh` backs up **before** touching anything: pre-deploy
-   `VideoLibrary.GetMovies` count → `/storage/backup/jellykodi-e2e-<ts>.baseline`;
-   addon dir → `jellykodi-e2e-<ts>.tar`; `MyVideos150.db` (+`-wal`) copies
-   alongside. Then stops Kodi, `killall -9 jellykodi-rs` (else scp hits
-   "Text file busy"), copies the aarch64 binary + shim files (binary is
-   refused unless ELF aarch64), starts Kodi.
+Every run is bound to an `E2E_DEPLOY_ID` (CI uses `<run_id>-<run_attempt>`), and
+the box job serializes on the `e2e-box` concurrency group.
+
+1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
+   then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so
+   the backup is quiescent: `/storage/backup/jellykodi-e2e-<id>.{tar,db,db-wal,
+   map.db,map.db-wal,baseline}` (`jellykodi_map.db` carries the delta
+   checkpoint). The group is assembled under temporary names and published with
+   a `.complete` marker only after every copy succeeds; a `.deploying` marker
+   records the mutation phase. Then it copies the aarch64 binary + shim files
+   (binary is refused unless ELF aarch64), starts Kodi, and any failure after
+   the group is published runs `rollback.sh` for the same id.
 2. `e2e/box/smoke.py` asserts behavior: JSON-RPC alive, sidecar up, on-box
    `STATUS` with delta-fresh evidence (sane `library_gen`/`widget_gen` — NOT
    `last_full_sync`-non-null, per the ruled amendment), widget latency within
-   budget, movie count ≥ baseline, no new `[jellykodi]` ERROR lines. The
-   play/stop leg is opt-in via `E2E_BOX_FULL=1` (mutates playback on the TV;
-   CI sets it unconditionally on `v*` tag runs and `run_box` manual
-   dispatches, both of which mutate TV playback).
-3. `e2e/box/rollback.sh` runs on failure (CI `if: failure()`): restores the
-   newest backup group (staging-extract + `mv` swap, stale `-wal`/`-shm`
-   removed first) and restarts Kodi. Idempotent; "no backup" = box untouched,
-   exit 0.
+   budget, movie count ≥ baseline, no new `[jellykodi]` ERROR lines. A present
+   IPC tool whose STATUS never answers is a FAIL; the daemon-log fallback is
+   only for the explicit no-tool case. The play/stop leg is opt-in via
+   `E2E_BOX_FULL=1` (mutates playback on the TV; CI sets it unconditionally on
+   `v*` tag runs and `run_box` manual dispatches, both of which mutate TV
+   playback); it requires an idle device, correlates the playing file and the
+   `reporting_stopped confirmed` log line to the item it opened, and stops only
+   the player it started.
+3. `e2e/box/rollback.sh` runs on failure (CI `if: failure()`): restores **only
+   that deploy id's** group, and only when both `.complete` and `.deploying`
+   exist — a build failure or an unrelated run never restores a historical
+   backup. It validates the archive before stopping Kodi, restores the Kodi DB
+   and mapping DB together (staging-extract + `mv` swap, stale `-wal`/`-shm`
+   removed first), and restarts Kodi. Idempotent; a successful restore removes
+   `.deploying`; missing group = box untouched, exit 0.
 
 ## Hard rule: no real data in git
 

@@ -177,11 +177,19 @@ class ServiceRunner:
     def stop(self) -> None:
         if self.monitor is not None:
             self.monitor.abort_event.set()
-        if self.thread is not None:
-            self.thread.join(timeout=15)
-            self.thread = None
+        thread = self.thread
+        if thread is not None:
+            thread.join(timeout=15)
         self._remove_skin_flag()
+        # A blocked PRIME_WIDGETS wait outlives the timed join; killing the
+        # daemon releases it, so keep the reference and join again before the
+        # temp Kodi home and global stubs are torn down.
         self._sweep_daemons()
+        if thread is not None:
+            thread.join(timeout=15)
+            if thread.is_alive():
+                raise RuntimeError("service thread did not stop after daemon cleanup")
+        self.thread = None
 
     def _remove_skin_flag(self) -> None:
         try:

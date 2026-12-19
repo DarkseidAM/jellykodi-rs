@@ -14,16 +14,17 @@ FROM debian:trixie-slim
 # kodi (21.2 on trixie — its live video DB is MyVideos131; the sidecar derives
 # the staging name from whatever MyVideosNNN it finds), Xvfb for a
 # headless display, Mesa software GL (llvmpipe) for Kodi's GL rendering, xauth
-# which xvfb-run requires, python3 (explicit — the brief requires it and the
-# Addons DB seeding below runs it), and ca-certificates — without them the
-# sidecar's reqwest client fails to build (even against http://) and Kodi's
-# curl errors.
+# which xvfb-run requires, python3 + python3-aiohttp (the Addons DB seeding
+# below and the fake Jellyfin container the tier runs from this same image),
+# and ca-certificates — without them the sidecar's reqwest client fails to
+# build (even against http://) and Kodi's curl errors.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         kodi \
         xvfb \
         xauth \
         python3 \
+        python3-aiohttp \
         ca-certificates \
         libgl1-mesa-dri \
         libglx-mesa0 \
@@ -92,12 +93,14 @@ EOS
 #  - advancedsettings.xml: the JSON-RPC block current Kodi actually reads here
 #    (compactoutput/tcpport — verified against Kodi 21.2 AdvancedSettings.cpp;
 #    HTTP JSON-RPC itself is enabled via guisettings.xml below).
-#  - guisettings.xml: webserver + HTTP JSON-RPC on 127.0.0.1:8080 without auth
-#    (services.webserver* — verified against Kodi 21.2 settings.xml), the dummy
-#    ALSA default audio device, and zeroconf/UPnP off (a headless container has
-#    no D-Bus/avahi — Kodi 21.2 aborts on a libsystemd fd-util assert inside
+#  - guisettings.xml: webserver + HTTP JSON-RPC without auth, the dummy ALSA
+#    default audio device, and zeroconf/UPnP off (a headless container has no
+#    D-Bus/avahi — Kodi 21.2 aborts on a libsystemd fd-util assert inside
 #    CZeroconfAvahi's failure path without them). run.sh bind-mounts a
 #    port-parameterized copy of this file when JELLYKODI_E2E_KODI_PORT != 8080.
+#    Auth is NOT the isolation boundary: the container runs on a dedicated
+#    bridge network with only the webserver port published on host loopback,
+#    so this listener is unreachable from other machines.
 #    The sidecar's config.json (server_url of the fake) is bind-mounted by
 #    run.sh at runtime — the fake's port is only known then.
 COPY <<'EOF' /root/.kodi/userdata/advancedsettings.xml

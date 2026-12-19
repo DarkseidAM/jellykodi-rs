@@ -302,10 +302,13 @@ def test_delta_adds_new_items_with_art_and_uniqueid(kodi_home, sidecar, ipc, fak
     # Poll-delivered like Step 2 (no push): the delta inserts the new movie.
     fake_admin.mutate("add_item", item=DELTA_MOVIE)
 
+    # The mapping row is the completion barrier: the Kodi row is written before
+    # MapDb::upsert_rows, so polling the movie row alone can observe a
+    # half-finished insertion (the deletion tests also gate on the mapping).
     _poll(
-        lambda: scalar(db, "SELECT COUNT(*) FROM movie WHERE c00='JF Delta Movie'") == 1,
+        lambda: scalar(mdb, "SELECT COUNT(*) FROM map WHERE jellyfin_id='jf-movie-delta'") == 1,
         timeout=15.0,
-        what="delta-inserted movie row for jf-movie-delta",
+        what="delta-inserted mapping for jf-movie-delta",
     )
     movie_id = scalar(db, "SELECT idMovie FROM movie WHERE c00='JF Delta Movie'")
     assert scalar(mdb, "SELECT COUNT(*) FROM map WHERE jellyfin_id='jf-movie-delta'") == 1

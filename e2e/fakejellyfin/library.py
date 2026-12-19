@@ -180,26 +180,35 @@ class Library:
         ``EnableResumable=false``.
         """
         q = _norm_query(query)
-        ordered = self._series_order(
-            [i for i in self._items.values() if i.get("Type") == "Episode"]
-        )
+        # NextUp is per-series: partition the episodes so a same-numbered slot
+        # in another series can never be selected for an in-progress episode.
+        by_series: dict[str, list[dict]] = {}
+        for episode in self._items.values():
+            if episode.get("Type") == "Episode":
+                by_series.setdefault(self._series_of(episode), []).append(episode)
         picked: list[dict] = []
         seen_slots: set[tuple] = set()
-        for pos, episode in enumerate(ordered):
-            if not self._in_progress(episode):
-                continue
-            for candidate in ordered[pos + 1 :]:
-                data = candidate.get("UserData") or {}
-                if data.get("Played"):
+        for series_id, episodes in by_series.items():
+            ordered = self._series_order(episodes)
+            for pos, episode in enumerate(ordered):
+                if not self._in_progress(episode):
                     continue
-                if self._is_missing(candidate) or self._is_unaired(candidate):
-                    continue
-                slot = (candidate.get("ParentIndexNumber"), candidate.get("IndexNumber"))
-                if slot in seen_slots:
-                    continue
-                seen_slots.add(slot)
-                picked.append(candidate)
-                break
+                for candidate in ordered[pos + 1 :]:
+                    data = candidate.get("UserData") or {}
+                    if data.get("Played"):
+                        continue
+                    if self._is_missing(candidate) or self._is_unaired(candidate):
+                        continue
+                    slot = (
+                        series_id,
+                        candidate.get("ParentIndexNumber"),
+                        candidate.get("IndexNumber"),
+                    )
+                    if slot in seen_slots:
+                        continue
+                    seen_slots.add(slot)
+                    picked.append(candidate)
+                    break
         if not _truthy(q.get("EnableResumable", "true")):
             picked = [i for i in picked if not self._in_progress(i)]
         return self._page(picked, q)
@@ -380,6 +389,10 @@ class Library:
         data.setdefault("UnplayedItemCount", 0)
 
     def _stamp(self, item: dict, change: str) -> dict:
+        # PlayedPercentage is derived from the position, so it must be
+        # recomputed on every stamp (including set_played's position reset).
+        data = item.setdefault("UserData", {})
+        data["PlayedPercentage"] = _played_percentage(item)
         item["DateModified"] = self._advance()
         item_id = item["Id"]
         current = self._pending.get(item_id)
@@ -478,6 +491,14 @@ class Library:
             return True
         season = self._items.get(item.get("ParentId") or "")
         return bool(season) and season.get("ParentId") == series_id
+
+    def _series_of(self, item: dict) -> str:
+        """The owning series id (episodes may carry only a season ParentId)."""
+        series_id = item.get("SeriesId")
+        if series_id:
+            return str(series_id)
+        season = self._items.get(item.get("ParentId") or "")
+        return str((season or {}).get("ParentId") or "")
 
     @staticmethod
     def _series_order(items: list[dict]) -> list[dict]:

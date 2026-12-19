@@ -16,11 +16,15 @@ on:
       TS_AUTHKEY: { required: false }
       BOX_SSH_KEY: { required: false }
       BOX_SSH_HOST: { required: false }
+      BOX_SSH_HOST_KEY: { required: false }
       KODI_RPC_USER: { required: false }
       KODI_RPC_PASS: { required: false }
       JF_URL: { required: false }
       JF_TOKEN: { required: false }
       JF_USER_ID: { required: false }
+
+permissions:
+  contents: read
 
 env:
   RUST_VERSION: "1.100.0"
@@ -120,10 +124,17 @@ jobs:
     runs-on: ubuntu-24.04-arm
     # Delete this line for fully unattended tag runs; deploy.sh + rollback.sh are the safety net.
     environment: e2e-box
+    # environment: controls approval, not execution: serialize every run that
+    # targets this box so deploy, smoke and rollback cannot interleave.
+    concurrency:
+      group: e2e-box
+      cancel-in-progress: false
     env:
       BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
       KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
       KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
+      # Binds this run's backup group, smoke baseline and rollback together.
+      E2E_DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -135,6 +146,18 @@ jobs:
       - run: python3 -m pip install -r e2e/requirements.txt
       - uses: tailscale/github-action@v3
         with: { authkey: "${{ secrets.TS_AUTHKEY }}" }
+      - name: Install the box host key
+        env:
+          BOX_SSH_HOST_KEY: ${{ secrets.BOX_SSH_HOST_KEY }}
+        run: |
+          set -eu
+          [ -n "${BOX_SSH_HOST_KEY:-}" ] || {
+            echo "::error::BOX_SSH_HOST_KEY (a known_hosts line for the box) is not set"
+            exit 1
+          }
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$BOX_SSH_HOST_KEY" >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
       - uses: webfactory/ssh-agent@v0.9.0
         with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
       - run: bash e2e/box/deploy.sh

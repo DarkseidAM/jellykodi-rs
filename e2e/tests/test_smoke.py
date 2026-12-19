@@ -41,6 +41,95 @@ def test_fake_rejects_non_media_browser_auth():
             await fake.close()
     asyncio.run(run())
 
+def test_fake_token_parameter_is_not_matched_as_a_suffix():
+    async def run():
+        fake = await start_fake(build_library())
+        try:
+            # `X-Emby-Token` must not satisfy the required `Token` parameter.
+            req = urllib.request.Request(fake.base_url + "/System/Info/Public")
+            req.add_header("Authorization", 'MediaBrowser Client="x", X-Emby-Token="abc"')
+            try:
+                urllib.request.urlopen(req)
+                raise AssertionError("expected 401")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401
+                e.close()
+
+            req = urllib.request.Request(fake.base_url + "/System/Info/Public")
+            req.add_header("Authorization", 'MediaBrowser Client="x", Token="abc"')
+            with urllib.request.urlopen(req) as r:
+                assert r.status == 200
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
+def test_fake_admin_ws_rejects_non_object_json_with_400():
+    async def run():
+        fake = await start_fake(build_library())
+        try:
+            req = urllib.request.Request(
+                fake.base_url + "/__admin/ws",
+                data=b"[]",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req)
+                raise AssertionError("expected 400")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+                e.close()
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
+def test_fake_played_percentage_tracks_position_changes():
+    async def run():
+        library = build_library()
+        fake = await start_fake(library)
+        try:
+            runtime = int(library.item("jf-ep-sib")["RunTimeTicks"])
+            library.mutate("set_position_ticks", id="jf-ep-sib", ticks=runtime // 4)
+            assert library.item("jf-ep-sib")["UserData"]["PlayedPercentage"] == 25
+
+            # set_played resets the position; the derived field must follow it.
+            library.mutate("set_played", id="jf-ep-sib", played=True)
+            data = library.item("jf-ep-sib")["UserData"]
+            assert data["PlaybackPositionTicks"] == 0
+            assert data["PlayedPercentage"] == 0
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
+def test_fake_next_up_stays_within_the_in_progress_series():
+    async def run():
+        library = build_library()
+        fake = await start_fake(library)
+        try:
+            # A same-numbered slot in another series sorts before jf-ep-sib by
+            # id; NextUp must still follow jf-ep-b within its own series.
+            library.mutate("add_item", item={
+                "Id": "jf-ep-other",
+                "Type": "Episode",
+                "MediaType": "Video",
+                "Name": "JF Ep Other",
+                "SeriesId": "jf-show-other",
+                "ParentIndexNumber": 1,
+                "IndexNumber": 3,
+                "RunTimeTicks": 3_600 * 10_000_000,
+                "UserData": {"Played": False, "PlaybackPositionTicks": 0},
+            })
+            ids = [i["Id"] for i in _get(fake.base_url + "/Shows/NextUp")["Items"]]
+            assert "jf-ep-sib" in ids, ids
+            assert "jf-ep-other" not in ids, ids
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
 def test_fake_next_up_enable_resumable_has_observable_effect():
     async def run():
         library = build_library()

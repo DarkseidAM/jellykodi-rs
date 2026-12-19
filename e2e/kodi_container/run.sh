@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Real-Kodi container tier (Task 14).
 #
-# Builds the tier image, hosts the fake Jellyfin on the HOST, runs Kodi in
-# Docker with `--network host` (the sidecar in the container reaches the fake
-# on the loopback; this host's driver reaches Kodi's JSON-RPC at 127.0.0.1:8080),
-# waits (bounded) for JSONRPC.Version, then drives drive.py against real Kodi.
+# Builds the tier image, runs the fake Jellyfin AND Kodi as containers on a
+# dedicated bridge network:
+#   * the fake lives in its own container on that network (never on a host
+#     interface), so only the Kodi container can reach it — not the LAN;
+#   * only Kodi's webserver is published, on 127.0.0.1:${KODI_PORT}, so the
+#     host driver can reach JSON-RPC while Kodi's listeners (HTTP JSON-RPC,
+#     TCP JSON-RPC/event server) stay off every host interface.
 #
-# Teardown discipline: the container and the fake process are torn down on
-# EVERY exit path (trap). Nothing outside the distinctly-named image/container
-# below is touched — the machine's production Docker stack is left alone.
+# Teardown discipline: the containers this invocation created and the network
+# are torn down on EVERY exit path (trap); a pre-existing container or network
+# with the same name is a hard error, never deleted. Nothing outside the
+# distinctly-named image/containers/network below is touched — the machine's
+# production Docker stack is left alone.
 #
 # Usage (from anywhere; CI runs it from the repo root after `cargo build`):
 #   bash e2e/kodi_container/run.sh
@@ -21,9 +26,13 @@ CONTAINER="${JELLYKODI_E2E_CONTAINER:-jellykodi-e2e-kodi}"
 KODI_PORT="${JELLYKODI_E2E_KODI_PORT:-8080}"
 KODI_URL="${JELLYKODI_E2E_KODI_URL:-http://127.0.0.1:${KODI_PORT}}"
 BOOT_TIMEOUT="${JELLYKODI_E2E_BOOT_TIMEOUT:-240}"
+NETWORK="${JELLYKODI_E2E_NETWORK:-jellykodi-e2e-net}"
+FAKE_CONTAINER="${JELLYKODI_E2E_FAKE_CONTAINER:-jellykodi-e2e-fake}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/jellykodi-e2e-kodi.XXXXXX")"
 GATE="$WORK/sync.gate"
-FAKE_PID=""
+FAKE_ID=""
+CONTAINER_ID=""
+NETWORK_CREATED=0
 
 log() { printf '[kodi-container] %s\n' "$*"; }
 die() { printf '[kodi-container] FATAL: %s\n' "$*" >&2; exit 1; }
@@ -51,16 +60,17 @@ cleanup() {
   local rc=$?
   trap - EXIT
   set +e
-  log "teardown: removing container $CONTAINER (if any)"
-  docker rm -f "$CONTAINER" >/dev/null 2>&1
-  if [ -n "$FAKE_PID" ]; then
-    log "teardown: stopping fake Jellyfin (pid $FAKE_PID)"
-    kill "$FAKE_PID" 2>/dev/null
-    for _ in $(seq 1 20); do
-      kill -0 "$FAKE_PID" 2>/dev/null || break
-      sleep 0.25
-    done
-    kill -9 "$FAKE_PID" 2>/dev/null
+  if [ -n "$CONTAINER_ID" ]; then
+    log "teardown: removing container $CONTAINER_ID"
+    docker rm -f "$CONTAINER_ID" >/dev/null 2>&1
+  fi
+  if [ -n "$FAKE_ID" ]; then
+    log "teardown: removing fake Jellyfin container $FAKE_ID"
+    docker rm -f "$FAKE_ID" >/dev/null 2>&1
+  fi
+  if [ "$NETWORK_CREATED" = "1" ]; then
+    log "teardown: removing network $NETWORK"
+    docker network rm "$NETWORK" >/dev/null 2>&1
   fi
   rm -rf "$WORK"
   exit "$rc"
@@ -77,9 +87,8 @@ command -v python3 >/dev/null || die "python3 not available"
 python3 -c "import aiohttp" 2>/dev/null \
   || die "aiohttp missing — pip install -r e2e/requirements.txt"
 
-# --network host shares this host's network namespace: Kodi's webserver binds
-# the JSON-RPC port here. Fail early (with a hint) if it is already taken —
-# this machine may run other services on 8080.
+# The webserver port is published on host loopback only. Fail early (with a
+# hint) if it is already taken — this machine may run other services on 8080.
 if ! python3 - "$KODI_PORT" <<'PY'
 import socket
 import sys
@@ -97,6 +106,17 @@ then
   die "TCP port $KODI_PORT is already in use on this host — set JELLYKODI_E2E_KODI_PORT to a free port (and JELLYKODI_E2E_KODI_URL to match if overridden)"
 fi
 
+# Never adopt (or delete) another run's container/network: both names are
+# fixed, so a collision means an earlier run is still alive.
+for cname in "$CONTAINER" "$FAKE_CONTAINER"; do
+  if docker ps -a --filter "name=^${cname}$" --format '{{.ID}}' | grep -q .; then
+    die "container name $cname is already in use — remove it or override the tier's container name"
+  fi
+done
+if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  die "docker network $NETWORK already exists — remove it or set JELLYKODI_E2E_NETWORK"
+fi
+
 # ---- build the tier image ------------------------------------------------
 # Slim build context: only what the Dockerfile COPYs. The repo root carries a
 # multi-GB cargo target/ that must never be shipped as a build context.
@@ -108,12 +128,17 @@ cp -a "$REPO_ROOT/repository.jellykodi" "$CTX/repository.jellykodi"
 cp "$REPO_ROOT/target/debug/jellykodi-rs" "$CTX/target/debug/jellykodi-rs"
 docker build -f "$REPO_ROOT/e2e/kodi_container/Dockerfile" -t "$IMAGE" "$CTX"
 
-# ---- start the fake Jellyfin on the host ---------------------------------
+# ---- dedicated bridge network (fake reachable only from it) --------------
+log "creating network $NETWORK"
+docker network create "$NETWORK" >/dev/null
+NETWORK_CREATED=1
+
+# ---- start the fake Jellyfin in its own container ------------------------
 # Started AFTER the image build so the sync gate below (held until drive.py has
 # observed the pre-swap empty library) can never expire during a slow first
-# build. The python snippet below (helper code lives in this file) hosts
-# e2e.fakejellyfin.app.start_fake(e2e.fixtures.library.build_library()) on an
-# event loop and patches the fake BEFORE start_fake so its routes bind:
+# build. The fake runs on the tier network (never a host interface): the Kodi
+# sidecar reaches it by container name, and fake_server.py patches the app
+# BEFORE start_fake so its routes bind:
 #   - video_stream serves a real playable video (pure-stdlib uncompressed AVI;
 #     the stock fake serves 7 junk bytes, which real Kodi cannot play) so
 #     Player.Open can report a playing video;
@@ -121,142 +146,35 @@ docker build -f "$REPO_ROOT/e2e/kodi_container/Dockerfile" -t "$IMAGE" "$CTX"
 #     drive.py deterministically observes the pre-swap empty library that real
 #     Kodi already holds open, then releases the first full sync and watches
 #     the staging swap land into that same open DB.
-log "starting fake Jellyfin on the host"
-python3 - "$REPO_ROOT" "$WORK/fake.url" "$GATE" <<'PY' &
-import asyncio
-import os
-import pathlib
-import struct
-import sys
-
-repo_root, url_file, gate_file = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, repo_root)
-
-from e2e.fakejellyfin import app as fapp  # noqa: E402
-from e2e.fixtures.library import build_library  # noqa: E402
-
-
-def build_avi(width=32, height=24, fps=25, seconds=120) -> bytes:
-    """Minimal uncompressed (BGR24) AVI — decode-verified with ffmpeg."""
-    row_padded = (width * 3 + 3) & ~3
-    frame_size = row_padded * height
-    nframes = fps * seconds
-
-    def chunk(fourcc: bytes, data: bytes) -> bytes:
-        if len(data) % 2:
-            data += b"\x00"
-        return fourcc + struct.pack("<I", len(data)) + data
-
-    def lst(fourcc: bytes, data: bytes) -> bytes:
-        return chunk(b"LIST", fourcc + data)
-
-    frames = bytearray()
-    for n in range(nframes):
-        base = (n * 3) & 0xFF
-        row = bytearray()
-        for x in range(width):
-            row += bytes(((base + x * 2) & 0xFF, (base + 128) & 0xFF, (x * 4) & 0xFF))
-        row += b"\x00" * (row_padded - len(row))
-        frames += chunk(b"00dc", bytes(row) * height)
-
-    avih = struct.pack(
-        "<10I",
-        1_000_000 // fps, frame_size * fps, 0, 0x10,
-        nframes, 0, 1, frame_size, width, height,
-    ) + b"\x00" * 16
-    strh = (
-        b"vidsDIB "
-        + struct.pack(
-            "<IHH8I4h",
-            0, 0, 0, 0, 1, fps, 0, nframes, frame_size, 0xFFFFFFFF, 0,
-            0, 0, width, height,
-        )
-    )
-    strf = struct.pack(
-        "<IiiHHIIiiII",
-        40, width, height, 1, 24, 0, frame_size, 0, 0, 0, 0,
-    )
-    hdrl = lst(
-        b"hdrl",
-        chunk(b"avih", avih) + lst(b"strl", chunk(b"strh", strh) + chunk(b"strf", strf)),
-    )
-    idx = bytearray()
-    offset = 4
-    for _ in range(nframes):
-        idx += struct.pack("<4sIII", b"00dc", 0x10, offset, frame_size)
-        offset += 8 + frame_size + (frame_size % 2)
-    movi = lst(b"movi", bytes(frames))
-    body = b"AVI " + hdrl + movi + chunk(b"idx1", bytes(idx))
-    return b"RIFF" + struct.pack("<I", len(body)) + body
-
-
-AVI = build_avi()
-
-
-async def playable_video_stream(request):
-    from aiohttp import web
-
-    return web.Response(body=AVI, content_type="video/x-msvideo")
-
-
-fapp.video_stream = playable_video_stream
-
-GATE_MAX_WAIT = 900.0  # safety cap: never hold a request forever
-
-
-async def wait_gate() -> None:
-    loop = asyncio.get_event_loop()
-    deadline = loop.time() + GATE_MAX_WAIT
-    while not os.path.exists(gate_file):
-        if loop.time() >= deadline:
-            return
-        await asyncio.sleep(0.1)
-
-
-def gated(orig):
-    async def handler(request):
-        await wait_gate()
-        return await orig(request)
-
-    return handler
-
-
-for _name in (
-    "user_items",
-    "user_items_latest",
-    "user_item_detail",
-    "user_items_resume",
-    "shows_next_up",
-    "show_episodes",
-    "persons",
-):
-    setattr(fapp, _name, gated(getattr(fapp, _name)))
-
-
-async def main() -> None:
-    fake = await fapp.start_fake(build_library())
-    pathlib.Path(url_file).write_text(fake.base_url + "\n", encoding="utf-8")
-    await asyncio.Event().wait()  # run until run.sh tears us down
-
-
-asyncio.run(main())
-PY
-FAKE_PID=$!
+log "starting fake Jellyfin container $FAKE_CONTAINER on $NETWORK"
+FAKE_ID=$(docker run -d \
+  --name "$FAKE_CONTAINER" \
+  --network "$NETWORK" \
+  -v "$REPO_ROOT:/e2e-repo:ro" \
+  -v "$WORK:/e2e-work" \
+  "$IMAGE" \
+  python3 /e2e-repo/e2e/kodi_container/fake_server.py \
+    --repo-root /e2e-repo \
+    --url-file /e2e-work/fake.url \
+    --gate /e2e-work/sync.gate \
+    --advertise-host "$FAKE_CONTAINER")
 
 log "waiting for the fake to report its base URL"
 for _ in $(seq 1 60); do
   [ -s "$WORK/fake.url" ] && break
-  kill -0 "$FAKE_PID" 2>/dev/null || die "fake Jellyfin died during startup"
+  docker inspect -f '{{.State.Running}}' "$FAKE_ID" 2>/dev/null | grep -q true \
+    || die "fake Jellyfin container died during startup"
   sleep 0.5
 done
 [ -s "$WORK/fake.url" ] || die "fake Jellyfin never reported a base URL"
 FAKE_URL="$(head -n 1 "$WORK/fake.url" | tr -d '[:space:]')"
-log "fake Jellyfin at $FAKE_URL (pid $FAKE_PID)"
+log "fake Jellyfin at $FAKE_URL (container $FAKE_CONTAINER)"
 
 # ---- guisettings override (JSON-RPC port knob) + sidecar config.json ------
 # Same content as the Dockerfile's baked guisettings.xml, with the JSON-RPC
 # port substituted (default 8080; JELLYKODI_E2E_KODI_PORT for hosts whose
-# 8080 is taken — --network host binds into this host's netns).
+# 8080 is taken). Auth stays off because the container is reachable only via
+# the dedicated bridge and the loopback-published webserver port.
 cat > "$WORK/guisettings.xml" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <settings version="2">
@@ -310,18 +228,18 @@ EOF
 # aborts without a pipewire daemon) against the /etc/asound.conf null device,
 # with stdout/stderr captured in-container; the container stays up after a
 # kodi exit (`sleep infinity`) so failure diagnostics can exec in.
-log "starting container $CONTAINER (xvfb-run kodi, --network host, port $KODI_PORT)"
-docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-docker run -d \
+log "starting container $CONTAINER (xvfb-run kodi, bridge $NETWORK, 127.0.0.1:$KODI_PORT published)"
+CONTAINER_ID=$(docker run -d \
   --name "$CONTAINER" \
-  --network host \
+  --network "$NETWORK" \
+  -p "127.0.0.1:${KODI_PORT}:${KODI_PORT}" \
   --shm-size 512m \
   -v "$WORK/config.json:/root/.kodi/userdata/addon_data/plugin.video.jellykodi/config.json:ro" \
   -v "$WORK/guisettings.xml:/root/.kodi/userdata/guisettings.xml" \
   "$IMAGE" \
   bash -c 'xvfb-run -a -s "-screen 0 1280x720x24" kodi --audio-backend=alsa \
     > /root/kodi-stdout.log 2>&1; echo "kodi exited rc=$?" >> /root/kodi-stdout.log; \
-    exec sleep infinity'
+    exec sleep infinity')
 
 # ---- bounded wait for JSONRPC.Version -----------------------------------
 log "waiting for Kodi JSON-RPC at $KODI_URL/jsonrpc (timeout ${BOOT_TIMEOUT}s)"

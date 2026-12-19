@@ -197,16 +197,24 @@ def test_continue_watching_merges_resume_and_in_progress(ipc):
 # --------------------------------- Step 3: prime / refresh / resync commands
 
 
-def test_prime_refresh_and_resync_commands(ipc):
+def test_prime_refresh_and_resync_commands(ipc, fake_admin):
     assert ipc("PRIME_WIDGETS", timeout=90) == {"ok": True}
     assert ipc("REFRESH_WIDGETS", timeout=90) == {"ok": True}
 
-    first = ipc("RESYNC")
-    assert first["queued"] is True
-    assert set(first) == {"queued", "already_running", "already_pending"}
+    # Hold the first RESYNC's worker inside a delayed library fetch, then wait
+    # for STATUS.syncing before sending the second request: the overlap is
+    # established by the daemon's own state, not by timing between sockets.
+    fake_admin.fault("/Users/u1/Items", delay_ms=3000)
+    try:
+        first = ipc("RESYNC")
+        assert first["queued"] is True
+        assert set(first) == {"queued", "already_running", "already_pending"}
 
-    second = ipc("RESYNC")
-    assert second["already_pending"] is True or second["already_running"] is True, second
+        _poll(lambda: ipc("STATUS")["syncing"] is True, timeout=10.0, interval=0.02)
+        second = ipc("RESYNC")
+        assert second["already_pending"] is True or second["already_running"] is True, second
+    finally:
+        fake_admin.clear_faults()
 
 
 # ------------------------------------ Step 4: fault-tolerant widget refresh

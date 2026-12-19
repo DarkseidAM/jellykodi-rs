@@ -11,13 +11,18 @@ use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
+fn initial_backoff(tuning: &crate::state::Tuning) -> std::time::Duration {
+    tuning.ws_reconnect_initial.min(tuning.ws_reconnect_max)
+}
+
 pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
     let tuning = state.tuning();
-    let mut backoff = tuning.ws_reconnect_initial;
+    let initial = initial_backoff(&tuning);
+    let mut backoff = initial;
     loop {
         match connect_and_serve(&client, &state).await {
             Ok(()) => {
-                backoff = tuning.ws_reconnect_initial;
+                backoff = initial;
             }
             Err(e) => {
                 warn!("jellyfin websocket error: {e}");
@@ -96,4 +101,27 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Tuning;
+    use std::time::Duration;
+
+    #[test]
+    fn initial_backoff_is_clamped_to_the_configured_maximum() {
+        let tuning = Tuning {
+            ws_reconnect_initial: Duration::from_millis(1000),
+            ws_reconnect_max: Duration::from_millis(200),
+            ..Tuning::default()
+        };
+        assert_eq!(initial_backoff(&tuning), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn default_initial_backoff_is_unchanged() {
+        let tuning = Tuning::default();
+        assert_eq!(initial_backoff(&tuning), Duration::from_millis(1000));
+    }
 }

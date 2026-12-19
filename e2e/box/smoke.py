@@ -19,10 +19,13 @@ Plus, CoreELEC, Kodi 24/7) this asserts *behavior*, never versions:
     * no NEW `[jellykodi]` ERROR lines in the Kodi log during the run
 
   --full / E2E_BOX_FULL=1 (MUTATES PLAYBACK ON THE USER'S TV — opt-in):
+    * requires an idle device (nothing already playing), so the test owns the
+      session it starts
     * one `mode=play` of an item discovered from the box's own library plays
-      (Player.GetProperties), then Player.Stop
-    * the daemon confirms a Sessions/Playing/Stopped report reached Jellyfin
-      (`reporting_stopped confirmed` in the on-box daemon.log)
+      (Player.GetProperties), the playing file is correlated to that item, then
+      only that player is stopped
+    * the daemon confirms a Sessions/Playing/Stopped report for that same item
+      reached Jellyfin (`reporting_stopped confirmed for <item>` in daemon.log)
 
 The play/stop leg is gated behind --full (or E2E_BOX_FULL=1) so the read-only
 subset can run alone (e.g. pre-deploy dry-runs).
@@ -53,6 +56,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ADDON_DATA = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi"
@@ -206,6 +210,8 @@ def main() -> int:
     ap.add_argument("--jsonrpc-url", default=os.environ.get("KODI_RPC_URL", ""))
     ap.add_argument("--widget-budget", type=float,
                     default=float(os.environ.get("E2E_BOX_WIDGET_BUDGET_SECS", "10")))
+    ap.add_argument("--status-timeout", type=float, default=30.0,
+                    help="bounded retry window for the on-box STATUS reply at startup")
     ap.add_argument("--play-timeout", type=float, default=30.0)
     ap.add_argument("--stop-timeout", type=float, default=60.0)
     args = ap.parse_args()
@@ -279,28 +285,51 @@ def main() -> int:
     status = None
     mech = None
     probe = box.ssh("for c in python3 socat nc; do command -v $c >/dev/null 2>&1 && echo $c; done || true")
-    for candidate in [m for m in ("python3", "socat", "nc") if m in probe.split()]:
-        try:
-            got = box.ipc(candidate, "STATUS")
-            if isinstance(got, dict) and "online" in got:
-                status, mech = got, candidate
-                break
-            mech_note = f"{candidate}: non-STATUS reply"
-        except Exception as exc:  # noqa: BLE001 - try the next mechanism
-            mech_note = f"{candidate}: {exc}"
-    if status is None:
-        reason = ("no on-box tool can talk to the Unix socket " +
-                  (f"({mech_note})" if mech_note else "(python3/socat/nc -U all absent)") +
-                  " — falling back to daemon-aliveness (pgrep + daemon.log tail)")
+    available = [m for m in ("python3", "socat", "nc") if m in probe.split()]
+    if available:
+        # A tool exists, so a broken socket must fail the smoke (a PID and a
+        # historical log line do not establish working IPC or widgets). Give
+        # the daemon a bounded startup retry, then record real failures.
+        deadline = time.monotonic() + args.status_timeout
+        while status is None and time.monotonic() < deadline:
+            for candidate in available:
+                try:
+                    got = box.ipc(candidate, "STATUS")
+                    if isinstance(got, dict) and "online" in got:
+                        status, mech = got, candidate
+                        break
+                    mech_note = f"{candidate}: non-STATUS reply"
+                except Exception as exc:  # noqa: BLE001 - try the next mechanism
+                    mech_note = f"{candidate}: {exc}"
+            if status is None:
+                time.sleep(1.0)
+        if status is None:
+            detail = (f"STATUS unavailable via {', '.join(available)} within "
+                      f"{args.status_timeout:.0f}s ({mech_note})")
+            for name in ("ipc.status_online", "ipc.status_delta_fresh",
+                         "ipc.status_no_error", "ipc.needs_restart_false",
+                         "widget.continue_watching"):
+                check(name, False, detail)
+    else:
+        # Explicitly supported no-tool case (a box without python3/socat/nc):
+        # read-only diagnostics may skip the IPC assertions and fall back to
+        # daemon-aliveness evidence, but the full release smoke requires them.
+        reason = ("no on-box tool can talk to the Unix socket "
+                  "(python3/socat/nc -U all absent)")
         for name in ("ipc.status_online", "ipc.status_delta_fresh",
-                     "ipc.status_no_error", "ipc.needs_restart_false"):
-            check(name, False, skip=reason)
+                     "ipc.status_no_error", "ipc.needs_restart_false",
+                     "widget.continue_watching"):
+            if full:
+                check(name, False, reason + " — required for the full smoke")
+            else:
+                check(name, False, skip=reason + " — falling back to "
+                                       "daemon-aliveness (pgrep + daemon.log tail)")
         try:
             tail = box.ssh(f"tail -n 5 '{DAEMON_LOG}' 2>/dev/null || true")
             check("fallback.daemon_log_readable", bool(tail), "daemon.log tail ok")
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             check("fallback.daemon_log_readable", False, str(exc))
-    else:
+    if status is not None:
         check("ipc.status_online", status.get("online") is True,
               f"mech={mech} online={status.get('online')!r}")
         # Ruling (task 15 fix): the brief's non-null `last_full_sync` assertion
@@ -342,17 +371,29 @@ def main() -> int:
             count = (res.get("limits") or {}).get("total")
             if count is None:
                 count = len(res.get("movies") or [])
-            baseline_file = box.ssh(
-                f"ls -1 {BACKUP_DIR}/jellykodi-e2e-*.baseline 2>/dev/null | sort | tail -n1 || true"
-            ).strip()
-            if not baseline_file:
-                check("library.movies_vs_baseline", False,
-                      skip=f"no {BACKUP_DIR}/jellykodi-e2e-*.baseline on the box (deploy.sh has not run); "
-                           f"current count={count}")
+            deploy_id = os.environ.get("E2E_DEPLOY_ID", "")
+            if deploy_id and not re.fullmatch(r"[A-Za-z0-9._-]+", deploy_id):
+                check("library.movies_vs_baseline", False, "invalid E2E_DEPLOY_ID")
             else:
-                baseline = int(box.ssh(f"cat '{baseline_file}'").strip())
-                check("library.movies_vs_baseline", count >= baseline,
-                      f"count={count} baseline={baseline} ({os.path.basename(baseline_file)})")
+                if deploy_id:
+                    # Bind the baseline to this deployment, so an overlapping
+                    # run's baseline cannot certify this one.
+                    candidate = f"{BACKUP_DIR}/jellykodi-e2e-{deploy_id}.baseline"
+                    baseline_file = box.ssh(
+                        f"test -f '{candidate}' && echo '{candidate}' || true"
+                    ).strip()
+                else:
+                    baseline_file = box.ssh(
+                        f"ls -1 {BACKUP_DIR}/jellykodi-e2e-*.baseline 2>/dev/null | sort | tail -n1 || true"
+                    ).strip()
+                if not baseline_file:
+                    check("library.movies_vs_baseline", False,
+                          skip=f"no matching {BACKUP_DIR}/jellykodi-e2e-*.baseline on the box "
+                               f"(E2E_DEPLOY_ID={deploy_id or 'unset'}); current count={count}")
+                else:
+                    baseline = int(box.ssh(f"cat '{baseline_file}'").strip())
+                    check("library.movies_vs_baseline", count >= baseline,
+                          f"count={count} baseline={baseline} ({os.path.basename(baseline_file)})")
         except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
             check("library.movies_vs_baseline", False, str(exc))
 
@@ -360,7 +401,21 @@ def main() -> int:
     if full:
         daemon_log_off = log_size(box, DAEMON_LOG)
         playerid = None
+        opened = False
+        target_item_id = ""
+        active_before = []
         try:
+            # The play/stop leg owns the device for its duration: if anything
+            # is already playing, its state can be mistaken for ours and the
+            # cleanup below must not stop it.
+            active_before = rpc.call("Player.GetActivePlayers") or []
+            check("play.device_idle", not active_before,
+                  f"{len(active_before)} active player(s) before the test")
+            if active_before:
+                raise RuntimeError(
+                    "device is already playing; the smoke test only owns playback it starts"
+                )
+
             # resume/playcount are queried with the same call so an unplayed
             # (zero-resume) item can be preferred: an in-progress item opens
             # the shim's modal RESUME prompt on the live TV and the player
@@ -385,10 +440,14 @@ def main() -> int:
                 # makes default.py's resolve_play start at 0 and skip its modal
                 # RESUME prompt.
                 play_file = target["file"]
+                target_item_id = (
+                    urllib.parse.parse_qs(urllib.parse.urlsplit(play_file).query).get("id")
+                    or [""]
+                )[0]
                 if "resume=" not in play_file:
                     play_file += "&resume=false" if "?" in play_file else "?resume=false"
-                opened = rpc.call("Player.Open", {"item": {"file": play_file}})
-                check("play.Player.Open", opened == "OK", f"result={opened!r}")
+                opened = rpc.call("Player.Open", {"item": {"file": play_file}}) == "OK"
+                check("play.Player.Open", opened, f"result={'OK' if opened else 'not OK'}")
 
                 def active_video_player():
                     nonlocal playerid
@@ -410,39 +469,45 @@ def main() -> int:
                 check("play.GetProperties.playing",
                       props.get("type") == "video" and props.get("speed") == 1,
                       f"type={props.get('type')!r} speed={props.get('speed')!r}")
+
+                # Correlate the playing file with the item this test opened:
+                # any other video started by a viewer must not certify it.
+                item = (rpc.call("Player.GetItem",
+                                 {"playerid": playerid, "properties": ["file"]})
+                        or {}).get("item") or {}
+                played_file = item.get("file") or ""
+                correlated = bool(target_item_id) and target_item_id in played_file
+                check("play.opened_item_playing", correlated,
+                      "playing file references the opened item" if correlated
+                      else "playing file does not reference the opened item")
         except (RuntimeError, TimeoutError, OSError, urllib.error.URLError) as exc:
             check("play.round_trip", False, str(exc))
         finally:
-            # Re-query active players and stop every one found before falling
-            # back: player discovery can stall while playback is already
-            # running, so the remembered playerid (or the blind -1 fallback)
-            # alone may leave the TV playing.
-            try:
-                active = rpc.call("Player.GetActivePlayers") or []
-            except Exception:  # noqa: BLE001 - best effort; assertions decide
-                active = []
-            for p in active:
+            # Stop only the playback this test started: the device was idle
+            # before Player.Open, so the remembered player (or the blind -1
+            # fallback if discovery stalled) is ours.
+            if opened:
                 try:
-                    rpc.call("Player.Stop", {"playerid": p.get("playerid")})
+                    rpc.call("Player.Stop",
+                             {"playerid": playerid if playerid is not None else -1})
                 except Exception:  # noqa: BLE001 - best effort; assertions decide
-                    pass
-            if not active:
-                try:
-                    rpc.call("Player.Stop", {"playerid": playerid if playerid is not None else -1})
-                except Exception:  # noqa: BLE001 - best effort; assertion below decides
                     pass
 
         # Sessions/Playing/Stopped reaching Jellyfin is observable as the
-        # daemon's `reporting_stopped confirmed ...` line (src/ipc.rs ->
-        # reporting_stopped -> 204 from the server).
+        # daemon's `reporting_stopped confirmed for <item> ...` line
+        # (src/ipc.rs -> reporting_stopped -> 204 from the server). Match the
+        # opened item so an unrelated stop cannot certify the round trip.
         try:
-            def stop_reported():
-                return "reporting_stopped confirmed" in log_new_bytes(box, DAEMON_LOG, daemon_log_off)
+            needle = f"reporting_stopped confirmed for {target_item_id} "
 
-            wait_until("Sessions/Playing/Stopped report confirmed", args.stop_timeout,
-                       stop_reported, interval=2.0)
+            def stop_reported():
+                return bool(target_item_id) and needle in log_new_bytes(
+                    box, DAEMON_LOG, daemon_log_off)
+
+            wait_until("Sessions/Playing/Stopped report confirmed for the opened item",
+                       args.stop_timeout, stop_reported, interval=2.0)
             check("play.stop_reported_to_jellyfin", True,
-                  "daemon.log gained 'reporting_stopped confirmed'")
+                  "daemon.log confirmed the opened item's stop report")
         except (TimeoutError, RuntimeError) as exc:
             check("play.stop_reported_to_jellyfin", False, str(exc))
 

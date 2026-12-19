@@ -3,20 +3,28 @@
 #
 # Runs from the CI runner (or a dev machine) against the user's live media box
 # over SSH. Sequence (all remote work is non-interactive):
-#   1. Backup: tar the addon dir to /storage/backup/jellykodi-e2e-<ts>.tar,
-#      copy MyVideos150.db (+ -wal) alongside it, and record the pre-deploy
-#      VideoLibrary.GetMovies count to jellykodi-e2e-<ts>.baseline.
-#   2. Stop Kodi and `killall -9 jellykodi-rs` (required — the running binary
-#      is held open and scp would fail with "Text file busy").
+#   1. Record the pre-deploy movie count over JSON-RPC (Kodi must be running).
+#   2. Stop Kodi and `killall -9 jellykodi-rs`, then take a QUIESCENT backup
+#      group under /storage/backup/jellykodi-e2e-<deploy-id>/: the addon dir as
+#      a tar, MyVideos150.db (+ -wal), the daemon's jellykodi_map.db (+
+#      sidecars) and the baseline count. The group is assembled under temporary
+#      names and published with a `.complete` marker only after every copy
+#      succeeds, plus a `.deploying` marker recording the mutation phase.
 #   3. scp the new binary + the four .py files + addon.xml.
 #   4. chmod +x the binary and `systemctl start kodi`.
 #
-# Any failure aborts (set -e) before or during the copy; the backup is always
-# taken first, so e2e/box/rollback.sh can restore the box from it.
+# Failure safety: once the backup group is published this script has an EXIT
+# trap that invokes rollback.sh with the SAME deploy id. CI does the same on
+# job failure, so scp/start failures can never leave the box half-deployed.
+#
+# A backup id is mandatory for automatic recovery: rollback.sh restores only
+# the group recorded by this run, never a "newest" historical backup.
 #
 # Inputs (env; never hardcode box addresses in this public repo):
 #   BOX_SSH_HOST        Tailscale address of the CoreELEC box (REQUIRED)
 #   BOX_SSH_USER        SSH user (default: root)
+#   E2E_DEPLOY_ID       unique id for this deployment's backup group
+#                       (default: UTC timestamp; CI passes the run id)
 #   BINARY              path to the built aarch64 binary
 #                       (default: <repo>/target/release/jellykodi-rs; $1 also works)
 #   ADDON_SRC           dir with the addon sources
@@ -48,16 +56,35 @@ KODI_RPC_URL=${KODI_RPC_URL:-http://$BOX_SSH_HOST:$KODI_RPC_PORT}
 KODI_RPC_USER=${KODI_RPC_USER:-}
 KODI_RPC_PASS=${KODI_RPC_PASS:-}
 
+DEPLOY_ID=${E2E_DEPLOY_ID:-$(date -u +%Y%m%d%H%M%S)}
+case "$DEPLOY_ID" in
+  *[!A-Za-z0-9._-]*) die "E2E_DEPLOY_ID may only contain [A-Za-z0-9._-]: '$DEPLOY_ID'" ;;
+esac
+
 # ---- fixed on-box layout (see the project ops docs) ---------------------
 ADDON_DIR=/storage/.kodi/addons/plugin.video.jellykodi
+ADDON_DATA_DIR=/storage/.kodi/userdata/addon_data/plugin.video.jellykodi
+MAP_DB=$ADDON_DATA_DIR/jellykodi_map.db
 DB_DIR=/storage/.kodi/userdata/Database
 BACKUP_DIR=/storage/backup
-BACKUP_TS=$(date -u +%Y%m%d%H%M%S)
-BACKUP_BASE=jellykodi-e2e-$BACKUP_TS
+BACKUP_BASE=jellykodi-e2e-$DEPLOY_ID
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
 ssh_box() { ssh "${SSH_OPTS[@]}" "$BOX_SSH_USER@$BOX_SSH_HOST" "$@"; }
 scp_box() { scp "${SSH_OPTS[@]}" "$@"; }
+
+ROLLBACK_ON_FAILURE=0
+cleanup_on_error() {
+  local rc=$?
+  trap - EXIT
+  if [ "$rc" -ne 0 ] && [ "$ROLLBACK_ON_FAILURE" = "1" ]; then
+    log "deployment failed after the box was mutated — restoring $BACKUP_BASE"
+    E2E_DEPLOY_ID="$DEPLOY_ID" bash "$SCRIPT_DIR/rollback.sh" \
+      || log "automatic rollback FAILED — the box needs manual attention"
+  fi
+  exit "$rc"
+}
+trap cleanup_on_error EXIT
 
 # ---- preflight ----------------------------------------------------------
 command -v python3 >/dev/null 2>&1 || die "python3 is required on the runner (baseline + smoke use it)"
@@ -87,7 +114,7 @@ fi
 log "preflight: ssh key auth to $BOX_SSH_USER@$BOX_SSH_HOST"
 ssh_box 'echo ok' >/dev/null || die "ssh preflight failed — check BOX_SSH_HOST and key auth"
 
-# ---- step 1a: pre-deploy movie count (JSON-RPC, from the runner) --------
+# ---- step 1: pre-deploy movie count (JSON-RPC, from the runner) --------
 log "recording pre-deploy VideoLibrary.GetMovies count from $KODI_RPC_URL/jsonrpc"
 BASELINE_COUNT=$(KODI_RPC_USER="$KODI_RPC_USER" KODI_RPC_PASS="$KODI_RPC_PASS" \
   python3 - "$KODI_RPC_URL" <<'PY'
@@ -121,37 +148,49 @@ PY
 [[ "$BASELINE_COUNT" =~ ^[0-9]+$ ]] || die "unexpected baseline count: '$BASELINE_COUNT'"
 log "pre-deploy movie count: $BASELINE_COUNT"
 
-# ---- step 1b: backup addon dir + DB copies + baseline marker -----------
-log "backing up to $BACKUP_DIR/$BACKUP_BASE.{tar,db,db-wal,baseline}"
-ssh_box "E2E_TS='$BACKUP_TS' E2E_BASELINE='$BASELINE_COUNT' bash -s" <<REMOTE
+# ---- step 2: quiesce both writers, then take a consistent backup -------
+# The tar and every SQLite file are copied with Kodi stopped and the daemon
+# dead, so the DB, its WAL and the daemon's mapping DB all describe the same
+# instant. The group is assembled under a temporary prefix and published with
+# a completion marker only after all copies succeed; rollback refuses a group
+# without that marker.
+log "stopping kodi + jellykodi-rs and taking a quiescent backup group $BACKUP_BASE"
+ssh_box "E2E_DEPLOY_ID='$DEPLOY_ID' E2E_BASELINE='$BASELINE_COUNT' bash -s" <<REMOTE
 set -euo pipefail
-TS="\$E2E_TS"
-BASE="\$E2E_BASELINE"
+BASE="jellykodi-e2e-\$E2E_DEPLOY_ID"
+BASE_COUNT="\$E2E_BASELINE"
 ADDON_DIR=$ADDON_DIR
+MAP_DB=$MAP_DB
 DB_DIR=$DB_DIR
 BACKUP_DIR=$BACKUP_DIR
+PARTIAL="\$BACKUP_DIR/.\$BASE.partial"
 
 [ -d "\$ADDON_DIR" ] || { echo "addon dir missing on box: \$ADDON_DIR" >&2; exit 1; }
 [ -f "\$DB_DIR/MyVideos150.db" ] || { echo "Kodi DB missing on box: \$DB_DIR/MyVideos150.db" >&2; exit 1; }
 mkdir -p "\$BACKUP_DIR"
+rm -rf "\$PARTIAL"
+mkdir -p "\$PARTIAL"
 
-tar -cf "\$BACKUP_DIR/jellykodi-e2e-\$TS.tar" -C /storage/.kodi/addons plugin.video.jellykodi
-cp "\$DB_DIR/MyVideos150.db" "\$BACKUP_DIR/jellykodi-e2e-\$TS.db"
-if [ -f "\$DB_DIR/MyVideos150.db-wal" ]; then
-  cp "\$DB_DIR/MyVideos150.db-wal" "\$BACKUP_DIR/jellykodi-e2e-\$TS.db-wal"
+MUTATION_STARTED=0
+restart_on_error() {
+  rc=\$?
+  if [ "\$rc" -ne 0 ] && [ "\$MUTATION_STARTED" = "1" ]; then
+    echo "backup failed after Kodi stopped — restarting it" >&2
+    systemctl start kodi || true
+  fi
+  exit "\$rc"
+}
+trap restart_on_error EXIT
+
+# The mutation phase starts here: record it BEFORE stopping Kodi, so a lost
+# SSH session can never leave a stopped box that rollback refuses to touch.
+printf 'deploying\n' > "\$BACKUP_DIR/\$BASE.deploying"
+
+# stop both writers; "already inactive" is fine, "still active" is not
+MUTATION_STARTED=1
+if systemctl is-active --quiet kodi; then
+  systemctl stop kodi
 fi
-printf '%s\n' "\$BASE" > "\$BACKUP_DIR/jellykodi-e2e-\$TS.baseline"
-echo "backup written:"
-ls -l "\$BACKUP_DIR/jellykodi-e2e-\$TS"* || true
-REMOTE
-
-# ---- step 2: stop Kodi, kill the sidecar -------------------------------
-# killall -9 is required: the running binary is held open by jellykodi-rs and
-# scp would otherwise fail with "Text file busy". "no process" is fine.
-log "stopping kodi and killing jellykodi-rs"
-ssh_box 'bash -s' <<'REMOTE'
-set -euo pipefail
-systemctl stop kodi
 if systemctl is-active --quiet kodi; then
   echo "kodi still active after systemctl stop" >&2
   exit 1
@@ -162,7 +201,45 @@ if pgrep -f '[j]ellykodi-rs' >/dev/null 2>&1; then
   echo "jellykodi-rs survived killall -9" >&2
   exit 1
 fi
+
+# quiescent copies into the temporary group
+tar -cf "\$PARTIAL/addon.tar" -C /storage/.kodi/addons plugin.video.jellykodi
+cp "\$DB_DIR/MyVideos150.db" "\$PARTIAL/MyVideos150.db"
+if [ -f "\$DB_DIR/MyVideos150.db-wal" ]; then
+  cp "\$DB_DIR/MyVideos150.db-wal" "\$PARTIAL/MyVideos150.db-wal"
+fi
+if [ -f "\$MAP_DB" ]; then
+  cp "\$MAP_DB" "\$PARTIAL/jellykodi_map.db"
+  if [ -f "\$MAP_DB-wal" ]; then cp "\$MAP_DB-wal" "\$PARTIAL/jellykodi_map.db-wal"; fi
+  if [ -f "\$MAP_DB-shm" ]; then cp "\$MAP_DB-shm" "\$PARTIAL/jellykodi_map.db-shm"; fi
+fi
+printf '%s\n' "\$BASE_COUNT" > "\$PARTIAL/baseline"
+
+# publish: final names first, the completion marker LAST
+mv "\$PARTIAL/addon.tar" "\$BACKUP_DIR/\$BASE.tar"
+mv "\$PARTIAL/MyVideos150.db" "\$BACKUP_DIR/\$BASE.db"
+if [ -f "\$PARTIAL/MyVideos150.db-wal" ]; then
+  mv "\$PARTIAL/MyVideos150.db-wal" "\$BACKUP_DIR/\$BASE.db-wal"
+fi
+if [ -f "\$PARTIAL/jellykodi_map.db" ]; then
+  mv "\$PARTIAL/jellykodi_map.db" "\$BACKUP_DIR/\$BASE.map.db"
+  if [ -f "\$PARTIAL/jellykodi_map.db-wal" ]; then
+    mv "\$PARTIAL/jellykodi_map.db-wal" "\$BACKUP_DIR/\$BASE.map.db-wal"
+  fi
+  if [ -f "\$PARTIAL/jellykodi_map.db-shm" ]; then
+    mv "\$PARTIAL/jellykodi_map.db-shm" "\$BACKUP_DIR/\$BASE.map.db-shm"
+  fi
+fi
+mv "\$PARTIAL/baseline" "\$BACKUP_DIR/\$BASE.baseline"
+rm -rf "\$PARTIAL"
+printf 'complete\n' > "\$BACKUP_DIR/\$BASE.complete"
+echo "backup published:"
+ls -l "\$BACKUP_DIR/\$BASE"* || true
 REMOTE
+
+# The group is complete and the box is quiesced: from here on any failure
+# restores this run's backup instead of leaving the box half-deployed.
+ROLLBACK_ON_FAILURE=1
 
 # ---- step 3: copy the new build ---------------------------------------
 log "copying binary + addon files"
@@ -186,4 +263,6 @@ for _ in $(seq 1 30); do
 done
 ssh_box 'systemctl is-active --quiet kodi' || die "kodi did not become active within 30s"
 
-log "deployed $BINARY to $BOX_SSH_USER@$BOX_SSH_HOST:$ADDON_DIR (backup id: $BACKUP_BASE, baseline: $BASELINE_COUNT movies)"
+ROLLBACK_ON_FAILURE=0
+log "deployed $BINARY to $BOX_SSH_USER@$BOX_SSH_HOST:$ADDON_DIR (backup id: $DEPLOY_ID, baseline: $BASELINE_COUNT movies)"
+log "rollback for this deployment: E2E_DEPLOY_ID=$DEPLOY_ID bash e2e/box/rollback.sh"
