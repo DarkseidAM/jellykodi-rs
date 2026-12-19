@@ -78,15 +78,16 @@ acquire_box_lock() {
   # reaches its successful no-op).
   ssh_box "mkdir -p '$BACKUP_DIR'" || die "could not create $BACKUP_DIR on the box"
   got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
-      if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
-        if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
+      if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
+        if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
           echo acquired
         else
-          echo claim-held
+          rm -rf '$BOX_LOCK_DIR'
+          echo owner-write-failed
         fi
       else
         rm -rf '$BOX_LOCK_DIR'
-        echo owner-write-failed
+        echo claim-failed
       fi
     else
       owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)
@@ -116,6 +117,9 @@ acquire_box_lock() {
       ;;
     owner-write-failed)
       die "could not record the box lock owner — lock not acquired"
+      ;;
+    claim-failed)
+      die "could not create the rollback claim — lock not acquired"
       ;;
     *)
       die "another deployment/rollback holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"

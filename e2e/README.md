@@ -213,7 +213,8 @@ nonempty `E2E_DEPLOY_ID` and `E2E_DEPLOY_TOKEN` **and** export
 `E2E_HOLD_LOCK_FOR_SMOKE=1` before both commands (deploy's generated defaults
 stay inside its own process), or use `scripts/e2e.sh box`, which exports all
 three. If a run is killed and leaves the lock behind, remove that directory
-after confirming no deployment is active.
+only after confirming that no deploy, smoke or rollback is still active (a
+rollback can take over a killed run's lock).
 
 ## Shim fixes that landed with the harness
 
