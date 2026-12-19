@@ -7,14 +7,18 @@ synthetic fixture set.
 Query contracts the sidecar relies on:
 
 * ``Fields=`` never changes the response shape — always the full item.
-* ``TotalRecordCount`` is included only when ``EnableTotalRecordCount=true``.
+* Query envelopes always carry ``Items`` + ``StartIndex`` + ``TotalRecordCount``
+  (Jellyfin 12 serializes both regardless of ``EnableTotalRecordCount``).
 * ``Person,Studio,Genre,LiveTvChannel`` never appear in ``/Users/{uid}/Items``
   results (mirroring the sidecar's ``ExcludeItemTypes`` request).
-* KodiSyncQueue deltas are consume-once: the first ``kodisync_items`` call after
-  a mutation returns the pending delta; later calls return empty until the next
-  mutation.  ``last_update`` is accepted for interface compatibility but is not
-  used for filtering — the sidecar's watermark is its own wall clock while the
-  fake stamps a logical clock, so timestamp gating would silently drop deltas.
+* KodiSyncQueue deltas are consume-once and use the plugin's modern grouped
+  form (``ItemsAdded`` / ``ItemsUpdated`` / ``UserDataChanged`` /
+  ``ItemsRemoved`` — the real server's shape): the first ``kodisync_items``
+  call after a mutation returns the pending delta; later calls return empty
+  groups until the next mutation.  ``last_update`` is accepted for interface
+  compatibility but is not used for filtering — the sidecar's watermark is its
+  own wall clock while the fake stamps a logical clock, so timestamp gating
+  would silently drop deltas.
 """
 
 from __future__ import annotations
@@ -83,6 +87,15 @@ def sort_items(items: list[dict], sort_by: str | None, sort_order: str | None) -
     return sorted(items, key=key, reverse=reverse)
 
 
+def _played_percentage(item: dict) -> int:
+    """Watched percentage for the JF 12 UserData DTO (synthetic math)."""
+    runtime = int(item.get("RunTimeTicks") or 0)
+    position = int((item.get("UserData") or {}).get("PlaybackPositionTicks") or 0)
+    if runtime <= 0:
+        return 0
+    return min(100, round(100 * position / runtime))
+
+
 class Library:
     """Stateful in-memory item store with Jellyfin-ish query semantics."""
 
@@ -111,6 +124,7 @@ class Library:
                     "IsFavorite": False,
                 },
             )
+            self._stamp_userdata(stored)
             stored["DateModified"] = self._advance()
             self._items[stored["Id"]] = stored
 
@@ -214,7 +228,8 @@ class Library:
         ordered = self._series_order(episodes)
         adjacent_to = (q.get("AdjacentTo") or "").strip()
         if adjacent_to:
-            return {"Items": [copy.deepcopy(i) for i in self._adjacent_window(ordered, adjacent_to)]}
+            window = [copy.deepcopy(i) for i in self._adjacent_window(ordered, adjacent_to)]
+            return {"Items": window, "StartIndex": 0, "TotalRecordCount": len(window)}
         return self._page(ordered, q)
 
     def media_segments(self, item_id: str) -> list[dict]:
@@ -267,6 +282,8 @@ class Library:
             if not isinstance(source, dict) or not source.get("Id"):
                 raise ValueError("add_item requires an item dict with an Id")
             stored = copy.deepcopy(source)
+            stored.setdefault("UserData", {})
+            self._stamp_userdata(stored)
             stored["DateModified"] = self._advance()
             self._items[stored["Id"]] = stored
             self._pending_removed.pop(stored["Id"], None)
@@ -298,15 +315,47 @@ class Library:
         raise ValueError(f"unknown mutation op: {op!r}")
 
     def kodisync_items(self, last_update: str) -> dict:
-        """Consume-once KodiSyncQueue delta (``last_update`` is not filtered on)."""
-        items = list(self._pending.values())
+        """Consume-once KodiSyncQueue delta in the plugin's modern grouped form.
+
+        ``ItemsAdded``/``ItemsUpdated`` carry item id strings,
+        ``UserDataChanged`` carries one user-data object per item (the real
+        server's field set), ``ItemsRemoved`` carries deleted id strings.
+        ``last_update`` is not filtered on (see the module docstring).
+        """
+        pending = list(self._pending.values())
         removed = list(self._pending_removed.keys())
         self._pending.clear()
         self._pending_removed.clear()
+        added = [e["ItemId"] for e in pending if e["Type"] == "Added"]
+        updated = [e["ItemId"] for e in pending if e["Type"] == "Updated"]
+        user_data_changed = [
+            self._userdata_delta(e["ItemId"])
+            for e in pending
+            if e["Type"] == "UserDataChanged"
+        ]
         return {
-            "Items": items,
+            "ItemsAdded": added,
+            "ItemsUpdated": updated,
+            "UserDataChanged": user_data_changed,
             "ItemsRemoved": removed,
-            "LastUpdateDT": _iso(_BASE_TS + _dt.timedelta(seconds=self._tick)),
+        }
+
+    def _userdata_delta(self, item_id: str) -> dict:
+        """One modern ``UserDataChanged`` entry (synthetic values, real shape)."""
+        item = self._items.get(item_id) or {}
+        data = item.get("UserData") or {}
+        return {
+            "ItemId": item_id,
+            "Key": data.get("Key") or f"jf-ud-{item_id}",
+            "LastPlayedDate": data.get("LastPlayedDate"),
+            "PlayCount": int(data.get("PlayCount") or 0),
+            "PlaybackPositionTicks": int(data.get("PlaybackPositionTicks") or 0),
+            "Played": bool(data.get("Played")),
+            "IsFavorite": bool(data.get("IsFavorite")),
+            "PlayedPercentage": data.get("PlayedPercentage")
+            if data.get("PlayedPercentage") is not None
+            else _played_percentage(item),
+            "UnplayedItemCount": int(data.get("UnplayedItemCount") or 0),
         }
 
     # ------------------------------------------------------------- internals
@@ -320,6 +369,15 @@ class Library:
         if item is None:
             raise ValueError(f"unknown item id: {item_id!r}")
         return item
+
+    def _stamp_userdata(self, item: dict) -> None:
+        """Fill the UserData fields JF 12 always serializes (synthetic values)."""
+        data = item.setdefault("UserData", {})
+        item_id = item["Id"]
+        data.setdefault("ItemId", item_id)
+        data.setdefault("Key", f"jf-ud-{item_id}")
+        data.setdefault("PlayedPercentage", _played_percentage(item))
+        data.setdefault("UnplayedItemCount", 0)
 
     def _stamp(self, item: dict, change: str) -> dict:
         item["DateModified"] = self._advance()
@@ -471,7 +529,11 @@ class Library:
         limit = _int(q.get("Limit"), None)
         stop = start + limit if limit is not None and limit > 0 else None
         page = items[start:stop]
-        out: dict = {"Items": [copy.deepcopy(i) for i in page]}
-        if _truthy(q.get("EnableTotalRecordCount")):
-            out["TotalRecordCount"] = total
-        return out
+        # JF 12 serializes StartIndex + TotalRecordCount on every query
+        # envelope regardless of EnableTotalRecordCount (verified against the
+        # real server in the parity capture).
+        return {
+            "Items": [copy.deepcopy(i) for i in page],
+            "StartIndex": start,
+            "TotalRecordCount": total,
+        }

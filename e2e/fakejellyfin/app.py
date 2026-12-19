@@ -286,7 +286,16 @@ async def _json_body(request: web.Request):
 
 
 async def system_info(request: web.Request) -> web.Response:
-    return web.json_response({"Version": "12.4.0", "Id": "jf-server"})
+    # The full JF 12 /System/Info/Public field set (all values synthetic).
+    return web.json_response({
+        "Version": "12.4.0",
+        "Id": "jf-server",
+        "ServerName": "jf-fake-server",
+        "LocalAddress": "http://jf-fake.invalid",
+        "ProductName": "Jellyfin Fake Server",
+        "OperatingSystem": "Jellyfin Fake OS",
+        "StartupWizardCompleted": True,
+    })
 
 
 async def user_items(request: web.Request) -> web.Response:
@@ -320,7 +329,9 @@ async def show_episodes(request: web.Request) -> web.Response:
 
 async def media_segments(request: web.Request) -> web.Response:
     segments = _fake(request).library.media_segments(request.match_info["id"])
-    return web.json_response({"Items": segments})
+    return web.json_response({
+        "Items": segments, "StartIndex": 0, "TotalRecordCount": len(segments),
+    })
 
 
 async def mark_played(request: web.Request) -> web.Response:
@@ -384,36 +395,111 @@ def _transcode_source(item: dict, direct_sources: list[dict], play_session_id: s
         "SupportsDirectPlay": False,
         "SupportsDirectStream": False,
         "SupportsTranscoding": True,
+        "SupportsProbing": True,
         "DirectStreamUrl": None,
         "TranscodingUrl": (
             f"/Videos/{item_id}/master.m3u8?MediaSourceId={source_id}"
             f"&PlaySessionId={play_session_id}&VideoCodec=h264&AudioCodec=aac"
         ),
+        "TranscodingSubProtocol": "hls",
         "MediaStreams": [
             {
                 "Type": "Video",
                 "Index": 0,
                 "Codec": "h264",
+                "CodecTag": "jf-h264-tag",
                 "Width": width,
                 "Height": height,
                 "AspectRatio": "16:9",
                 "VideoRangeType": "SDR",
+                "VideoRange": "SDR",
+                "Profile": "main",
+                "BitRate": 4_000_000,
+                "Score": 0,
+                "Title": f"jf video 0",
+                "DisplayTitle": f"{height}p H264",
+                "Language": "eng",
+                "IsDefault": False,
                 "IsExternal": False,
+                "IsForced": False,
+                "IsHearingImpaired": False,
+                "IsInterlaced": False,
+                "IsOriginal": False,
                 "IsTextSubtitleStream": False,
+                "IsAVC": True,
+                "IsAnamorphic": False,
                 "SupportsExternalStream": False,
+                "TimeBase": "1/1000000",
+                "NalLengthSize": "4",
+                "PixelFormat": "yuv420p",
+                "Level": 40,
+                "RefFrames": 4,
+                "BitDepth": 8,
+                "AverageFrameRate": 24,
+                "RealFrameRate": 24,
+                "ReferenceFrameRate": 24,
+                "ColorPrimaries": "bt709",
+                "ColorSpace": "bt709",
+                "ColorTransfer": "bt709",
+                "LocalizedDefault": "Default",
+                "LocalizedExternal": "External",
+                "LocalizedForced": "Forced",
+                "LocalizedHearingImpaired": "Hearing Impaired",
+                "LocalizedLanguage": "English",
+                "LocalizedOriginal": "Original",
+                "LocalizedUndefined": "Undefined",
             },
             {
                 "Type": "Audio",
                 "Index": 1,
                 "Codec": "aac",
+                "CodecTag": "jf-aac-tag",
                 "Channels": 2,
+                "ChannelLayout": "stereo",
+                "SampleRate": 48_000,
+                "AudioSpatialFormat": "None",
+                "BitRate": 256_000,
+                "Score": 0,
+                "Title": "jf audio 1",
+                "DisplayTitle": "2ch AAC",
                 "Language": "eng",
+                "Profile": "main",
+                "IsDefault": True,
                 "IsExternal": False,
+                "IsForced": False,
+                "IsHearingImpaired": False,
+                "IsOriginal": False,
                 "IsTextSubtitleStream": False,
                 "SupportsExternalStream": False,
+                "TimeBase": "1/1000000",
+                "LocalizedDefault": "Default",
+                "LocalizedExternal": "External",
+                "LocalizedForced": "Forced",
+                "LocalizedHearingImpaired": "Hearing Impaired",
+                "LocalizedLanguage": "English",
+                "LocalizedOriginal": "Original",
+                "LocalizedUndefined": "Undefined",
             },
         ],
         "MediaAttachments": [],
+        "Formats": [],
+        "DefaultAudioStreamIndex": 1,
+        "DefaultSubtitleStreamIndex": -1,
+        "ETag": f"jf-etag-{source_id}",
+        "Protocol": "Http",
+        "Type": "Default",
+        "VideoType": "VideoFile",
+        "GenPtsInput": False,
+        "HasSegments": False,
+        "IgnoreDts": False,
+        "IgnoreIndex": False,
+        "IsInfiniteStream": False,
+        "IsRemote": True,
+        "ReadAtNativeFramerate": False,
+        "RequiresClosing": False,
+        "RequiresLooping": False,
+        "RequiresOpening": False,
+        "UseMostCompatibleTranscodingProfile": False,
     }
 
 

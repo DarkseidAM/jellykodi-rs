@@ -30,34 +30,96 @@ def _user_data(
     }
 
 
-def _video_stream(codec: str, width: int, height: int, index: int, video_range: str = "SDR", **extra) -> dict:
-    stream = {
-        "Type": "Video",
+def _stream_common(stream_type: str, index: int, codec: str, display: str, title: str) -> dict:
+    """Fields every real MediaStream carries (Jellyfin 12's ffprobe-derived DTO).
+
+    Synthetic values throughout; only the fields the sidecar parses carry
+    behavior-relevant values (Codec/Language/Width/Height/...).
+    """
+    return {
+        "Type": stream_type,
         "Index": index,
         "Codec": codec,
+        "CodecTag": f"jf-{codec}-tag",
+        "Language": "eng",
+        "DisplayTitle": display,
+        "Title": title,
+        "Comment": "jf stream comment",
+        "Profile": "main",
+        "BitRate": 256_000,
+        "Score": 0,
+        "IsDefault": index == 1,
+        "IsExternal": False,
+        "IsForced": False,
+        "IsHearingImpaired": False,
+        "IsOriginal": False,
+        "IsTextSubtitleStream": stream_type == "Subtitle",
+        "SupportsExternalStream": stream_type == "Subtitle",
+        "TimeBase": "1/1000000",
+        "LocalizedDefault": "Default",
+        "LocalizedExternal": "External",
+        "LocalizedForced": "Forced",
+        "LocalizedHearingImpaired": "Hearing Impaired",
+        "LocalizedLanguage": "English",
+        "LocalizedOriginal": "Original",
+        "LocalizedUndefined": "Undefined",
+    }
+
+
+def _dv_fields() -> dict:
+    """The Dolby Vision sidecar fields JF 12 attaches to DV streams."""
+    return {
+        "BlPresentFlag": 1,
+        "DvBlSignalCompatibilityId": 1,
+        "DvLevel": 6,
+        "DvProfile": 8,
+        "DvVersionMajor": 1,
+        "DvVersionMinor": 0,
+        "ElPresentFlag": 0,
+        "RpuPresentFlag": 1,
+        "Hdr10PlusPresentFlag": True,
+        "VideoDoViTitle": "jf dv profile 8.1",
+    }
+
+
+def _video_stream(codec: str, width: int, height: int, index: int, video_range: str = "SDR", **extra) -> dict:
+    stream = _stream_common("Video", index, codec, f"{height}p {codec.upper()}", f"jf video {index}")
+    stream.update({
         "Width": width,
         "Height": height,
         "AspectRatio": "16:9",
         "VideoRangeType": video_range,
-        "IsExternal": False,
-        "IsTextSubtitleStream": False,
-        "SupportsExternalStream": False,
-    }
+        "VideoRange": "SDR" if video_range == "SDR" else "HDR",
+        "AverageFrameRate": 24,
+        "RealFrameRate": 24,
+        "ReferenceFrameRate": 24,
+        "BitDepth": 8,
+        "PixelFormat": "yuv420p",
+        "NalLengthSize": "4",
+        "Level": 40,
+        "RefFrames": 4,
+        "IsAVC": codec == "h264",
+        "IsAnamorphic": False,
+        "IsInterlaced": False,
+        "ColorPrimaries": "bt709",
+        "ColorSpace": "bt709",
+        "ColorTransfer": "bt709",
+    })
+    if video_range.startswith("DV"):
+        stream.update(_dv_fields())
     stream.update(extra)
     return stream
 
 
 def _audio_stream(codec: str, channels: int, index: int) -> dict:
-    return {
-        "Type": "Audio",
-        "Index": index,
-        "Codec": codec,
+    stream = _stream_common("Audio", index, codec, f"{channels}ch {codec.upper()}", f"jf audio {index}")
+    stream.update({
         "Channels": channels,
-        "Language": "eng",
-        "IsExternal": False,
-        "IsTextSubtitleStream": False,
-        "SupportsExternalStream": False,
-    }
+        "ChannelLayout": "stereo" if channels <= 2 else "7.1",
+        "SampleRate": 48_000,
+        "AudioSpatialFormat": "None",
+    })
+    return stream
 
 
 def _sub_stream(
@@ -69,18 +131,12 @@ def _sub_stream(
     source_id: str,
     display: str,
 ) -> dict:
-    stream = {
-        "Type": "Subtitle",
-        "Index": index,
-        "Codec": codec,
-        "Language": "eng",
-        "DisplayTitle": display,
+    stream = _stream_common("Subtitle", index, codec, display, f"jf sub {index}")
+    stream.update({
         "IsExternal": external,
         "IsTextSubtitleStream": text,
         "SupportsExternalStream": external,
-        "IsDefault": False,
-        "IsForced": False,
-    }
+    })
     if external:
         stream["DeliveryUrl"] = f"/Videos/{item_id}/{source_id}/Subtitles/{index}/Stream.{codec}"
     return stream
@@ -95,6 +151,7 @@ def _source(
     size: int,
     container: str = "mkv",
 ) -> dict:
+    """One MediaSource with the full Jellyfin 12 source DTO (synthetic values)."""
     return {
         "Id": source_id,
         "Name": name,
@@ -106,10 +163,30 @@ def _source(
         "SupportsDirectPlay": True,
         "SupportsDirectStream": True,
         "SupportsTranscoding": True,
+        "SupportsProbing": True,
         "DirectStreamUrl": f"/Videos/{item_id}/stream",
         "TranscodingUrl": None,
+        "TranscodingSubProtocol": "hls",
         "MediaStreams": streams,
         "MediaAttachments": [],
+        "Formats": [],
+        "DefaultAudioStreamIndex": 1,
+        "DefaultSubtitleStreamIndex": -1,
+        "ETag": f"jf-etag-{source_id}",
+        "Protocol": "File",
+        "Type": "Default",
+        "VideoType": "VideoFile",
+        "GenPtsInput": False,
+        "HasSegments": False,
+        "IgnoreDts": False,
+        "IgnoreIndex": False,
+        "IsInfiniteStream": False,
+        "IsRemote": False,
+        "ReadAtNativeFramerate": False,
+        "RequiresClosing": False,
+        "RequiresLooping": False,
+        "RequiresOpening": False,
+        "UseMostCompatibleTranscodingProfile": False,
     }
 
 
@@ -121,6 +198,21 @@ def _person(person_id: str, name: str, with_image: bool = False) -> dict:
         "SortName": name,
         "MediaType": "Unknown",
         "Overview": f"Synthetic biography for {name}.",
+        "ServerId": "jf-server",
+        "LocationType": "FileSystem",
+        "ChannelId": None,
+        "EndDate": "2025-01-01T00:00:00.000Z",
+        "DateCreated": "2025-01-01T00:00:00.000Z",
+        "ParentId": None,
+        "BackdropImageTags": [],
+        "GenreItems": [],
+        "Genres": [],
+        "People": [],
+        "ProductionLocations": ["jf-film-location"],
+        "RemoteTrailers": [],
+        "Studios": [],
+        "Taglines": [],
+        "Tags": [],
     }
     if with_image:
         item["ImageTags"] = {"Primary": f"jf-img-{person_id}-p"}
@@ -131,8 +223,119 @@ def _people(*people: tuple[str, str, str]) -> list[dict]:
     # Item People credits carry Type "Actor" (real Jellyfin cast credits);
     # "Person" is what PERSON ITEMS carry in /Persons (see _person above).
     return [
-        {"Id": pid, "Name": name, "Role": role, "Type": "Actor"} for pid, name, role in people
+        {"Id": pid, "Name": name, "Role": role, "Type": "Actor",
+         "PrimaryImageTag": f"jf-img-{pid}-pp"}
+        for pid, name, role in people
     ]
+
+
+def _jf12_fields(item: dict) -> None:
+    """Fill the item fields JF 12 always serializes but the templates leave
+    implicit (synthetic values only; never clobbers explicit fixture data)."""
+    item_type = item.get("Type")
+    item.setdefault("ChannelId", None)
+    item.setdefault("ServerId", "jf-server")
+    item.setdefault("LocationType", "FileSystem")
+    item.setdefault("PlayAccess", "Full")
+    item.setdefault("CanDelete", True)
+    item.setdefault("CanDownload", True)
+    item.setdefault("EnableMediaSourceDisplay", True)
+    item.setdefault("LockData", False)
+    item.setdefault("LockedFields", [])
+    item.setdefault("Etag", f"jf-etag-{item['Id']}")
+    item.setdefault("DisplayPreferencesId", f"jf-dp-{item['Id']}")
+    item.setdefault("BackdropImageTags", ["jf-img-backdrop"])
+    item.setdefault("PrimaryImageAspectRatio", 1.78)
+    item.setdefault("IsFolder", item_type in ("Series", "Season", "BoxSet"))
+    item.setdefault("Taglines", [])
+    item.setdefault("Tags", [])
+    if item_type in ("Movie", "Episode"):
+        item.setdefault("Container", "mkv")
+        item.setdefault("HasSubtitles", True)
+        item.setdefault("VideoType", "VideoFile")
+        item.setdefault("ProductionYear", 2024)
+        item.setdefault("OriginalTitle", f"JF Original {item.get('Name')}")
+        item.setdefault("Genres", ["Drama"])
+    if item_type == "Movie":
+        item["Taglines"] = ["jf tagline"]
+        item["Tags"] = ["jf-tag"]
+        item.setdefault("ParentId", "jf-boxset")
+        item.update({
+            "Width": 1920,
+            "Height": 1080,
+            "IsHD": True,
+            "CriticRating": 75,
+            "OriginalLanguage": "en",
+            "ProductionLocations": ["jf-film-location"],
+            "CumulativeRunTimeTicks": MOVIE_TICKS,
+            "LocalTrailerCount": 1,
+            "SpecialFeatureCount": 1,
+            "Chapters": [{
+                "Name": "jf chapter 1",
+                "StartPositionTicks": 0,
+                "ImageDateModified": "2025-01-01T00:00:00.000Z",
+            }],
+            "ExternalUrls": [{
+                "Name": "jf external",
+                "Url": "http://jf-fake.invalid/item",
+            }],
+        })
+        item.setdefault("RemoteTrailers", [{"Name": "jf trailer", "Url": "http://jf-fake.invalid/trailer"}])
+    if item_type == "Episode":
+        item.setdefault("IndexNumberEnd", (item.get("IndexNumber") or 0) + 1)
+        item.setdefault("SeasonName", "JF Season")
+        item.setdefault("SeriesPrimaryImageTag", "jf-img-show-p")
+        item.setdefault("SeriesStudio", "JF Synthetic Studios")
+        item.setdefault("RemoteTrailers", [{"Name": "jf trailer", "Url": "http://jf-fake.invalid/trailer"}])
+    if item_type in ("Episode", "Season"):
+        item.setdefault("SeriesPrimaryImageTag", "jf-img-show-p")
+        item.setdefault("ParentBackdropImageTags", ["jf-img-show-b"])
+        item.setdefault("ParentBackdropItemId", "jf-show")
+        item.setdefault("ParentLogoImageTag", "jf-img-show-logo")
+        item.setdefault("ParentLogoItemId", "jf-show")
+        item.setdefault("ParentPrimaryImageItemId", "jf-show")
+        item.setdefault("ParentPrimaryImageTag", "jf-img-show-p")
+        item.setdefault("ParentThumbImageTag", "jf-img-show-t")
+        item.setdefault("ParentThumbItemId", "jf-show")
+    if item_type == "Season":
+        item.setdefault("Overview", "Synthetic season overview.")
+        item.setdefault("ProductionYear", 2024)
+        item.setdefault("Genres", [])
+    if item_type == "Series":
+        item["Tags"] = ["jf-tag"]
+        item.update({
+            "ParentId": "jf-root",
+            "Status": "Continuing",
+            "EndDate": "2025-01-01T00:00:00.000Z",
+            "AirDays": ["Monday"],
+            "AirTime": "21:00",
+            "AirsAfterSeasonNumber": 2,
+            "AirsBeforeEpisodeNumber": 1,
+            "AirsBeforeSeasonNumber": 1,
+            "RunTimeTicks": 3 * EPISODE_TICKS,
+            "ChildCount": 2,
+            "RecursiveItemCount": 8,
+            "DateLastMediaAdded": "2025-01-15T10:00:00.000Z",
+            "OriginalLanguage": "en",
+            "OriginalTitle": "JF Show Original",
+            "RemoteTrailers": [{"Name": "jf trailer", "Url": "http://jf-fake.invalid/trailer"}],
+        })
+    if item_type == "BoxSet":
+        item.update({
+            "ParentId": "jf-root",
+            "DisplayOrder": "PremiereDate",
+            "OfficialRating": "PG-13",
+            "ProductionYear": 2025,
+            "ChildCount": 2,
+            "RecursiveItemCount": 2,
+            "Genres": ["Drama"],
+        })
+    # Derived last so they see every per-type default.
+    item.setdefault("RemoteTrailers", [])
+    item.setdefault("GenreItems", [
+        {"Id": f"jf-genre-{n}", "Name": genre}
+        for n, genre in enumerate(item.get("Genres") or [], start=1)
+    ])
 
 
 def build_library() -> Library:
@@ -172,7 +375,7 @@ def build_library() -> Library:
         "OfficialRating": "PG-13",
         "CommunityRating": 7.4,
         "Genres": ["Drama", "Sci-Fi"],
-        "Studios": [{"Name": "JF Synthetic Studios"}],
+        "Studios": [{"Id": "jf-studio-1", "Name": "JF Synthetic Studios"}],
         "People": credits,
         "ProviderIds": {"Imdb": "tt0000001", "Tmdb": "100001"},
         "UserData": _user_data(position_ticks=12_340_000_000),  # 1234_0000000
@@ -208,7 +411,7 @@ def build_library() -> Library:
         "OfficialRating": "PG",
         "CommunityRating": 8.1,
         "Genres": ["Adventure"],
-        "Studios": [{"Name": "JF Synthetic Studios"}],
+        "Studios": [{"Id": "jf-studio-1", "Name": "JF Synthetic Studios"}],
         "People": credits,
         "ProviderIds": {"Tmdb": "100002"},
         "UserData": _user_data(played=True, play_count=2, last_played="2025-01-05T21:00:00.000Z"),
@@ -245,7 +448,7 @@ def build_library() -> Library:
         "OfficialRating": "R",
         "CommunityRating": 6.9,
         "Genres": ["Thriller"],
-        "Studios": [{"Name": "JF Synthetic Studios"}],
+        "Studios": [{"Id": "jf-studio-1", "Name": "JF Synthetic Studios"}],
         "People": credits,
         "ProviderIds": {"Imdb": "tt-not-a-number", "Tmdb": "100003"},
         "UserData": _user_data(favorite=True),
@@ -298,7 +501,7 @@ def build_library() -> Library:
         "OfficialRating": "TV-14",
         "CommunityRating": 8.8,
         "Genres": ["Mystery"],
-        "Studios": [{"Name": "JF Synthetic Studios"}],
+        "Studios": [{"Id": "jf-studio-1", "Name": "JF Synthetic Studios"}],
         "People": credits,
         "ProviderIds": {"Imdb": "tt0000002", "Tvdb": "200001", "Tmdb": "200002"},
         "UserData": _user_data(),
@@ -318,6 +521,8 @@ def build_library() -> Library:
             "ParentId": "jf-show",
             "IndexNumber": number,
             "DateCreated": "2024-01-04T09:00:00.000Z",
+            "People": credits,
+            "Studios": [],
             "UserData": _user_data(),
         }
 
@@ -350,6 +555,8 @@ def build_library() -> Library:
             "RunTimeTicks": EPISODE_TICKS,
             "PremiereDate": "2024-02-05T00:00:00.000Z",
             "DateCreated": "2024-02-06T09:00:00.000Z",
+            "People": credits,
+            "Studios": [],
             "UserData": user_data,
             "MediaSourceCount": 1,
             "MediaSources": [
@@ -434,6 +641,8 @@ def build_library() -> Library:
         "SortName": "JF Boxed Set",
         "Overview": "Synthetic boxed set containing two sample movies.",
         "DateCreated": "2025-01-20T09:00:00.000Z",
+        "People": [],
+        "Studios": [{"Id": "jf-studio-1", "Name": "JF Synthetic Studios"}],
         "UserData": _user_data(),
         "ImageTags": {"Primary": "jf-img-boxset-p"},
         "LinkedChildren": [
@@ -442,5 +651,30 @@ def build_library() -> Library:
         ],
     }
 
+    # -- Dolby Vision stream metadata for the parity surface, on exactly the
+    #    two episodes whose unions need it: jf-ep-missing (filtered out of
+    #    every presence-filtered query but present in Items/Latest unions) and
+    #    jf-ep-b (the in-progress episode feeding the resume union).  Only
+    #    unmodeled stream metadata + VideoRangeType changes; the sidecar's
+    #    hdr_type() therefore reports these synthetic streams as dolbyvision,
+    #    which no test asserts on either episode.
+    for ep in (episodes[1], episodes[4]):
+        for stream in ep["MediaSources"][0]["MediaStreams"]:
+            if stream["Type"] == "Video":
+                stream["VideoRangeType"] = "DV HDR10Plus"
+                stream["VideoRange"] = "HDR"
+                stream.update(_dv_fields())
+
+    # -- JF 12 surfaces top-level MediaStreams as the flattened union of every
+    #    source's streams (movies and episodes only; seasons/series carry none).
+    for item in (movie_1080, movie_2160, movie_multi, *episodes):
+        item["MediaStreams"] = [
+            stream
+            for source in item["MediaSources"]
+            for stream in source["MediaStreams"]
+        ]
+
     items.extend([movie_1080, movie_2160, movie_multi, show, *seasons, *episodes, boxset])
+    for item in items:
+        _jf12_fields(item)
     return Library(items=items)

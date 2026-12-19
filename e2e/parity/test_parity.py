@@ -111,7 +111,8 @@ def test_committed_shapes_have_schema_grammar():
     """Every committed line must be ``<schema path>:<type>`` — values impossible."""
     real = _load_real_shapes()
     assert real, f"no shape files found under {_real_shapes_dir()}"
-    assert_no_leaks(real, denylist=set(), secrets=set(), schema_segments=_schema_segments())
+    assert_no_leaks(real, values=set(), dyn_keys=set(), secrets=set(),
+                    schema_segments=_schema_segments())
 
 
 # ------------------------------------------------- leak-guard self-tests
@@ -123,22 +124,57 @@ def test_dynamic_keys_never_reach_output():
         "UserItemDataMap": {fabricated_id: {"Played": True}},
         "ProviderIds": {"Imdb": "tt-fabricated"},
     }
-    out = shape(resp, allowed={"Name", "UserItemDataMap", "ProviderIds"})
+    out = shape(resp, values={fabricated_id, "Fabricated", "tt-fabricated"})
     joined = "\n".join(out)
     assert fabricated_id not in joined
     assert "tt-fabricated" not in joined
     assert "Imdb" not in joined
     assert any(e.startswith("UserItemDataMap.<key>") for e in out)
     assert any(e.startswith("ProviderIds.<key>") for e in out)
+    # Static field names inside the value-keyed map survive; only the
+    # dynamic key collapses.
+    assert "UserItemDataMap.<key>.Played:bool" in out
+
+
+def test_value_keyed_maps_are_collapsed():
+    # A uid-keyed map outside DYNAMIC_MAPS: the key equals a collected value
+    # (here the item id used as a data key), so it MUST collapse.
+    fabricated_id = "jf-item-0123"
+    resp = {"Id": fabricated_id, "ById": {fabricated_id: {"Played": True}}}
+    out = shape(resp, values={fabricated_id})
+    joined = "\n".join(out)
+    assert fabricated_id not in joined
+    assert "ById.<key>.Played:bool" in out
+    assert "Id:str" in out
+
+
+def test_static_short_field_names_are_not_collapsed():
+    # A static field name that equals a short word must NOT be collapsed —
+    # names are schema, not values, no matter how data-like they look.
+    resp = {
+        "Id": "jf-1",
+        "Name": "JF Fabricated",
+        "Type": "Movie",
+        "Status": "Continuing",
+        "Items": [],
+    }
+    out = shape(resp, values={"jf-1", "JF Fabricated", "Movie", "Continuing"})
+    assert "Id:str" in out
+    assert "Name:str" in out
+    assert "Type:str" in out
+    assert "Status:str" in out
+    assert "Items[]:array" in out
+    assert not any("<key>" in e for e in out)
 
 
 def test_type_vocabulary_values_cannot_false_positive():
-    # "Movie"/"Series"/"Video" are legitimate VALUES in responses; clipping
-    # guarantees they can never surface as path segments, so the denylist
+    # "Movie"/"Series"/"Video" are legitimate VALUES in responses; keeping
+    # field names can never surface them as path segments, so the denylist
     # must not flag them (the false-positive class this guard is tuned for).
     assert_no_leaks(
         {"demo": {"Items[].Name:str", "Items[].Type:str"}},
-        denylist={"Movie", "Series", "Video"},
+        values={"Movie", "Series", "Video"},
+        dyn_keys=set(),
         secrets=set(),
         schema_segments={"Items", "Name", "Type"},
     )
@@ -146,13 +182,36 @@ def test_type_vocabulary_values_cannot_false_positive():
 
 def test_schema_vocabulary_values_are_exempt():
     # Documented exemption: a value equal to a schema word is indistinguishable
-    # from the schema itself and cannot leak past the key filter.
+    # from the schema itself and cannot leak past the dynamic-key rule.
     assert_no_leaks(
         {"demo": {"Items[].Name:str"}},
-        denylist={"Name"},
+        values={"Name"},
+        dyn_keys=set(),
         secrets=set(),
         schema_segments={"Items", "Name"},
     )
+
+
+def test_static_field_names_cannot_trip_used_as_key():
+    # Static field names are never denylist members (collect_strings collects
+    # values only), so a whole segment matching a field name cannot trip the
+    # "used as key" tier even when the name is short and data-like.
+    assert_no_leaks(
+        {"demo": {"Items[].Home:str", "Items[].Name:str"}},
+        values=set(),
+        dyn_keys=set(),
+        secrets=set(),
+        schema_segments={"Items", "Name", "Home"},
+    )
+    # ...but a dynamic value-key that survives into a segment must trip it.
+    with pytest.raises(SystemExit):
+        assert_no_leaks(
+            {"demo": {"Items[].Home:str"}},
+            values=set(),
+            dyn_keys={"Home"},
+            secrets=set(),
+            schema_segments={"Items", "Name"},
+        )
 
 
 def test_leak_assertion_fires_on_real_data():
@@ -160,7 +219,8 @@ def test_leak_assertion_fires_on_real_data():
     with pytest.raises(SystemExit):
         assert_no_leaks(
             {"demo": {"Items[].MyFabricatedTitle:str"}},
-            denylist={"MyFabricatedTitle"},
+            values={"MyFabricatedTitle"},
+            dyn_keys=set(),
             secrets=set(),
             schema_segments={"Items", "Name"},
         )
@@ -168,7 +228,8 @@ def test_leak_assertion_fires_on_real_data():
     with pytest.raises(SystemExit):
         assert_no_leaks(
             {"demo": {"Items[].Home:str"}},
-            denylist={"Home"},
+            values={"Home"},
+            dyn_keys=set(),
             secrets=set(),
             schema_segments={"Items", "Name"},
         )
@@ -176,7 +237,8 @@ def test_leak_assertion_fires_on_real_data():
     with pytest.raises(SystemExit):
         assert_no_leaks(
             {"demo": {"Items[].zzabcd1234zz:str"}},
-            denylist=set(),
+            values=set(),
+            dyn_keys=set(),
             secrets={"abcd1234"},
             schema_segments={"Items", "Name"},
         )
