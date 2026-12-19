@@ -1,5 +1,4 @@
 [
- "Items[].<key>:str",
  "Items[].BackdropImageTags[]:array",
  "Items[].ChannelId:NoneType",
  "Items[].EndDate:str",
@@ -9,6 +8,7 @@
  "Items[].LocationType:str",
  "Items[].MediaType:str",
  "Items[].Name:str",
+ "Items[].PremiereDate:str",
  "Items[].ServerId:str",
  "Items[].Type:str",
  "Items[].UserData.IsFavorite:bool",

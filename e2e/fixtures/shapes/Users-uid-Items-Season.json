@@ -1,5 +1,4 @@
 [
- "Items[].<key>:str",
  "Items[].BackdropImageTags[]:array",
  "Items[].ChannelId:NoneType",
  "Items[].DateCreated:str",
@@ -29,6 +28,7 @@
  "Items[].People[].Role:str",
  "Items[].People[].Type:str",
  "Items[].People[]:array",
+ "Items[].PremiereDate:str",
  "Items[].ProductionYear:int",
  "Items[].ProviderIds.<key>:str",
  "Items[].RemoteTrailers[]:array",

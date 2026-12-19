@@ -180,7 +180,9 @@ def test_full_sync_writes_complete_kodi_library(kodi_home, sidecar, ipc):
     # Episodes inherit the show's imdb (episode_provider_pairs).
     assert scalar(db, "SELECT COUNT(*) FROM uniqueid WHERE media_type='episode' AND value='tt0000002'") == 6
 
-    assert scalar(db, "SELECT COUNT(*) FROM rating") == 4
+    # 3 movies + 1 show + 6 episodes — episodes carry CommunityRating too
+    # (JF 12 parity surface; the fixture models it since the shape fix).
+    assert scalar(db, "SELECT COUNT(*) FROM rating") == 10
     assert rows(db, "SELECT rating FROM rating WHERE media_type='movie' ORDER BY media_id") == [(7.4,), (8.1,), (6.9,)]
 
     assert scalar(db, "SELECT COUNT(*) FROM genre_link") == 5

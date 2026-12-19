@@ -282,6 +282,7 @@ def _jf12_fields(item: dict) -> None:
         })
         item.setdefault("RemoteTrailers", [{"Name": "jf trailer", "Url": "http://jf-fake.invalid/trailer"}])
     if item_type == "Episode":
+        item.setdefault("CommunityRating", 7.7)
         item.setdefault("IndexNumberEnd", (item.get("IndexNumber") or 0) + 1)
         item.setdefault("SeasonName", "JF Season")
         item.setdefault("SeriesPrimaryImageTag", "jf-img-show-p")
@@ -330,6 +331,10 @@ def _jf12_fields(item: dict) -> None:
             "RecursiveItemCount": 2,
             "Genres": ["Drama"],
         })
+    if item_type in ("Person", "Season", "BoxSet"):
+        # JF 12 serializes PremiereDate on these types too (person "premiere"
+        # metadata; season/boxset release date).
+        item.setdefault("PremiereDate", "2020-06-15T00:00:00.000Z")
     # Derived last so they see every per-type default.
     item.setdefault("RemoteTrailers", [])
     item.setdefault("GenreItems", [

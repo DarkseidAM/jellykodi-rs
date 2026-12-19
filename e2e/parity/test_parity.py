@@ -35,9 +35,12 @@ from e2e.parity.capture_shapes import (  # noqa: E402
     SCHEMA,
     _prime_fake,
     assert_no_leaks,
+    collect_dynamic_keys,
     collect_shapes,
+    collect_strings,
     diffable,
     discover,
+    named,
     shape,
 )
 
@@ -124,7 +127,7 @@ def test_dynamic_keys_never_reach_output():
         "UserItemDataMap": {fabricated_id: {"Played": True}},
         "ProviderIds": {"Imdb": "tt-fabricated"},
     }
-    out = shape(resp, values={fabricated_id, "Fabricated", "tt-fabricated"})
+    out = shape(resp, id_values={fabricated_id})
     joined = "\n".join(out)
     assert fabricated_id not in joined
     assert "tt-fabricated" not in joined
@@ -137,15 +140,83 @@ def test_dynamic_keys_never_reach_output():
 
 
 def test_value_keyed_maps_are_collapsed():
-    # A uid-keyed map outside DYNAMIC_MAPS: the key equals a collected value
-    # (here the item id used as a data key), so it MUST collapse.
+    # A map keyed by data outside DYNAMIC_MAPS: the key is no possible schema
+    # name (data by elimination), so it MUST collapse — the values-as-keys
+    # vector (uid / title / id strings used as map keys).
     fabricated_id = "jf-item-0123"
     resp = {"Id": fabricated_id, "ById": {fabricated_id: {"Played": True}}}
-    out = shape(resp, values={fabricated_id})
+    out = shape(resp)
     joined = "\n".join(out)
     assert fabricated_id not in joined
     assert "ById.<key>.Played:bool" in out
     assert "Id:str" in out
+
+
+def test_id_shaped_keys_in_unknown_maps_must_collapse():
+    # ID-shaped keys are demonstrably dynamic BY SHAPE regardless of
+    # container: GUID-ish strings, IMDb tt-ids and bare numeric ids.
+    guid = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    resp = {"ById": {guid: {"Played": True},
+                     "tt0133093": {"Played": True},
+                     "42": {"Played": True}}}
+    out = shape(resp)
+    joined = "\n".join(out)
+    assert "ById.<key>.Played:bool" in out
+    assert guid not in joined
+    assert "tt0133093" not in joined
+    assert "42" not in joined
+
+
+def test_user_item_data_map_uid_key_must_collapse():
+    # Keys inside a DYNAMIC_MAPS container collapse BY RULE — even a
+    # name-shaped uid key (the map is keyed by data whatever the key looks
+    # like).
+    resp = {"UserItemDataMap": {"testuser": {"Played": True}}}
+    out = shape(resp)
+    assert "UserItemDataMap.<key>.Played:bool" in out
+    assert not any("testuser" in e for e in out)
+
+
+def test_token_or_uid_key_must_collapse():
+    # A key that exactly equals the captured token/uid collapses even when
+    # name-shaped: a secret is never echoed, not even as a key name.
+    token = "abcdef1234567890"
+    resp = {"ByToken": {token: {"Seen": True}}}
+    out = shape(resp, id_values={token})
+    assert "ByToken.<key>.Seen:bool" in out
+    assert not any(token in e for e in out)
+
+
+def test_lockedfields_value_equal_to_field_name_is_not_collapsed():
+    # REGRESSION class (fix round 2): Jellyfin `LockedFields` arrays and
+    # `DisplayOrder` values put FIELD-NAME strings into the value corpus.  A
+    # plain key/value coincidence must never collapse the same-named field
+    # key: `CommunityRating`/`PremiereDate` stay NAMED end-to-end (shape ->
+    # leak guard -> named()).
+    resp = {
+        "Items": [{
+            "CommunityRating": 7.5,
+            "PremiereDate": "2021-03-04T00:00:00.000Z",
+            "DisplayOrder": "PremiereDate",
+            "LockedFields": ["CommunityRating", "PremiereDate"],
+        }],
+    }
+    values = collect_strings(resp, set())
+    assert {"CommunityRating", "PremiereDate"} <= values  # the collision is real
+    dyn_keys = collect_dynamic_keys(resp, set(), set())
+    assert "CommunityRating" not in dyn_keys
+    assert "PremiereDate" not in dyn_keys
+    files = {"demo": shape(resp)}
+    assert not any("<key>" in e for e in files["demo"])
+    # End-to-end through the leak guard with the production vocabulary (as
+    # run_capture derives from SCHEMA): no tier fires, the value tiers'
+    # schema-vocabulary exemption covers the indistinguishable coincidence.
+    assert_no_leaks(files, values=values, dyn_keys=dyn_keys, secrets=set(),
+                    schema_segments=_schema_segments())
+    named_entries = named(files["demo"])
+    assert "Items[].CommunityRating:float" in named_entries
+    assert "Items[].PremiereDate:str" in named_entries
+    assert "Items[].DisplayOrder:str" in named_entries
 
 
 def test_static_short_field_names_are_not_collapsed():
@@ -158,7 +229,7 @@ def test_static_short_field_names_are_not_collapsed():
         "Status": "Continuing",
         "Items": [],
     }
-    out = shape(resp, values={"jf-1", "JF Fabricated", "Movie", "Continuing"})
+    out = shape(resp)
     assert "Id:str" in out
     assert "Name:str" in out
     assert "Type:str" in out

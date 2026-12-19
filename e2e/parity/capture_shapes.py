@@ -17,25 +17,37 @@ Dynamic-key normalization (the ``<key>`` rule)
 ---------------------------------------------
 JSON objects in Jellyfin responses are keyed by two different things:
 
-* **static schema field names** (``Name``, ``UserData``, ``MediaSources``…) —
-  these are schema and pass through unchanged; and
+* **static schema field names** (``Name``, ``UserData``, ``CommunityRating``…) —
+  schema, kept by name; and
 * **dynamic data keys** — e.g. ``UserItemDataMap`` is keyed by *user id*,
   ``ProviderIds`` by provider name, ``ImageTags``/``ImageBlurHashes`` by image
   type/tag.  Those keys are VALUES and must never reach the output.
 
 The rule implemented here (the brief's ``shape()`` carries NO allowlist —
-field-name paths are the sanctioned output; only dynamic value-keys are
-mandated to collapse):
+field-name paths are the sanctioned output; only demonstrably dynamic keys are
+mandated to collapse).  A dict key is rewritten to the placeholder ``<key>`` iff
+:func:`is_dynamic_key` proves it is data:
 
-1. A dict key is rewritten to the placeholder ``<key>`` iff it is
-   **demonstrably dynamic**: its exact string appears among the response
-   values collected across the whole capture run (the value-as-key class —
-   uid / title / id / path data used as map keys).  A static field name that
-   merely *looks* short or data-like is kept: names are schema, not values.
-2. ``DYNAMIC_MAPS`` (``ProviderIds``, ``ImageTags``, ``ImageBlurHashes``,
-   ``UserItemDataMap``, ``RequiredHttpHeaders``) are keyed by data BY RULE, so
-   their keys are always rewritten to ``<key>`` even when no value sample
-   pinpoints them — a hard guard for the value-as-key vector.
+1. its parent field is in :data:`DYNAMIC_MAPS` — those maps are keyed by data
+   BY RULE (``ProviderIds``, ``ImageTags``, ``ImageBlurHashes``,
+   ``UserItemDataMap``, ``RequiredHttpHeaders``); or
+2. its string is ID-shaped regardless of container — GUID-ish
+   (``[0-9a-fA-F-]{20,}``), an IMDb id (``tt\\d+``) or a bare numeric id — the
+   ids-used-as-map-keys vectors — or it exactly equals a captured token/uid
+   value (a secret is never echoed even as a key); or
+3. it cannot be a schema name at all (it fails the field-name grammar the
+   output gate enforces) — data by elimination.
+
+**A key/value coincidence is never evidence.**  A name-shaped key is a static
+field name and is kept even when the very same string appears among the
+response values: enum/flag vocab like ``LockedFields`` entries or
+``DisplayOrder: "PremiereDate"`` must not vacate the same-named field
+(``Items[].PremiereDate``).  Keys are judged by key *shape* and container,
+never by run-wide value equality — that coincidence blindness is exactly what
+this rule refuses to (re-)introduce.  Conversely an ID-shaped key collapses
+even when it also looks like a name (``tt0133093``) and a captured token/uid
+key collapses even when name-shaped: the values-as-keys vectors win on
+overlap.
 
 There is NO schema allowlist: a response field the fake does not model keeps
 its name, so real-only fields surface in the parity diff instead of collapsing
@@ -52,32 +64,37 @@ collapses.
 Leak prevention (asserted before any file is written)
 ----------------------------------------------------
 While capturing, every scalar value seen (ids, titles, names, media file
-paths, …) plus every dict key the rule above rewrites (dynamic value-keys —
-they are data, not schema) are collected into the denylist.  Static field
-names are NEVER denylist members, so they can never trip any tier.  The API
-token, the user id and the server hostname join as secrets.  Before writing,
-every output line is checked:
+paths, …) is collected into the denylist's value corpus, and every dict key
+the rule above rewrites (dynamic value-keys — they are data, not schema) into
+its key corpus.  The API token, the user id and the server hostname join as
+secrets.  Before writing, every output line is checked:
 
 * **grammar**: each line must match ``path:type`` where every path segment is a
   field name, ``<key>`` or ``[]`` and the type is one of the six type names —
-  structurally impossible to carry a value;
+  structurally impossible to carry a non-schema key;
 * **secrets** (token / user id / hostname, any length >= 4): must not appear as
   a substring of any line;
-* **long values** (>= 12 chars: titles, paths, GUIDs, urls): must not appear as
-  a substring of any line;
-* **short values and dynamic value-keys** (3..11 chars): must not appear as a
-  whole path segment — the "used as key" tier.  Its needles are dynamic data
-  (scalar values and dynamic value-keys) and secrets; a static field name can
-  never trip it because static field names never enter the denylist.
+* **value tiers** (unchanged guarantee — no VALUE may appear in output): long
+  values (>= 12 chars: titles, paths, GUIDs, urls) must not appear as a
+  substring of any line; short values (3..11 chars) must not appear as a whole
+  path segment.  These fire on values — including a value that happens to
+  equal a kept field name, which aborts LOUDLY (never silent blindness) —
+  unless the string is schema vocabulary (the exemption below);
+* **key tier**: dynamic value-keys and secrets must not appear as a whole path
+  segment (3..11 chars) or, at >= 12 chars, as a substring.  Its needles are
+  dynamic data and secrets ONLY: the collapse rule never rewrites a static
+  field name, so a static field name can never enter the key corpus and can
+  never trip this tier.
 
 Before scanning, denylist entries that occur as a **substring** of some schema
 vocabulary word (schema words, type names, ``<key>``, ``[]``) are exempt —
 equality included, proper substrings too (a value ``Play`` is exempt because it
 occurs inside the schema word ``Played``).  Rationale: a string carried inside
-a sanctioned schema word is indistinguishable from the schema at that scope and
-cannot produce output on its own; the rule above is the primary key guard.
-This exemption is deliberately broader than exact equality and is documented
-here and in :func:`assert_no_leaks` exactly as implemented.  Any hit aborts
+a sanctioned schema word is indistinguishable from the schema at that scope —
+a ``LockedFields`` value ``CommunityRating`` is the same string as the field
+name ``CommunityRating``, and the output legitimately carries the name.  This
+exemption is deliberately broader than exact equality and is documented here
+and in :func:`assert_no_leaks` exactly as implemented.  Any hit aborts
 loudly (exit 1) before anything is written.  After each file is written it is
 re-read and re-checked against the same denylist, so the *serialized* output
 is verified too.
@@ -111,50 +128,87 @@ DYN = "<key>"
 TYPE_NAMES = ("str", "int", "float", "bool", "NoneType", "array")
 
 #: Dict fields keyed by *data* (value-as-key vectors).  Their keys are always
-#: normalized to ``<key>`` regardless of SCHEMA.
+#: normalized to ``<key>`` regardless of key shape — data-keyed BY RULE.
 DYNAMIC_MAPS = frozenset(
     {"ProviderIds", "ImageTags", "ImageBlurHashes", "UserItemDataMap", "RequiredHttpHeaders"}
 )
+
+#: ID-shaped keys are dynamic BY SHAPE regardless of container: GUID-ish
+#: strings (``[0-9a-fA-F-]{20,}``), IMDb ids (``tt\\d+``) and bare numeric ids
+#: are ids used as map keys — data, never schema.
+_ID_KEY_RE = re.compile(r"[0-9a-fA-F-]{20,}|tt[0-9]+|[0-9]+")
+
+#: A key that can be a schema field name at all — the same segment class the
+#: output grammar accepts.  Anything failing it is data by elimination.
+_NAME_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def is_dynamic_key(key, id_values=frozenset()) -> bool:
+    """True iff ``key`` is a demonstrably dynamic data key (never a field name).
+
+    The collapse rule (module docstring): a key is dynamic iff
+
+    1. it exactly equals a captured token/uid value (``id_values`` — the run's
+       secrets used as keys are never echoed), or
+    2. it is ID-shaped: GUID-ish (``[0-9a-fA-F-]{20,}``), IMDb ``tt\\d+``, or a
+       bare numeric id — ids used as map keys, regardless of container; or
+    3. it cannot be a schema name at all (it fails the field-name grammar the
+       output gate enforces) — data by elimination.
+
+    **A key/value coincidence is never evidence.**  A name-shaped key is a
+    static field name and is NEVER collapsed, even when the same string
+    appears among the response values (enum/flag vocab like ``LockedFields``
+    entries or ``DisplayOrder: "PremiereDate"``).  Where the classes overlap
+    the values-as-keys vectors win: ``tt0133093`` and a name-shaped token/uid
+    key collapse even though they are also name-shaped.
+    """
+    s = str(key)
+    if s in id_values:
+        return True
+    if _ID_KEY_RE.fullmatch(s):
+        return True
+    return not _NAME_KEY_RE.fullmatch(s)
 
 
 def _cat(prefix: str, key: str) -> str:
     return f"{prefix}.{key}" if prefix else key
 
 
-def shape(value, prefix="", values=frozenset()) -> set:
+def shape(value, prefix="", id_values=frozenset()) -> set:
     """Brief contract (Task 16 Step 1) + dynamic-key normalization.
 
     Returns the set of ``"<json.path>:<type>"`` strings for ``value``.  With
-    ``values=()`` this is the brief's verbatim recursion.  ``values`` is the
-    scalar-value corpus of the capture run: a dict key whose string appears in
-    it — and every key under a :data:`DYNAMIC_MAPS` field — is a dynamic
-    value-key and is rewritten to the ``<key>`` placeholder before its path is
-    recorded.  Static field names are kept regardless of how short or
-    data-like they look; there is no schema allowlist.
+    the default ``id_values`` this is the brief's verbatim recursion plus the
+    dynamic-key rule: a dict key is rewritten to the ``<key>`` placeholder iff
+    it is inside a :data:`DYNAMIC_MAPS` field or :func:`is_dynamic_key` proves
+    it is data.  A static field name is kept even when the same string appears
+    among the response values — a plain key/value coincidence is never
+    evidence of a dynamic key.  ``id_values`` carries the captured token/uid
+    values (never echoed even as keys); there is no schema allowlist.
     """
     out = set()
     if isinstance(value, dict):
         for k, v in value.items():
             last = prefix.rsplit(".", 1)[-1].removesuffix("[]")
-            dynamic = last in DYNAMIC_MAPS or k in values
-            out |= shape(v, _cat(prefix, DYN if dynamic else k), values)
+            dynamic = last in DYNAMIC_MAPS or is_dynamic_key(k, id_values)
+            out |= shape(v, _cat(prefix, DYN if dynamic else k), id_values)
     elif isinstance(value, list):
         out.add(f"{prefix}[]:array")
         for v in value:
-            out |= shape(v, f"{prefix}[]", values)
+            out |= shape(v, f"{prefix}[]", id_values)
     else:
         out.add(f"{prefix}:{type(value).__name__}")
     return out
 
 
 def key_paths(value, prefix="") -> set:
-    """Every dict-key path and list-marker path in ``value`` (schema mining)."""
+    """Every static dict-key path and list-marker path in ``value`` (schema mining)."""
     out = set()
     if isinstance(value, dict):
         for k, v in value.items():
             last = prefix.rsplit(".", 1)[-1].removesuffix("[]")
-            if last in DYNAMIC_MAPS:
-                continue  # value-as-key level: keys are data, never schema
+            if last in DYNAMIC_MAPS or is_dynamic_key(k):
+                continue  # data-keyed level: keys are data, never schema
             path = _cat(prefix, k)
             out.add(path)
             out |= key_paths(v, path)
@@ -212,18 +266,15 @@ def collect_responses(base: str, token: str, ctx: dict, for_fake: bool, prime_ho
 def collect_shapes(base: str, token: str, ctx: dict, for_fake: bool, prime_hook=None) -> dict:
     """Collect ``{file: shape entries}`` (no leak checks).
 
-    Two passes so the dynamic-key rule sees the whole run's value corpus:
-    first every response contributes its scalar values, then each response is
-    shaped with that corpus (a key whose string is a collected value is a
-    dynamic value-key and collapses to ``<key>``).
+    Shaping is single-pass: the dynamic-key rule (:func:`is_dynamic_key`) is
+    self-contained — it judges keys by shape, container and the captured
+    token/uid, never by run-wide value coincidence.
     """
     responses = collect_responses(base, token, ctx, for_fake, prime_hook)
-    values: set = set()
-    for _, resp in responses:
-        collect_strings(resp, values)
+    id_values = {v for v in (token, ctx.get("uid")) if v}
     files: dict = {}
     for name, resp in responses:
-        files.setdefault(name, set()).update(shape(resp, values=values))
+        files.setdefault(name, set()).update(shape(resp, id_values=id_values))
     return files
 
 
@@ -550,23 +601,24 @@ def collect_strings(value, out: set) -> set:
     return out
 
 
-def collect_dynamic_keys(value, values: set, out: set, prefix="") -> set:
+def collect_dynamic_keys(value, id_values, out, prefix="") -> set:
     """Every dict key :func:`shape` rewrites to ``<key>`` (dynamic value-keys).
 
-    Mirrors the collapse rule exactly, so the keys that reach the denylist are
-    precisely the keys that cannot reach the output — they are data (uid /
-    title / id / path strings used as map keys), not schema.
+    Mirrors the collapse rule exactly (same :data:`DYNAMIC_MAPS` check, same
+    :func:`is_dynamic_key` predicate), so the keys that reach the denylist are
+    precisely the keys that cannot reach the output — data (uid / id / hash
+    strings used as map keys), never a static field name.
     """
     if isinstance(value, dict):
         for k, v in value.items():
             last = prefix.rsplit(".", 1)[-1].removesuffix("[]")
-            dynamic = last in DYNAMIC_MAPS or k in values
+            dynamic = last in DYNAMIC_MAPS or is_dynamic_key(k, id_values)
             if dynamic:
                 out.add(str(k))
-            collect_dynamic_keys(v, values, out, _cat(prefix, DYN if dynamic else k))
+            collect_dynamic_keys(v, id_values, out, _cat(prefix, DYN if dynamic else k))
     elif isinstance(value, list):
         for v in value:
-            collect_dynamic_keys(v, values, out, prefix)
+            collect_dynamic_keys(v, id_values, out, prefix)
     return out
 
 
@@ -578,21 +630,31 @@ def _segments(entry: str) -> list:
 def assert_no_leaks(files: dict, values: set, dyn_keys: set, secrets: set, schema_segments: set) -> None:
     """Assert no denylist entry survives into any output line.  Fails loudly.
 
-    ``values`` (scalar response values) and ``dyn_keys`` (dynamic value-keys)
-    together are the denylist's dynamic data; static field names are never
-    members of either set, so they can never trip the "used as key" tier —
-    that tier fires only for dynamic data and secrets.
+    Two distinct corpora, following the collapse rule's dynamic-vs-static
+    distinction:
+
+    * ``values`` (scalar response values) drive the **value tiers** — their
+      guarantee is unchanged: no VALUE may appear in output.  Long values
+      (>= 12) must not appear as a substring; short values (3..11) must not
+      appear as a whole path segment.  A value that coincides with a kept
+      field name therefore aborts loudly (never silent blindness) unless it
+      is schema vocabulary (the documented exemption below).
+    * ``dyn_keys`` (dynamic value-keys — precisely the keys :func:`shape`
+      rewrote to ``<key>``) and ``secrets`` drive the **key tier** (whole
+      path segment at 3..11 chars, substring at >= 12).  Its needles are
+      dynamic data and secrets ONLY — the collapse rule never rewrites a
+      static field name, so a static field name can never trip this tier.
 
     Tiers (documented in the module docstring): grammar, secret substrings,
-    long-value substrings (>= 12), and the short-value / dynamic-key
-    whole-segment "used as key" tier (3..11).  Denylist entries that occur as
-    a **substring** of a schema vocabulary word (schema words, type names, the
-    ``<key>`` placeholder, ``[]``) are exempted first — equality included,
-    proper substrings too (a value ``Play`` is exempt because it occurs inside
-    the schema word ``Played``).  The exemption is deliberately broader than
-    exact equality: a string carried inside a sanctioned schema word cannot
-    produce output on its own, and the dynamic-key rule is the primary guard
-    for keys.
+    value tiers (long-value substring >= 12; short-value whole-segment 3..11),
+    and the key tier.  Denylist entries that occur as a **substring** of a
+    schema vocabulary word (schema words, type names, the ``<key>``
+    placeholder, ``[]``) are exempted first — equality included, proper
+    substrings too (a value ``Play`` is exempt because it occurs inside the
+    schema word ``Played``).  The exemption is deliberately broader than
+    exact equality: a string carried inside a sanctioned schema word is
+    indistinguishable from the schema at that scope (a ``LockedFields`` value
+    ``CommunityRating`` is the field name ``CommunityRating``).
     """
     problems = []
     vocab = set(schema_segments) | set(TYPE_NAMES) | {DYN, "[]"}
@@ -600,8 +662,9 @@ def assert_no_leaks(files: dict, values: set, dyn_keys: set, secrets: set, schem
         if seg != DYN and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*|\[\]", seg):
             problems.append(f"schema vocabulary segment is not a field name: {_redacted(seg, set(values) | set(dyn_keys) | set(secrets))}")
     exempt = {v for v in set(values) | set(dyn_keys) if any(v in w for w in vocab)}
-    dynamic = (set(values) | set(dyn_keys)) - exempt
-    needles = dynamic | set(secrets)
+    value_nd = set(values) - exempt
+    key_nd = (set(dyn_keys) | set(secrets)) - exempt
+    needles = set(values) | set(dyn_keys) | set(secrets)
     for name in sorted(files):
         for entry in sorted(files[name]):
             if not _ENTRY_RE.match(entry):
@@ -610,7 +673,7 @@ def assert_no_leaks(files: dict, values: set, dyn_keys: set, secrets: set, schem
             for secret in sorted(secrets):
                 if len(secret) >= _MIN_SECRET_LEN and secret in entry:
                     problems.append(f"{name}: secret material in line: {_redacted(entry, needles)}")
-            for value in sorted(dynamic):
+            for value in sorted(value_nd):
                 if len(value) < _MIN_VALUE_LEN:
                     continue
                 if len(value) >= _MIN_SUBSTRING_LEN:
@@ -618,6 +681,14 @@ def assert_no_leaks(files: dict, values: set, dyn_keys: set, secrets: set, schem
                         problems.append(f"{name}: value (len {len(value)}) appears in {_redacted(entry, needles)}")
                 elif value in _segments(entry):
                     problems.append(f"{name}: value (len {len(value)}) used as key in {_redacted(entry, needles)}")
+            for key in sorted(key_nd):
+                if len(key) < _MIN_VALUE_LEN:
+                    continue
+                if len(key) >= _MIN_SUBSTRING_LEN:
+                    if key in entry:
+                        problems.append(f"{name}: dynamic key (len {len(key)}) appears in {_redacted(entry, needles)}")
+                elif key in _segments(entry):
+                    problems.append(f"{name}: dynamic key (len {len(key)}) used as key in {_redacted(entry, needles)}")
     if problems:
         for line in problems[:50]:
             print(f"LEAK: {line}", file=sys.stderr)
@@ -630,8 +701,10 @@ def named(entries) -> set:
     Placeholder entries are excluded from parity diffs BY DESIGN: a ``<key>``
     collapses many distinct dynamic keys into one token, so it is a structural
     marker, not a comparable identifier.  The denylist and grammar assertions
-    above govern them instead.  Every static field name survives into the
-    named set — including real-only fields the fake does not model — which is
+    above govern them instead.  Under the collapse rule only demonstrably
+    dynamic keys become ``<key>`` — a static field name is kept even when the
+    same string appears as a value — so every field name survives into the
+    named set (real-only fields the fake does not model included), which is
     exactly what makes ``missing = real - fake`` enforce coverage.
     """
     return {e for e in entries if DYN not in e}
@@ -666,6 +739,7 @@ def run_capture(out_dir: str) -> int:
     ctx = discover(base, token, os.environ.get("JF_USER_ID") or None)
     values: set = set()
     secrets = {token, host, ctx["uid"]}
+    id_values = {token, ctx["uid"]}
     schema_segments: set = {
         seg.removesuffix("[]") or "[]"
         for paths in SCHEMA.values()
@@ -677,10 +751,10 @@ def run_capture(out_dir: str) -> int:
         collect_strings(resp, values)
     dyn_keys: set = set()
     for _, resp in responses:
-        collect_dynamic_keys(resp, values, dyn_keys)
+        collect_dynamic_keys(resp, id_values, dyn_keys)
     files: dict = {}
     for name, resp in responses:
-        files.setdefault(name, set()).update(shape(resp, values=values))
+        files.setdefault(name, set()).update(shape(resp, id_values=id_values))
 
     assert_no_leaks(files, values, dyn_keys, secrets, schema_segments)
 
@@ -860,6 +934,7 @@ SCHEMA: dict = {
         'Items[].People',
         'Items[].People[]',
         'Items[].PlayAccess',
+        'Items[].PremiereDate',
         'Items[].PrimaryImageAspectRatio',
         'Items[].ProductionLocations',
         'Items[].ProductionLocations[]',
@@ -895,6 +970,7 @@ SCHEMA: dict = {
         'Items[].CanDelete',
         'Items[].CanDownload',
         'Items[].ChannelId',
+        'Items[].CommunityRating',
         'Items[].Container',
         'Items[].DateCreated',
         'Items[].DateModified',
@@ -1125,6 +1201,7 @@ SCHEMA: dict = {
         'Items[].CanDelete',
         'Items[].CanDownload',
         'Items[].ChannelId',
+        'Items[].CommunityRating',
         'Items[].Container',
         'Items[].DateCreated',
         'Items[].DateModified',
@@ -1385,6 +1462,7 @@ SCHEMA: dict = {
         'Items[].CanDelete',
         'Items[].CanDownload',
         'Items[].ChannelId',
+        'Items[].CommunityRating',
         'Items[].Container',
         'Items[].DateCreated',
         'Items[].DateModified',
@@ -1939,6 +2017,7 @@ SCHEMA: dict = {
         'Items[].People',
         'Items[].People[]',
         'Items[].PlayAccess',
+        'Items[].PremiereDate',
         'Items[].PrimaryImageAspectRatio',
         'Items[].ProductionYear',
         'Items[].RecursiveItemCount',
@@ -1976,6 +2055,7 @@ SCHEMA: dict = {
         'Items[].CanDelete',
         'Items[].CanDownload',
         'Items[].ChannelId',
+        'Items[].CommunityRating',
         'Items[].Container',
         'Items[].DateCreated',
         'Items[].DateModified',
@@ -2235,6 +2315,7 @@ SCHEMA: dict = {
         '[].CanDelete',
         '[].CanDownload',
         '[].ChannelId',
+        '[].CommunityRating',
         '[].Container',
         '[].DateCreated',
         '[].DateModified',
@@ -3032,6 +3113,7 @@ SCHEMA: dict = {
         'Items[].People',
         'Items[].People[]',
         'Items[].PlayAccess',
+        'Items[].PremiereDate',
         'Items[].PrimaryImageAspectRatio',
         'Items[].ProductionLocations',
         'Items[].ProductionLocations[]',
@@ -3104,6 +3186,7 @@ SCHEMA: dict = {
         'Items[].People[].Role',
         'Items[].People[].Type',
         'Items[].PlayAccess',
+        'Items[].PremiereDate',
         'Items[].PrimaryImageAspectRatio',
         'Items[].ProductionYear',
         'Items[].RemoteTrailers',
@@ -3517,6 +3600,7 @@ SCHEMA: dict = {
         'VideoType',
         'Width',
     )),
+
 }
 
 

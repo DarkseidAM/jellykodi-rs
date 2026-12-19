@@ -1,6 +1,4 @@
 [
- "<key>:float",
- "<key>:str",
  "AirDays[]:array",
  "AirDays[]:str",
  "AirTime:str",
@@ -17,6 +15,7 @@
  "Chapters[].StartPositionTicks:int",
  "Chapters[]:array",
  "ChildCount:int",
+ "CommunityRating:float",
  "Container:str",
  "CriticRating:int",
  "CumulativeRunTimeTicks:int",
@@ -208,6 +207,7 @@
  "People[].Type:str",
  "People[]:array",
  "PlayAccess:str",
+ "PremiereDate:str",
  "PrimaryImageAspectRatio:float",
  "ProductionLocations[]:array",
  "ProductionLocations[]:str",

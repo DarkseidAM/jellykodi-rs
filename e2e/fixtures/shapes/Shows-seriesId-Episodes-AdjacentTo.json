@@ -1,8 +1,7 @@
 [
- "Items[].<key>:float",
- "Items[].<key>:str",
  "Items[].BackdropImageTags[]:array",
  "Items[].ChannelId:NoneType",
+ "Items[].CommunityRating:float",
  "Items[].Container:str",
  "Items[].HasSubtitles:bool",
  "Items[].Id:str",
@@ -24,6 +23,7 @@
  "Items[].ParentPrimaryImageTag:str",
  "Items[].ParentThumbImageTag:str",
  "Items[].ParentThumbItemId:str",
+ "Items[].PremiereDate:str",
  "Items[].ProductionYear:int",
  "Items[].ProviderIds.<key>:str",
  "Items[].RunTimeTicks:int",
