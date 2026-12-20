@@ -163,7 +163,10 @@ live Kodi install:
    if the addon binary or all live DB stat evidence is missing.
 1. Allocates a fresh root-owned `mktemp -d /tmp/jellykodi-e2e-*` directory
    while immediately holding a global box-run lock (`/run/jellykodi-e2e-global.lock`
-   in root-only `/run`; a second concurrent run fails `BUSY`) and an exclusive
+   in root-only `/run`; a second concurrent run fails `BUSY`, and admission also
+   fails `BUSY` if any existing staging dir's daemon or bridge unit is active or
+   its systemd status is unavailable, so a dropped holder cannot allow overlap)
+   and an exclusive
    `flock` on the fresh
    directory through a persistent SSH holder for the entire run, then copies the
    aarch64 binary, a generated `config.json`, and an empty generated

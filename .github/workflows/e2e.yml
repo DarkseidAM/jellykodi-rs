@@ -139,6 +139,8 @@ jobs:
     needs: [rust, python, host, parity-offline, kodi-container, live-parity]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    # Credentials come from repository-level secrets (BOX_SSH_* and TS_OAUTH_*);
+    # this job does not reference the retired e2e-box environment.
     # Serialize isolated runs on the same box (no live-state mutation).
     concurrency:
       group: e2e-box

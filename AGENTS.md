@@ -101,9 +101,12 @@ builds; the `jellykodi_rs` lib target exists to support these tests.
 does not expire — each run mints a short-lived node key), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
 `BOX_SSH_HOST_KEY` (a known_hosts line for the box; the job installs it before
 SSH and fails if it is missing), `JF_URL`, `JF_TOKEN`, `JF_USER_ID` (live
-parity capture). The retired live box tier no longer uses `KODI_RPC_USER` /
-`KODI_RPC_PASS`; keep or delete those repo secrets independently. Never commit
-their values.
+parity capture). These are **repository-level** secrets: the box job no longer
+references the retired `e2e-box` environment (verified: that environment has
+no environment secrets or protection rules), so do not move required values to
+environment-only secrets. The retired live box tier no longer uses
+`KODI_RPC_USER` / `KODI_RPC_PASS`; keep or delete those repo secrets
+independently. Never commit their values.
 
 ## Box-tier procedure (isolated remote daemon)
 
@@ -125,8 +128,11 @@ daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
 DB, log). Each run holds the global `/run/jellykodi-e2e-global.lock` (root-only
 `/run`, mode 0600) plus an exclusive `flock` on its staging dir from `mktemp`
 through cleanup; a second
-concurrent box run fails `BUSY` (no overlap), and setup aborts if the lock-holder
-SSH session dies before the bridge/daemon units take ownership. A second
+concurrent box run fails `BUSY` (no overlap), and admissions also fail `BUSY`
+if any existing staging dir's daemon or bridge unit is still active or its
+status is unavailable (covering holder-SSH loss while detached units remain
+alive). Setup aborts if the lock-holder SSH session dies before the
+bridge/daemon units take ownership. A second
 sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct
 `systemd-network` identity (uid/gid 193, not the candidate's 65534) and listens
 on `bridge/bridge.sock` (mode 0600 inside the `systemd-network`-owned `bridge/`

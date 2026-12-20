@@ -111,6 +111,9 @@ def test_locked_temp_command_allocates_and_holds_flock():
     assert "/tmp/" not in isolated.GLOBAL_LOCK
     assert isolated.GLOBAL_LOCK in cmd
     assert "exec 9>>" in cmd and "flock -n 9" in cmd and "echo BUSY" in cmd
+    assert "ActiveState" in cmd and "LoadState" in cmd
+    assert "$unit\" \"$unit-bridge\"" in cmd
+    assert "active|activating|deactivating|reloading" in cmd
     assert "mktemp -d /tmp/jellykodi-e2e-XXXXXX" in cmd
     assert "printf '%s\\n' \"$d\"" in cmd
     assert "exec flock -x \"$d\"" in cmd
