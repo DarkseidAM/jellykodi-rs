@@ -99,6 +99,26 @@ def _poll(check, timeout: float = 30.0, interval: float = 0.2):
     raise AssertionError(f"condition not met within {timeout:.0f}s")
 
 
+def test_run_plugin_surfaces_unexpected_addon_exceptions(kodi_home, recorder, monkeypatch):
+    from e2e.harness import addon as addon_harness
+
+    class _CrashingAddon:
+        def main(self):
+            raise RuntimeError("unexpected addon crash")
+
+        def _fail_dir(self):
+            recorder.end_of_directory.append(
+                {"handle": 42, "succeeded": False, "updateListing": False}
+            )
+
+    monkeypatch.setattr(
+        addon_harness, "load_addon_module", lambda *a, **k: _CrashingAddon()
+    )
+    with pytest.raises(RuntimeError, match="unexpected addon crash"):
+        addon_harness.run_plugin(kodi_home.addon_dir, recorder, {"mode": "widget"})
+    assert recorder.end_of_directory[-1]["succeeded"] is False
+
+
 # ------------------------------------------------- Step 1: restart recovery
 
 

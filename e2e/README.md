@@ -11,8 +11,8 @@ All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
 
 | Command | What it runs | What it proves |
 | --- | --- | --- |
-| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (61 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
-| `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (13 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
+| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (72 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
+| `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (15 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
 | `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, runs the fake Jellyfin and real Kodi as containers on a dedicated bridge network (only Kodi's webserver is published, on host loopback), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown removes only the containers/network this run created; the machine's production Docker stack is untouched. |
 | `scripts/e2e.sh box` | `bash e2e/box/deploy.sh` + `python3 e2e/box/smoke.py` (one `E2E_DEPLOY_ID`) | **Live CoreELEC box tier**: backup-then-deploy of the add-on onto the real set-top box over SSH, then behavioral smoke checks. Any deploy/smoke failure runs `e2e/box/rollback.sh` for that same deploy id. |
 | `scripts/e2e.sh all` | tier0 + parity in one pytest pass | The host-provable subset (no Docker, no box). |
@@ -54,7 +54,7 @@ e2e/
   fixtures/
     library.py           # fabricated library (movies, multi-library series, multi-version, boxsets…)
     shapes/              # committed real-server shape snapshots (shape strings only)
-  tests/                 # Tier 0 host suite (61 tests)
+  tests/                 # Tier 0 host suite (72 tests)
   parity/                # capture_shapes.py (live capture) + test_parity.py (offline comparison)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker tier
   box/                   # deploy.sh, rollback.sh, smoke.py — live CoreELEC box tier
@@ -110,9 +110,9 @@ parses unchanged and gets the production defaults:
 | --- | --- | --- |
 | `widget_now_timeout_secs` | `25` | Timeout for the interactive widget refresh (`REFRESH_WIDGETS`). |
 | `widget_prime_timeout_secs` | `80` | Timeout for the startup widget prime (`PRIME_WIDGETS`). |
-| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff. |
-| `ws_reconnect_max_ms` | `60000` | Maximum WebSocket reconnect backoff. |
-| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints. The E2E config sets it to `0` so delta tests are deterministic; production keeps the 5 s default via serde. |
+| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff (1..3600000 ms). |
+| `ws_reconnect_max_ms` | `60000` | Maximum WebSocket reconnect backoff (1..3600000 ms). |
+| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s). The E2E config sets it to `0` so delta tests are deterministic; production keeps the 5 s default via serde. |
 
 ## Harness environment variables
 
@@ -241,14 +241,12 @@ retracted. Use an idle device and avoid library changes during the run.
 
 ## Shim fixes that landed with the harness
 
-`plugin.video.jellykodi/*` is unmodified except for these three fixes the
+`plugin.video.jellykodi/*` is unmodified except for these two fixes the
 harness surfaced:
 
-1. Version-dialog cancel now ends the directory via `_fail_dir()` — never
-   `Dialog()` from a widget/plugin directory context (SIGSEGV on Back).
-2. Up Next notify is gated on `System.HasAddon(service.upnext)` — the whole
+1. Up Next notify is gated on `System.HasAddon(service.upnext)` — the whole
    round trip (send *and* payload consumption) is skipped when Up Next is not
    installed.
-3. The daemon respawn path closes its log handles (`_close_daemon_log`) —
+2. The daemon respawn path closes its log handles (`_close_daemon_log`) —
    exactly one live `daemon.log` handle per daemon spawn, closed before a
    respawn reassigns it and at service exit.

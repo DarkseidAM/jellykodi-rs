@@ -153,7 +153,7 @@ class ResolvePlaybackTest(KodiTest):
             "Choose Version", ["4K Remux", "1080p WEB-DL"]
         )
         self.plugin.setResolvedUrl.assert_called_once_with(42, False, self.list_item)
-        self.plugin.endOfDirectory.assert_called_once_with(42, succeeded=False, updateListing=False)
+        self.plugin.endOfDirectory.assert_not_called()
         self.gui.Window.assert_not_called()
         self.xbmc.executebuiltin.assert_not_called()
 

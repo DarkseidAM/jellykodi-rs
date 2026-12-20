@@ -2,6 +2,9 @@ use crate::error::{JellyError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+const MAX_WS_RECONNECT_MS: u64 = 3_600_000;
+const MAX_KODISYNC_PUBLISH_DELAY_SECS: i64 = 3_600;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
@@ -102,15 +105,24 @@ impl Config {
                 "user_id and access_token are required".into(),
             ));
         }
-        if cfg.kodisync_publish_delay_secs < 0 {
-            return Err(JellyError::Config(
-                "kodisync_publish_delay_secs must be >= 0".into(),
-            ));
+        if cfg.kodisync_publish_delay_secs < 0
+            || cfg.kodisync_publish_delay_secs > MAX_KODISYNC_PUBLISH_DELAY_SECS
+        {
+            return Err(JellyError::Config(format!(
+                "kodisync_publish_delay_secs must be between 0 and {MAX_KODISYNC_PUBLISH_DELAY_SECS}"
+            )));
         }
         if cfg.ws_reconnect_initial_ms == 0 || cfg.ws_reconnect_max_ms == 0 {
             return Err(JellyError::Config(
                 "ws_reconnect_initial_ms and ws_reconnect_max_ms must be > 0".into(),
             ));
+        }
+        if cfg.ws_reconnect_initial_ms > MAX_WS_RECONNECT_MS
+            || cfg.ws_reconnect_max_ms > MAX_WS_RECONNECT_MS
+        {
+            return Err(JellyError::Config(format!(
+                "ws_reconnect_initial_ms and ws_reconnect_max_ms must be <= {MAX_WS_RECONNECT_MS}"
+            )));
         }
         Ok(cfg)
     }
@@ -217,6 +229,51 @@ mod tests {
             std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
             let err = Config::load(&path).unwrap_err();
             assert!(err.to_string().contains("ws_reconnect"));
+        }
+    }
+
+    #[test]
+    fn reconnect_and_publish_delay_bounds_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = Config {
+            user_id: "user".into(),
+            access_token: "token".into(),
+            ..Config::default()
+        };
+        let accepted = Config {
+            ws_reconnect_initial_ms: MAX_WS_RECONNECT_MS,
+            ws_reconnect_max_ms: MAX_WS_RECONNECT_MS,
+            kodisync_publish_delay_secs: MAX_KODISYNC_PUBLISH_DELAY_SECS,
+            ..base.clone()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&accepted).unwrap()).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.ws_reconnect_initial_ms, MAX_WS_RECONNECT_MS);
+        assert_eq!(loaded.ws_reconnect_max_ms, MAX_WS_RECONNECT_MS);
+        assert_eq!(
+            loaded.kodisync_publish_delay_secs,
+            MAX_KODISYNC_PUBLISH_DELAY_SECS
+        );
+
+        for (initial, max, delay) in [
+            (MAX_WS_RECONNECT_MS + 1, MAX_WS_RECONNECT_MS, 5),
+            (MAX_WS_RECONNECT_MS, MAX_WS_RECONNECT_MS + 1, 5),
+            (1_000, 60_000, MAX_KODISYNC_PUBLISH_DELAY_SECS + 1),
+        ] {
+            let rejected = Config {
+                ws_reconnect_initial_ms: initial,
+                ws_reconnect_max_ms: max,
+                kodisync_publish_delay_secs: delay,
+                ..base.clone()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&rejected).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err().to_string();
+            if delay > MAX_KODISYNC_PUBLISH_DELAY_SECS {
+                assert!(err.contains("kodisync_publish_delay_secs"), "{err}");
+            } else {
+                assert!(err.contains("ws_reconnect"), "{err}");
+            }
         }
     }
 

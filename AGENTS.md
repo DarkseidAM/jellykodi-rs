@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (61 tests)
+  tests/                 # Tier 0 host suite (72 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # deploy.sh, rollback.sh, smoke.py — live CoreELEC box tier
@@ -57,7 +57,7 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; on failure, failing tests' `daemon.log` (plus any `*.log` shim/service log in the temp profile) is stashed into `e2e-artifacts/` and uploaded. |
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
 | `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
-| `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch. Bounded by a 10-minute job timeout. |
+| `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch (manual dispatch only from `main`, job behind the `live-parity` environment). Bounded by a 10-minute job timeout. |
 | `box` | ❌ skipped | ✅ blocking | Deploy + smoke on the live CoreELEC box (`environment: e2e-box` = human approval gate; delete that line for unattended tag runs). Also on manual dispatch with `run_box`. |
 | `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
 
@@ -78,9 +78,9 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | --- | --- | --- |
 | `widget_now_timeout_secs` | `25` | Interactive widget refresh (`REFRESH_WIDGETS`) timeout. |
 | `widget_prime_timeout_secs` | `80` | Startup widget prime (`PRIME_WIDGETS`) timeout. |
-| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff. |
-| `ws_reconnect_max_ms` | `60000` | Max WebSocket reconnect backoff. |
-| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (E2E sets `0` for deterministic delta tests). |
+| `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff (1..3600000 ms). |
+| `ws_reconnect_max_ms` | `60000` | Max WebSocket reconnect backoff (1..3600000 ms). |
+| `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
 
 Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
 `KODI_RPC_USER`, `KODI_RPC_PASS`, `E2E_BOX_FULL`, `E2E_BOX_WIDGET_BUDGET_SECS`,

@@ -15,6 +15,10 @@ fn initial_backoff(tuning: &crate::state::Tuning) -> std::time::Duration {
     tuning.ws_reconnect_initial.min(tuning.ws_reconnect_max)
 }
 
+fn next_backoff(current: std::time::Duration, max: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(max)
+}
+
 pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
     let tuning = state.tuning();
     let initial = initial_backoff(&tuning);
@@ -30,7 +34,7 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
             }
         }
         sleep(backoff).await;
-        backoff = (backoff * 2).min(tuning.ws_reconnect_max);
+        backoff = next_backoff(backoff, tuning.ws_reconnect_max);
     }
 }
 
@@ -123,5 +127,24 @@ mod tests {
     fn default_initial_backoff_is_unchanged() {
         let tuning = Tuning::default();
         assert_eq!(initial_backoff(&tuning), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn next_backoff_doubles_and_clamps_to_the_configured_maximum() {
+        assert_eq!(
+            next_backoff(Duration::from_millis(500), Duration::from_millis(800)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_millis(500), Duration::from_secs(60)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn next_backoff_saturates_instead_of_overflowing() {
+        let max = Duration::from_millis(u64::MAX);
+        assert_eq!(next_backoff(Duration::MAX, max), max);
+        assert_eq!(next_backoff(max, max), max);
     }
 }

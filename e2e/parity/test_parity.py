@@ -8,9 +8,10 @@ Comparison contract (Task 16 brief, Step 2): for every shape file, the fake
 must produce every entry the real server produced — ``missing = real - fake``
 FAILS — while ``fake - real`` only warns, so over-wide fakes stay visible.
 Both sides go through :func:`diffable`, the documented comparison view:
-``<key>`` placeholders are structural markers (excluded), and int/float
-collapse to ``num`` because JSON has a single number type.  The shapes
-themselves are ``"<json.path>:<type>"`` strings only — never values.
+terminal ``<key>`` placeholders are structural markers (excluded), static
+fields beneath a collapsed key stay comparable, and int/float collapse to
+``num`` because JSON has a single number type.  The shapes themselves are
+``"<json.path>:<type>"`` strings only — never values.
 
 The last tests are a leak-guard self-test for the capture script's denylist
 machinery (fabricated data only), so the guard cannot rot silently offline.
@@ -127,6 +128,30 @@ def test_redirect_origins_normalize_default_ports():
     assert _origin("http://example.test/x") == _origin("http://example.test:80/y")
     assert _origin("http://example.test") != _origin("https://example.test")
     assert _origin("https://example.test:8443") != _origin("https://example.test")
+
+
+def test_dynamic_map_static_children_stay_comparable():
+    # Static fields beneath a collapsed <key> are schema, not data: a real
+    # shape entry the fake lacks must remain in `missing`. Terminal <key>
+    # entries stay excluded as structural markers.
+    real = {
+        "UserItemDataMap.<key>.Played:bool",
+        "UserItemDataMap.<key>.LastPlayedDate:str",
+        "ProviderIds.<key>:str",
+        "ImageBlurHashes.<key>.<key>:str",
+    }
+    fake = {
+        "ProviderIds.<key>:str",
+        "ImageBlurHashes.<key>.<key>:str",
+    }
+    comparable = named(real)
+    assert "UserItemDataMap.<key>.Played:bool" in comparable
+    assert "UserItemDataMap.<key>.LastPlayedDate:str" in comparable
+    assert "ProviderIds.<key>:str" not in comparable
+    assert "ImageBlurHashes.<key>.<key>:str" not in comparable
+    missing = diffable(real) - diffable(fake)
+    assert "UserItemDataMap.<key>.Played:bool" in missing
+    assert "UserItemDataMap.<key>.LastPlayedDate:str" in missing
 
 
 def test_dynamic_keys_never_reach_output():

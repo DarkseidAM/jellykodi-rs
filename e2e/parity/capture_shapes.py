@@ -761,18 +761,33 @@ def assert_no_leaks(files: dict, values: set, dyn_keys: set, secrets: set, schem
 
 
 def named(entries) -> set:
-    """Schema-named entries (no ``<key>`` placeholders) — the comparable surface.
+    """Schema-named entries — the comparable surface for parity diffs.
 
-    Placeholder entries are excluded from parity diffs BY DESIGN: a ``<key>``
-    collapses many distinct dynamic keys into one token, so it is a structural
-    marker, not a comparable identifier.  The denylist and grammar assertions
-    above govern them instead.  Under the collapse rule only demonstrably
+    Entries ending in a ``<key>`` placeholder (``ProviderIds.<key>:str``,
+    ``ImageBlurHashes.<key>.<key>:str``) are excluded from parity diffs BY
+    DESIGN: a ``<key>`` collapses many distinct dynamic keys into one token, so
+    a terminal dynamic key is a structural marker, not a comparable field
+    identifier.  The denylist and grammar assertions above govern them instead.
+
+    A static field name beneath a collapsed key
+    (``UserItemDataMap.<key>.Played:bool``) IS schema and stays comparable:
+    real-only fields the fake does not model must still fail the strict
+    ``missing = real - fake`` gate.  Under the collapse rule only demonstrably
     dynamic keys become ``<key>`` — a static field name is kept even when the
     same string appears as a value — so every field name survives into the
-    named set (real-only fields the fake does not model included), which is
-    exactly what makes ``missing = real - fake`` enforce coverage.
+    comparable set (real-only fields the fake does not model included).
     """
-    return {e for e in entries if DYN not in e}
+    out = set()
+    for e in entries:
+        path = e.rsplit(":", 1)[0]
+        segments = [seg.removesuffix("[]") for seg in path.split(".")]
+        if DYN not in segments:
+            out.add(e)
+            continue
+        first_dynamic = segments.index(DYN)
+        if any(seg != DYN for seg in segments[first_dynamic + 1:]):
+            out.add(e)
+    return out
 
 
 def diffable(entries) -> set:

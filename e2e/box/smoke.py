@@ -231,6 +231,36 @@ def log_new_bytes(box: Box, path: str, offset: int) -> str:
     return box.ssh(f"cat '{path}' 2>/dev/null || true")
 
 
+def playing_file_item_id(file_url: str) -> str:
+    """Return the exact item id encoded in a playing file URL, or ``""``.
+
+    Plugin URLs carry the id in the ``id`` query parameter; resolved stream
+    URLs carry it as the ``/Videos/<id>/...`` path segment. Compare the parsed
+    value exactly, never by substring: item id ``1`` must not match ``10``.
+    """
+    if not file_url:
+        return ""
+    parts = urllib.parse.urlsplit(file_url)
+    query_ids = urllib.parse.parse_qs(parts.query).get("id") or []
+    if query_ids:
+        return query_ids[0]
+    marker = "/Videos/"
+    if marker in parts.path:
+        return urllib.parse.unquote(parts.path.split(marker, 1)[1].split("/", 1)[0])
+    return ""
+
+
+def started_event_item_id(line: str) -> str:
+    """Return ``item=<id>`` from a daemon ``event=started`` log line, or ``""``."""
+    tokens = line.split()
+    if "event=started" not in tokens:
+        return ""
+    for token in tokens:
+        if token.startswith("item="):
+            return token[len("item="):]
+    return ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--full", action="store_true",
@@ -509,10 +539,7 @@ def main() -> int:
                 # makes default.py's resolve_play start at 0 and skip its modal
                 # RESUME prompt.
                 play_file = target["file"]
-                target_item_id = (
-                    urllib.parse.parse_qs(urllib.parse.urlsplit(play_file).query).get("id")
-                    or [""]
-                )[0]
+                target_item_id = playing_file_item_id(play_file)
                 if "resume=" not in play_file:
                     play_file += "&resume=false" if "?" in play_file else "?resume=false"
                 opened = rpc.call("Player.Open", {"item": {"file": play_file}}) == "OK"
@@ -545,7 +572,10 @@ def main() -> int:
                                  {"playerid": playerid, "properties": ["file"]})
                         or {}).get("item") or {}
                 played_file = item.get("file") or ""
-                correlated = bool(target_item_id) and target_item_id in played_file
+                correlated = (
+                    bool(target_item_id)
+                    and playing_file_item_id(played_file) == target_item_id
+                )
                 check("play.opened_item_playing", correlated,
                       "playing file references the opened item" if correlated
                       else "playing file does not reference the opened item")
@@ -556,11 +586,12 @@ def main() -> int:
                 def started_session():
                     nonlocal psid
                     for line in log_new_bytes(box, DAEMON_LOG, daemon_log_off).splitlines():
-                        if "event=started" in line and f"item={target_item_id}" in line:
-                            match = re.search(r"psid=(\S+)", line)
-                            if match and match.group(1):
-                                psid = match.group(1)
-                                return True
+                        if not target_item_id or started_event_item_id(line) != target_item_id:
+                            continue
+                        match = re.search(r"psid=(\S+)", line)
+                        if match and match.group(1):
+                            psid = match.group(1)
+                            return True
                     return False
 
                 try:
@@ -593,7 +624,8 @@ def main() -> int:
                         detail = f"ownership check failed; left playback running ({exc})"
                     else:
                         detail = ""
-                    if current_file and target_item_id and target_item_id in current_file:
+                    if (current_file and target_item_id
+                            and playing_file_item_id(current_file) == target_item_id):
                         try:
                             rpc.call("Player.Stop", {"playerid": playerid})
                             check("play.cleanup_owned_player", True,
@@ -658,7 +690,7 @@ def release_inherited_box_lock(box: Box) -> None:
               "E2E_DEPLOY_ID/E2E_DEPLOY_TOKEN missing or invalid; box lock left held")
         return
     owner = f"{deploy_id}:{token}"
-    pending = f"/storage/backup/jellykodi-e2e-{deploy_id}/qualification-pending"
+    pending = f"{BACKUP_DIR}/jellykodi-e2e-{deploy_id}/qualification-pending"
     try:
         out = box.ssh(
             f"exec 9>>'{BOX_MUTEX}'; "
@@ -666,16 +698,19 @@ def release_inherited_box_lock(box: Box) -> None:
             f"if [ \"$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi; sleep 1; done; "
             f"if [ -d '{BOX_LOCK}' ]; then echo legacy; "
             f"elif [ -f '{BOX_CLAIM}' ]; then echo claim-active; "
-            f"else "
+            f"elif [ -f '{BOX_LOCK}' ]; then "
+            f"if [ \"$(cat '{BOX_LOCK}' 2>/dev/null)\" != '{owner}' ]; then echo foreign; exit 0; fi; "
             f"if [ -f '{pending}' ]; then "
+            f"if [ \"$(cat '{pending}' 2>/dev/null)\" != '{owner}' ]; then echo foreign; exit 0; fi; "
             f"if ! rm -f '{pending}'; then echo pending-remove-failed; exit 0; fi; "
             f"fi; "
-            f"if [ -f '{BOX_LOCK}' ]; then "
-            f"if [ \"$(cat '{BOX_LOCK}' 2>/dev/null)\" = '{owner}' ]; then "
             f"if rm -f '{BOX_LOCK}'; then echo released; "
             f"else echo release-failed; exit 1; fi; "
-            f"else echo foreign; fi; "
-            f"else echo absent; fi; "
+            f"else "
+            f"if [ -f '{pending}' ]; then "
+            f"if [ \"$(cat '{pending}' 2>/dev/null)\" != '{owner}' ]; then echo foreign; exit 0; fi; "
+            f"if ! rm -f '{pending}'; then echo pending-remove-failed; exit 0; fi; "
+            f"fi; echo absent; "
             f"fi"
         )
     except (RuntimeError, subprocess.TimeoutExpired) as exc:

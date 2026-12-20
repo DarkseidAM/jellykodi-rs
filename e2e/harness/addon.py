@@ -36,6 +36,7 @@ def run_plugin(addon_dir, recorder, query, argv3="", handle=42):
         module.main()
     except Exception:
         module._fail_dir()
+        raise
     return module
 
 

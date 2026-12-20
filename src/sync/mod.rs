@@ -36,7 +36,12 @@ const SQLITE_COMMIT_EVERY: usize = 4500;
 /// A checkpoint taken at request time can sit past an item that is not visible yet.
 /// The delay comes from `Config::kodisync_publish_delay_secs` via `AppState::tuning()`.
 fn delta_checkpoint_at(started: chrono::DateTime<Utc>, delay_secs: i64) -> String {
-    (started - chrono::Duration::seconds(delay_secs)).to_rfc3339()
+    let delay = chrono::Duration::try_seconds(delay_secs.max(0))
+        .unwrap_or_else(chrono::Duration::zero);
+    started
+        .checked_sub_signed(delay)
+        .unwrap_or(started)
+        .to_rfc3339()
 }
 
 /// Refuse to replace a populated library with a suspiciously smaller build (partial
@@ -1587,6 +1592,18 @@ mod tests {
         assert_eq!(
             saved.timestamp(),
             (started - chrono::Duration::seconds(5)).timestamp()
+        );
+    }
+
+    #[test]
+    fn extreme_publish_delay_does_not_panic_in_checkpoint() {
+        let started = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(delta_checkpoint_at(started, i64::MAX), started.to_rfc3339());
+        assert_eq!(
+            delta_checkpoint_at(started, -1),
+            started.to_rfc3339()
         );
     }
 

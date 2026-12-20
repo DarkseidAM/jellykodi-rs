@@ -68,14 +68,18 @@ PLAY_ITEM_ID = "jf-movie-multi"
 PLAY_PLUGIN_URL = f"plugin://{ADDON_ID}/?mode=play&id={PLAY_ITEM_ID}"
 EXPECTED_STREAM_URL = f"{FAKE_URL}/Videos/{PLAY_ITEM_ID}/stream"
 
-# List.Fields entries that carry the InfoTagVideo setter output. Not every
-# build exposes every name (uniqueid/runtime/tagline/sorttitle vary); we
-# intersect with the introspected enum and assert what this build can carry.
-DESIRED_LIST_FIELDS = [
+# List.Fields entries that carry the InfoTagVideo setter output.
+# REQUIRED_LIST_FIELDS back the setter assertions below: if a Kodi build does
+# not expose one, the tier must FAIL explicitly rather than silently skip the
+# assertion. sorttitle/tagline are requested when exposed but no check depends
+# on them.
+REQUIRED_LIST_FIELDS = [
     "title", "year", "plot", "genre", "studio", "mpaa", "rating", "resume",
-    "cast", "uniqueid", "sorttitle", "tagline", "runtime", "streamdetails",
+    "cast", "uniqueid", "runtime", "streamdetails",
     "showtitle", "season", "episode",
 ]
+OPTIONAL_LIST_FIELDS = ["sorttitle", "tagline"]
+DESIRED_LIST_FIELDS = REQUIRED_LIST_FIELDS + OPTIONAL_LIST_FIELDS
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -181,8 +185,16 @@ def main() -> int:
         or find_string_enum(types.get("Item.Fields.Base"))
     )
     props = [p for p in DESIRED_LIST_FIELDS if not list_fields or p in list_fields]
+    missing_required = [p for p in REQUIRED_LIST_FIELDS if p not in props]
+    missing_optional = [p for p in OPTIONAL_LIST_FIELDS if p not in props]
     print(f"[kodi] introspect: {len(methods)} methods, {len(types)} types; "
           f"requesting list fields {props}", flush=True)
+    check("introspect.required_list_fields", not missing_required,
+          f"missing={missing_required}" if missing_required
+          else f"all {len(REQUIRED_LIST_FIELDS)} required fields exposed")
+    if missing_optional:
+        print(f"[kodi] introspect: optional list fields not exposed: "
+              f"{missing_optional}", flush=True)
 
     # ---- group 1: the shipped addon is installed and enabled -------------
     addon_result = rpc.call(
@@ -204,7 +216,7 @@ def main() -> int:
     print(f"[kodi] pre-swap GetMovies: {first_titles}", flush=True)
     if SYNC_GATE:
         check("library.pre_swap_empty",
-              not set(EXPECTED_MOVIE_TITLES).issubset(set(first_titles)),
+              not first_titles,
               f"library must be empty before the gated sync swaps: {first_titles}")
         pathlib.Path(SYNC_GATE).touch()
         print(f"[kodi] sync gate opened ({SYNC_GATE})", flush=True)
@@ -383,15 +395,13 @@ def main() -> int:
             print("[kodi] widget streamdetails empty (fake data model) — "
                   "setters covered by play.setters.addVideoStream/addAudioStream",
                   flush=True)
-        if "uniqueid" in props:
-            unique_ids = movie_1080.get("uniqueid") or {}
-            check("setters.setUniqueIDs",
-                  "tt0000001" in set(unique_ids.values()),
-                  f"uniqueid={unique_ids}")
-        if "runtime" in props:
-            check("setters.setDuration",
-                  movie_1080.get("runtime") == 5400,
-                  f"runtime={movie_1080.get('runtime')!r}")
+        unique_ids = movie_1080.get("uniqueid") or {}
+        check("setters.setUniqueIDs",
+              "tt0000001" in set(unique_ids.values()),
+              f"uniqueid={unique_ids}")
+        check("setters.setDuration",
+              movie_1080.get("runtime") == 5400,
+              f"runtime={movie_1080.get('runtime')!r}")
 
         # setTvShowTitle / setSeason / setEpisode only fire on episode items.
         # All three land in `showtitle`/`season`/`episode` list fields, and
