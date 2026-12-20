@@ -678,6 +678,15 @@ def ensure_lock_holder(proc: subprocess.Popen | None) -> None:
         raise RuntimeError("staging lock holder is no longer running; aborting setup")
 
 
+def require_root_ssh(uid_output: str) -> None:
+    uid = uid_output.strip()
+    if uid != "0":
+        raise RuntimeError(
+            f"isolated box tier requires a root SSH user (got uid {uid!r}); "
+            "systemd-run, chown, and the /run global lock require root"
+        )
+
+
 def cleanup_units(box: RemoteBox, unit: str, unit_bridge: str) -> dict[str, tuple[bool, str]]:
     """Attempt each unit stop independently; fail closed on either error."""
     out: dict[str, tuple[bool, str]] = {}
@@ -724,8 +733,9 @@ def main() -> int:
     live_before = {}
     try:
         print(f"[box] isolated remote-daemon test on {box.target}", flush=True)
-        box.run("echo ok", timeout=30)
-        check("ssh.key_auth", True, "BatchMode ssh succeeded")
+        uid = box.run("id -u", timeout=30)
+        check("ssh.key_auth", True, f"BatchMode ssh succeeded (uid {uid})")
+        require_root_ssh(uid)
         reclaimed = box.run(stale_reclaim_command(), timeout=30)
         check("box.stale_staging_reclaimed", True, reclaimed or "none")
 

@@ -18,7 +18,7 @@ All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
 
 | Command | What it runs | What it proves |
 | --- | --- | --- |
-| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (92 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
+| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (93 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
 | `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (15 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
 | `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, runs the fake Jellyfin and real Kodi as containers on a dedicated bridge network (only Kodi's webserver is published, on host loopback), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown removes only the containers/network this run created; the machine's production Docker stack is untouched. |
 | `scripts/e2e.sh box` | `scripts/e2e.sh box` (set `BINARY=<path>` to pin a binary; see below) | **Isolated CoreELEC box tier**: starts the candidate aarch64 daemon as a sandboxed `nobody` systemd transient unit in a fresh `/tmp` temp directory on the box, against a runner-hosted fake Jellyfin (SSH reverse tunnel) and fake Kodi APIs (existing `xbmc*` stubs), with temp config/socket/DB/staging/map paths. Proves the candidate runs on the real CoreELEC device without modifying or playing on the live Kodi installation. |
@@ -63,7 +63,7 @@ e2e/
   fixtures/
     library.py           # fabricated library (movies, multi-library series, multi-version, boxsets…)
     shapes/              # committed real-server shape snapshots (shape strings only)
-  tests/                 # Tier 0 host suite (92 tests)
+  tests/                 # Tier 0 host suite (93 tests)
   parity/                # capture_shapes.py (live capture) + test_parity.py (offline comparison)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker tier
   box/                   # isolated.py — isolated remote-daemon CoreELEC box tier
@@ -130,7 +130,7 @@ Names and purposes only — never commit real values:
 | Variable | Read by | Purpose |
 | --- | --- | --- |
 | `BOX_SSH_HOST` | `e2e/box/isolated.py` | Tailscale address of the CoreELEC box (required for the box tier). |
-| `BOX_SSH_USER` | `e2e/box/isolated.py` | SSH user for the box (default `root`). |
+| `BOX_SSH_USER` | `e2e/box/isolated.py` | SSH user for the box — must be `root` (default `root`); root is required for transient systemd units, chown, and the root-only `/run` global lock. |
 | `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host loopback port for real-Kodi JSON-RPC in the container tier (default `8080`). |
 | `JELLYKODI_E2E_NETWORK` | `e2e/kodi_container/run.sh` | Docker bridge network for the container tier (default `jellykodi-e2e-net`; the fake runs in a container on it, never on a host interface). |
 | `JELLYKODI_E2E_FAKE_CONTAINER` | `e2e/kodi_container/run.sh` | Container name for the tier's fake Jellyfin (default `jellykodi-e2e-fake`; also the hostname the sidecar resolves). |

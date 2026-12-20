@@ -163,6 +163,13 @@ def test_ensure_lock_holder_aborts_when_holder_exits():
         isolated.ensure_lock_holder(SimpleNamespace(poll=lambda: 1))
 
 
+def test_require_root_ssh_rejects_non_root_users():
+    isolated.require_root_ssh("0\n")
+    for bad in ("1", "1000\n", "", "root"):
+        with pytest.raises(RuntimeError, match="root SSH user"):
+            isolated.require_root_ssh(bad)
+
+
 def test_cleanup_units_attempts_bridge_even_if_main_stop_errors():
     class _Box:
         def __init__(self):

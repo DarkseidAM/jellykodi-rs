@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (92 tests)
+  tests/                 # Tier 0 host suite (93 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -82,7 +82,7 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
 
 Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
-`BOX_SSH_USER`, `JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`,
+`BOX_SSH_USER` (must be root; default root), `JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`,
 `E2E_VERBOSE`, `JF_URL`, `JF_TOKEN`, `JF_USER_ID`, `E2E_SEGMENT_SCAN_LIMIT`
 — full table in `e2e/README.md`.
 
