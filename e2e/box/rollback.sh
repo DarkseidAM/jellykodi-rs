@@ -88,7 +88,12 @@ acquire_box_lock() {
   ssh_box "command -v flock >/dev/null 2>&1" || die "flock is required on the box for the box-wide lock"
   got=$(ssh_box "
     exec 9>>'$BOX_MUTEX'
-    flock -w 5 9 || { echo lock-timeout; exit 0; }
+    i=0
+    while ! flock -n 9; do
+      i=\$((i+1))
+      if [ \"\$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi
+      sleep 1
+    done
     if [ -d '$BOX_LOCK' ]; then echo legacy-lock; exit 0; fi
     if [ -d '$BOX_CLAIM' ]; then echo legacy-claim; exit 0; fi
 
@@ -178,21 +183,44 @@ release_box_lock() {
   # claim creation, so no rollback can claim between the two removals.
   state=$(ssh_box "
     exec 9>>'$BOX_MUTEX'
-    flock -w 5 9 || { echo lock-timeout; exit 0; }
-    if [ '$BOX_CLAIM_OWNED' = 1 ]; then rm -f '$BOX_CLAIM'; fi
+    i=0
+    while ! flock -n 9; do
+      i=\$((i+1))
+      if [ \"\$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi
+      sleep 1
+    done
+    if [ '$BOX_CLAIM_OWNED' = 1 ]; then
+      if ! rm -f '$BOX_CLAIM'; then echo claim-remove-failed; exit 0; fi
+    fi
     if [ -f '$BOX_LOCK' ] && [ \"\$(cat '$BOX_LOCK' 2>/dev/null)\" = '$LOCK_OWNER' ]; then
       if rm -f '$BOX_LOCK'; then echo removed; else echo remove-failed; fi
     else
       echo absent
     fi
   ") || { log "warning: could not release the box lock (remove $BOX_LOCK manually)"; return 0; }
-  BOX_CLAIM_OWNED=0
-  BOX_LOCK_OWNED=0
   case "$state" in
-    removed) log "box lock released" ;;
-    absent) : ;;
-    lock-timeout) log "warning: timed out releasing the box lock (retry, or remove $BOX_LOCK manually)" ;;
-    remove-failed) log "warning: could not remove the box lock (remove $BOX_LOCK manually)" ;;
+    removed)
+      BOX_CLAIM_OWNED=0
+      BOX_LOCK_OWNED=0
+      log "box lock released"
+      ;;
+    absent)
+      BOX_CLAIM_OWNED=0
+      BOX_LOCK_OWNED=0
+      ;;
+    claim-remove-failed)
+      # Keep the lock and both ownership flags: the orphan claim would
+      # otherwise block every later rollback.
+      log "warning: could not remove the rollback claim; the lock is retained (manual removal needed)"
+      ;;
+    lock-timeout)
+      log "warning: timed out releasing the box lock (retry, or remove $BOX_LOCK manually)"
+      ;;
+    remove-failed)
+      # The claim is gone; retain the lock flag so the failure is not hidden.
+      BOX_CLAIM_OWNED=0
+      log "warning: could not remove the box lock (remove $BOX_LOCK manually)"
+      ;;
     *) log "warning: unexpected box lock state: $state" ;;
   esac
 }
@@ -362,7 +390,7 @@ systemctl start kodi
 i=0
 while [ \$i -lt 30 ]; do
   if systemctl is-active --quiet kodi; then
-    rm -f "\$GROUP/deploying"
+    rm -f "\$GROUP/qualification-pending" "\$GROUP/deploying"
     echo "kodi is active"
     exit 0
   fi

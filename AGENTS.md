@@ -112,9 +112,14 @@ box-wide lock at `/storage/backup/.jellykodi-e2e.lock` (plus a
 deploy, smoke and rollback across CI and local runs. Both are created
 atomically with `ln`, and every decision runs under a kernel `flock` on
 `.jellykodi-e2e.mutex`, so claim creation and removal cannot interleave; the
-flock is released automatically if a shell dies. The files are never reclaimed
-by age; a crashed rollback claim requires manual removal. `flock` is required
-on the box. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
+flock is released automatically if a shell dies. Acquisition uses a bounded
+`flock -n` retry (BusyBox-compatible). The files are never reclaimed by age; a
+crashed rollback claim requires manual removal. `flock` is required on the box.
+A deploy that retains the lock for smoke writes `qualification-pending` into
+its group; smoke or rollback removes it, and a cancelled run leaves it plus the
+held lock for the next operator to reconcile. Qualification is against the live profile:
+rollback discards unrelated library changes made during the trial, and smoke's
+Jellyfin reports cannot be retracted. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
 smoke; smoke releases it on success, rollback takes it over on failure. Remove
 the lock/claim only after confirming that no deploy, smoke or rollback is
 active (a rollback can take over a killed run's lock), and suspend new CI and

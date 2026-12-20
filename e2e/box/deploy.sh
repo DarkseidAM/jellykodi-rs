@@ -101,7 +101,12 @@ acquire_box_lock() {
     # All lock/claim reads and writes are serialized by a kernel flock; the
     # lock is released automatically when this shell exits, even on a crash.
     exec 9>>'$BOX_MUTEX'
-    flock -w 5 9 || { echo lock-timeout; exit 0; }
+    i=0
+    while ! flock -n 9; do
+      i=\$((i+1))
+      if [ \"\$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi
+      sleep 1
+    done
     if [ -d '$BOX_LOCK' ]; then echo legacy-lock; exit 0; fi
     if [ -f '$BOX_LOCK' ]; then echo \"held: \$(cat '$BOX_LOCK' 2>/dev/null || true)\"; exit 0; fi
     tmp=\$(mktemp '$BACKUP_DIR/.jellykodi-e2e.lock.XXXXXX') || { echo temp-failed; exit 0; }
@@ -141,7 +146,12 @@ release_box_lock() {
   # creation, so no rollback can claim between them.
   state=$(ssh_box "
     exec 9>>'$BOX_MUTEX'
-    flock -w 5 9 || { echo lock-timeout; exit 0; }
+    i=0
+    while ! flock -n 9; do
+      i=\$((i+1))
+      if [ \"\$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi
+      sleep 1
+    done
     if [ -f '$BOX_CLAIM' ]; then
       echo claim
     elif [ -f '$BOX_LOCK' ] && [ \"\$(cat '$BOX_LOCK' 2>/dev/null)\" = '$LOCK_OWNER' ]; then
@@ -375,14 +385,21 @@ for _ in $(seq 1 30); do
 done
 ssh_box 'systemctl is-active --quiet kodi' || die "kodi did not become active within 30s"
 
-ROLLBACK_ON_FAILURE=0
 if [ "$HOLD_LOCK_FOR_SMOKE" = "1" ]; then
+  # Record that this deployment still needs its smoke qualification. A passing
+  # smoke (or a rollback) clears it; if the run is cancelled in between, the
+  # retained lock plus this marker tell the next operator exactly what to
+  # reconcile before clearing the lock.
+  ssh_box "printf '%s\n' '$LOCK_OWNER' > '$BACKUP_DIR/$BACKUP_GROUP/qualification-pending'" \
+    || die "could not record the pending qualification marker"
   # Keep the box locked from deploy through smoke: a second run cannot deploy
   # while this run's smoke is active. Smoke releases it on success; rollback
   # takes over the same-owner lock if smoke fails.
   LOCK_RETAINED=1
   log "box lock retained for smoke (smoke releases it on success; rollback takes it over on failure)"
-else
+fi
+ROLLBACK_ON_FAILURE=0
+if [ "$HOLD_LOCK_FOR_SMOKE" != "1" ]; then
   release_box_lock
 fi
 log "deployed $BINARY to $BOX_SSH_USER@$BOX_SSH_HOST:$ADDON_DIR (backup id: $DEPLOY_ID, baseline: $BASELINE_COUNT movies)"

@@ -210,9 +210,10 @@ so CI and local runs cannot interleave writers on one box. Both files are
 created atomically with `ln`, and every lock/claim decision runs under a kernel
 `flock` (`/storage/backup/.jellykodi-e2e.mutex`), so claim creation and lock
 removal cannot interleave and the flock is released automatically if a shell
-dies. The files are never reclaimed by age; a claim left by a crashed rollback
-requires manual removal. `flock` must exist on the box (CoreELEC's BusyBox has
-it). The automated paths (CI and `scripts/e2e.sh box`) set
+dies. Acquisition uses a bounded `flock -n` retry, so BusyBox's applet is
+sufficient; `flock` must exist on the box. The files are never reclaimed by
+age; a claim left by a crashed rollback requires manual removal. The automated
+paths (CI and `scripts/e2e.sh box`) set
 `E2E_HOLD_LOCK_FOR_SMOKE=1`, so deploy retains the lock through smoke; a passing
 smoke releases it, and a failing smoke leaves it for rollback to take over via
 the same id/token. For a direct `deploy.sh` + `smoke.py` pair, export the same
@@ -224,6 +225,18 @@ after confirming that no deploy, smoke or rollback is still active (a rollback
 can take over a killed run's lock), and suspend new CI and local box operations
 until removal is complete. The `.jellykodi-e2e.mutex` file can stay in place;
 it holds no state.
+
+A deploy that retains the lock for smoke writes `qualification-pending` into
+its group; a passing smoke (or a rollback) removes it. If a run is cancelled
+after deploy, the lock stays held and the marker remains: run `rollback.sh`
+with that id/token to restore the group (it removes the marker), or — after
+verifying the candidate — remove the marker and lock manually. A new deployment
+is blocked until then.
+
+Qualification runs against the **live profile**: rollback restores the
+pre-trial Kodi DB and mapping DB, so unrelated library changes made during the
+trial are discarded. Full smoke's playback reports reach Jellyfin and cannot be
+retracted. Use an idle device and avoid library changes during the run.
 
 ## Shim fixes that landed with the harness
 

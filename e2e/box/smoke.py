@@ -658,18 +658,25 @@ def release_inherited_box_lock(box: Box) -> None:
               "E2E_DEPLOY_ID/E2E_DEPLOY_TOKEN missing or invalid; box lock left held")
         return
     owner = f"{deploy_id}:{token}"
+    pending = f"/storage/backup/jellykodi-e2e-{deploy_id}/qualification-pending"
     try:
         out = box.ssh(
             f"exec 9>>'{BOX_MUTEX}'; "
-            f"flock -w 5 9 || {{ echo lock-timeout; exit 0; }}; "
+            f"i=0; while ! flock -n 9; do i=$((i+1)); "
+            f"if [ \"$i\" -ge 5 ]; then echo lock-timeout; exit 0; fi; sleep 1; done; "
             f"if [ -d '{BOX_LOCK}' ]; then echo legacy; "
             f"elif [ -f '{BOX_CLAIM}' ]; then echo claim-active; "
-            f"elif [ -f '{BOX_LOCK}' ]; then "
+            f"else "
+            f"if [ -f '{pending}' ]; then "
+            f"if ! rm -f '{pending}'; then echo pending-remove-failed; exit 0; fi; "
+            f"fi; "
+            f"if [ -f '{BOX_LOCK}' ]; then "
             f"if [ \"$(cat '{BOX_LOCK}' 2>/dev/null)\" = '{owner}' ]; then "
             f"if rm -f '{BOX_LOCK}'; then echo released; "
             f"else echo release-failed; exit 1; fi; "
             f"else echo foreign; fi; "
-            f"else echo absent; fi"
+            f"else echo absent; fi; "
+            f"fi"
         )
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         check("box.lock_released", False, f"could not release the box lock: {exc}")
@@ -677,7 +684,7 @@ def release_inherited_box_lock(box: Box) -> None:
     state = next(
         (line for line in reversed(out.splitlines())
          if line in ("released", "absent", "foreign", "claim-active", "legacy",
-                     "lock-timeout")),
+                     "lock-timeout", "pending-remove-failed")),
         "foreign",
     )
     if state == "released":
@@ -693,6 +700,9 @@ def release_inherited_box_lock(box: Box) -> None:
     elif state == "lock-timeout":
         check("box.lock_released", False,
               "timed out waiting for the box lock mutex; retry the release")
+    elif state == "pending-remove-failed":
+        check("box.lock_released", False,
+              "could not remove the pending qualification marker; the lock is left held")
     else:
         check("box.lock_released", False,
               "box lock is held by a different invocation; remove it after confirming it is stale")
