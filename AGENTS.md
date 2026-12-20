@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (85 tests)
+  tests/                 # Tier 0 host suite (87 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -108,23 +108,33 @@ their values.
 ## Box-tier procedure (isolated remote daemon)
 
 `e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
-on the CoreELEC box. It SSHes in, creates a fresh `/tmp/jellykodi-e2e-*` dir
-(`mktemp -d`), copies the binary plus a generated temp `config.json` + empty
-`MyVideos150.db`, and starts the binary as a sandboxed transient systemd unit
-as uid/gid 65534 (`nobody`) with `ProtectSystem=strict`, `ProtectHome=yes`,
-`NoNewPrivileges=yes`, `PrivateTmp=yes`, `InaccessiblePaths=/storage/.kodi
-/storage/backup`, `BindPaths=<host-temp>:/tmp/run`,
-`RuntimeMaxSec=300`, and `ExecStopPost=+/bin/rm -rf <host-temp>`. The private
-`/tmp` plus per-run bind means concurrent runs cannot see or alter each other's
-fixtures. Every daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`,
-`staging_dir`, map DB, log). Fake Jellyfin runs on the runner and is exposed to
-the box via an SSH reverse tunnel bound to box loopback; the real shim runs on
-the runner against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over an
-SSH-forwarded local socket that reaches an in-sandbox TCP→Unix bridge. Artifact
-reads (temp DB/WAL/log) also run inside the same sandbox via
-`systemd-run --pipe`, so candidate-created symlinks cannot reach live paths. No
-live Kodi/profile/DB/socket/addon path is readable or writable, no `systemctl`
-Kodi stop/start, no `killall`, no `KODI_RPC_*` credentials, and no TV playback.
+on the CoreELEC box. It SSHes in, creates a fresh root-owned `/tmp/jellykodi-e2e-*`
+dir (`mktemp -d`, mode 0700) with a `nobody`-owned `run/` subtree and a
+root-owned `bridge/` subtree, copies the binary plus a generated temp
+`config.json` + empty `MyVideos150.db` into `run/`, and starts the binary as a
+sandboxed transient systemd unit as uid/gid 65534 (`nobody`) with
+`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
+`InaccessiblePaths=/storage/.kodi /storage/backup`,
+`BindPaths=<host-temp>/run:/tmp/run`, `RuntimeMaxSec=300`, and
+`ExecStopPost=+/bin/rm -rf <host-temp>/run`. The private `/tmp` plus per-run
+bind means concurrent runs cannot see or alter each other's fixtures. Every
+daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
+DB, log). A second sandboxed root transient unit (`<unit>-bridge`) listens on
+the root-owned `bridge/bridge.sock` (mode 0600 under a 0700 dir the candidate
+cannot reach) and forwards to the daemon's `/tmp/run/jellykodi.sock`; the
+runner's SSH local forward targets only that root-owned bridge socket. Fake
+Jellyfin runs on the runner with the unauthenticated `/__admin` control plane
+disabled (`enable_admin=False`) and is exposed to the box via an SSH reverse
+tunnel bound to box loopback; the real shim runs on the runner against
+`e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over the forwarded bridge socket.
+Artifact reads (temp DB/WAL/log) run inside the same nobody sandbox via
+`systemd-run --pipe`, so candidate-created symlinks cannot reach live or
+root-only files. Old staging dirs (>15 min) are reclaimed on the next run only
+when no matching transient unit is active/loaded. SIGTERM and SIGINT are
+deferred during cleanup so both units stop and both temp subtrees are removed.
+No live Kodi/profile/DB/socket/addon path is readable or writable, no
+`systemctl` Kodi stop/start, no `killall`, no `KODI_RPC_*` credentials, and no
+TV playback.
 
 Assertions: `STATUS` online, full sync completes into the temp DB (fabricated
 movie/series/season/episode/set fixture rows verified after fetching the temp DB

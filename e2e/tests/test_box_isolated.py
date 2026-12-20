@@ -58,7 +58,7 @@ def test_unit_name_for_temp_and_sandbox_command():
     remote_temp = "/tmp/jellykodi-e2e-AbC123"
     unit = isolated.unit_name_for_temp(remote_temp)
     assert unit == "jellykodi-e2e-AbC123"
-    cmd = isolated.systemd_run_command(unit, remote_temp, 45678)
+    cmd = isolated.systemd_run_command(unit, remote_temp)
     assert "--unit=jellykodi-e2e-AbC123" in cmd
     assert "--collect" in cmd
     assert "--quiet" in cmd
@@ -68,13 +68,31 @@ def test_unit_name_for_temp_and_sandbox_command():
     assert "ProtectHome=yes" in cmd
     assert "PrivateTmp=yes" in cmd
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
-    assert f"BindPaths={remote_temp}:/tmp/run" in cmd
+    assert f"BindPaths={remote_temp}/run:/tmp/run" in cmd
     assert "ReadWritePaths=/tmp" not in cmd
     assert "RuntimeMaxSec=300" in cmd
-    assert f"ExecStopPost=+/bin/rm -rf {remote_temp}" in cmd
+    assert f"ExecStopPost=+/bin/rm -rf {remote_temp}/run" in cmd
     assert "--setenv=NO_COLOR=1" in cmd
-    assert "python3 -c" in cmd and "45678" in cmd
+    assert "python3 -c" not in cmd
     assert "jellykodi-rs --config config.json" in cmd
+
+    bridge = isolated.bridge_run_command(unit, remote_temp)
+    assert "--unit=jellykodi-e2e-AbC123-bridge" in bridge
+    assert "ProtectSystem=strict" in bridge and "ProtectHome=yes" in bridge
+    assert "PrivateTmp=yes" in bridge
+    assert "InaccessiblePaths=/storage/.kodi /storage/backup" in bridge
+    assert f"BindPaths={remote_temp}/bridge:/tmp/bridge {remote_temp}/run:/tmp/run" in bridge
+    assert "python3 -c" in bridge and "/tmp/bridge/bridge.sock" in bridge
+    assert "/tmp/run/jellykodi.sock" in bridge
+    assert f"ExecStopPost=+/bin/rm -rf {remote_temp}/bridge" in bridge
+    assert "RuntimeMaxSec=300" in bridge
+
+
+def test_stale_reclaim_command_checks_unit_state_and_age():
+    cmd = isolated.stale_reclaim_command()
+    assert "systemctl is-active" in cmd and "LoadState" in cmd
+    assert "active|activating|deactivating|reloading" in cmd
+    assert "age" in cmd and "900" in cmd and "rm -rf" in cmd
 
 
 def test_sandbox_read_command_confines_reads_and_validates_paths():
@@ -85,7 +103,7 @@ def test_sandbox_read_command_confines_reads_and_validates_paths():
     assert "NoNewPrivileges=yes" in cmd
     assert "ProtectSystem=strict" in cmd and "ProtectHome=yes" in cmd
     assert "PrivateTmp=yes" in cmd
-    assert f"BindPaths={remote_temp}:/tmp/run" in cmd
+    assert f"BindPaths={remote_temp}/run:/tmp/run" in cmd
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
     assert "/bin/cat /tmp/run/daemon.log" in cmd
     for bad in ("/etc/passwd", "../daemon.log", "Database/../x", "a b", ""):
@@ -96,6 +114,8 @@ def test_sandbox_read_command_confines_reads_and_validates_paths():
 def test_bridge_clears_connect_timeout_for_slow_ipc_responses():
     assert "unix.settimeout(10)" in isolated.BRIDGE_PY
     assert "unix.settimeout(None)" in isolated.BRIDGE_PY
+    assert "AF_UNIX" in isolated.BRIDGE_PY
+    assert "chmod(listen_path, 0o600)" in isolated.BRIDGE_PY
 
 
 def test_build_config_keeps_every_path_inside_service_temp():
@@ -263,6 +283,39 @@ def test_sigterm_handler_is_suppressed_only_during_cleanup(monkeypatch):
     monkeypatch.setattr(isolated, "IN_CLEANUP", True)
     isolated._on_sigterm(15)  # must not interrupt cleanup
     assert isolated.TERMINATED is True
+
+    import signal
+    installed = {}
+    monkeypatch.setattr(isolated.signal, "signal",
+                        lambda sig, fn: installed.setdefault(sig, fn))
+    isolated.install_signal_handlers()
+    assert installed == {
+        signal.SIGTERM: isolated._on_sigterm,
+        signal.SIGINT: isolated._on_sigterm,
+    }
+
+
+def test_fake_jellyfin_box_mode_omits_admin_control_plane():
+    import asyncio
+    import urllib.error
+    import urllib.request
+    from e2e.fakejellyfin.app import start_fake
+    from e2e.fixtures.library import build_library
+
+    async def run():
+        fake = await start_fake(build_library(), enable_admin=False)
+        try:
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(fake.base_url + "/__admin/state", timeout=5)
+            assert exc.value.code == 404
+            with urllib.request.urlopen(
+                fake.base_url + "/System/Info/Public", timeout=5
+            ) as resp:
+                assert resp.status == 200
+        finally:
+            await fake.close()
+
+    asyncio.run(run())
 
 
 def test_remote_box_run_raises_on_ssh_failure(monkeypatch):

@@ -69,11 +69,15 @@ ADDON_SHA_RE = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 ACTIVE_UNIT_STATES = ("active", "activating", "deactivating", "reloading")
 REQUIRED_SNAPSHOT_FIELDS = ("kodi_active", "kodi_pid", "addon_sha")
 _HELPER_UNITS = itertools.count(1)
-BRIDGE_PY = """import socket, sys, threading
-listen = int(sys.argv[1]); target = sys.argv[2]
-srv = socket.socket()
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", listen))
+BRIDGE_PY = """import os, socket, sys, threading
+listen_path = sys.argv[1]; target = sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    os.unlink(listen_path)
+except FileNotFoundError:
+    pass
+srv.bind(listen_path)
+os.chmod(listen_path, 0o600)
 srv.listen(32)
 def pump(a, b):
     try:
@@ -126,8 +130,9 @@ def _on_sigterm(signum, _frame=None):
         raise Terminated(f"received signal {signum}")
 
 
-def install_sigterm_handler() -> None:
+def install_signal_handlers() -> None:
     signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigterm)
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -161,6 +166,35 @@ def unit_name_for_temp(remote_temp: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9]+", suffix):
         raise RuntimeError(f"bad temp suffix: {suffix!r}")
     return f"jellykodi-e2e-{suffix}"
+
+
+def host_run_dir(remote_temp: str) -> str:
+    validate_remote_temp(remote_temp)
+    return f"{remote_temp}/run"
+
+
+def host_bridge_dir(remote_temp: str) -> str:
+    validate_remote_temp(remote_temp)
+    return f"{remote_temp}/bridge"
+
+
+def stale_reclaim_command() -> str:
+    """Reclaim old staging dirs whose transient units are no longer active."""
+    return (
+        "now=$(date +%s); "
+        "for d in /tmp/jellykodi-e2e-*; do "
+        "  [ -d \"$d\" ] || continue; "
+        "  case \"$d\" in /tmp/jellykodi-e2e-[A-Za-z0-9]*) ;; *) continue ;; esac; "
+        "  suffix=${d##*-}; unit=jellykodi-e2e-$suffix; "
+        "  state=$(systemctl is-active \"$unit\" 2>/dev/null || true); "
+        "  load=$(systemctl show -p LoadState --value \"$unit\" 2>/dev/null || true); "
+        "  case \"$state\" in active|activating|deactivating|reloading) continue ;; esac; "
+        "  [ \"$load\" = \"loaded\" ] && continue; "
+        "  mtime=$(stat -c %Y \"$d\" 2>/dev/null || echo 0); "
+        "  age=$((now - mtime)); "
+        "  if [ \"$age\" -gt 900 ]; then rm -rf -- \"$d\" && echo \"reclaimed:$d\"; fi; "
+        "done; true"
+    )
 
 
 def build_config(remote_temp: str, remote_server_url: str) -> dict:
@@ -259,8 +293,9 @@ def snapshot_live(box: "RemoteBox") -> dict:
     return validate_snapshot(parse_snapshot(raw))
 
 
-def systemd_run_command(unit: str, remote_temp: str, proxy_port: int) -> str:
+def systemd_run_command(unit: str, remote_temp: str) -> str:
     validate_remote_temp(remote_temp)
+    run_dir = host_run_dir(remote_temp)
     props = [
         f"User={SANDBOX_UID}",
         f"Group={SANDBOX_UID}",
@@ -274,20 +309,48 @@ def systemd_run_command(unit: str, remote_temp: str, proxy_port: int) -> str:
         "ProtectKernelModules=yes",
         "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
-        f"BindPaths={remote_temp}:{SERVICE_TEMP}",
+        f"BindPaths={run_dir}:{SERVICE_TEMP}",
         "RuntimeMaxSec=300",
         "TimeoutStopSec=10",
-        f"ExecStopPost=+/bin/rm -rf {remote_temp}",
+        f"ExecStopPost=+/bin/rm -rf {run_dir}",
     ]
     args = ["systemd-run", f"--unit={unit}", "--collect", "--quiet"]
     args.extend(f"--property={prop}" for prop in props)
     args.extend(["--setenv=NO_COLOR=1", "--setenv=RUST_LOG=info"])
-    inner = (
-        f"python3 -c {shlex.quote(BRIDGE_PY)} {proxy_port} "
-        f"{SERVICE_TEMP}/jellykodi.sock >/dev/null 2>&1 &\n"
-        "exec ./bin/jellykodi-rs --config config.json >> daemon.log 2>&1"
-    )
-    args.extend(["/bin/sh", "-c", inner])
+    args.extend([
+        "/bin/sh", "-c",
+        "exec ./bin/jellykodi-rs --config config.json >> daemon.log 2>&1",
+    ])
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
+def bridge_run_command(unit: str, remote_temp: str) -> str:
+    validate_remote_temp(remote_temp)
+    bridge_unit = f"{unit}-bridge"
+    bridge_dir = host_bridge_dir(remote_temp)
+    run_dir = host_run_dir(remote_temp)
+    props = [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "InaccessiblePaths=/storage/.kodi /storage/backup",
+        f"BindPaths={bridge_dir}:/tmp/bridge {run_dir}:{SERVICE_TEMP}",
+        "RuntimeMaxSec=300",
+        "TimeoutStopSec=10",
+        f"ExecStopPost=+/bin/rm -rf {bridge_dir}",
+    ]
+    args = ["systemd-run", f"--unit={bridge_unit}", "--collect", "--quiet"]
+    args.extend(f"--property={prop}" for prop in props)
+    args.extend([
+        "/bin/sh", "-c",
+        f"exec python3 -c {shlex.quote(BRIDGE_PY)} /tmp/bridge/bridge.sock "
+        f"{SERVICE_TEMP}/jellykodi.sock",
+    ])
     return " ".join(shlex.quote(arg) for arg in args)
 
 
@@ -315,7 +378,7 @@ def sandbox_read_command(host_temp: str, unit: str, relpath: str) -> str:
         "ProtectKernelModules=yes",
         "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
-        f"BindPaths={host_temp}:{SERVICE_TEMP}",
+        f"BindPaths={host_run_dir(host_temp)}:{SERVICE_TEMP}",
         "RuntimeMaxSec=30",
     ]
     args = ["systemd-run", f"--unit={helper}", "--collect", "--quiet",
@@ -373,14 +436,14 @@ class RemoteBox:
             raise RuntimeError(f"scp failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
     def spawn_tunnel(self, local_sock: pathlib.Path, remote_port: int,
-                     local_port: int, proxy_port: int) -> subprocess.Popen:
+                     local_port: int, remote_sock: str) -> subprocess.Popen:
         proc = subprocess.Popen(
             [
                 "ssh", *SSH_OPTS, "-N",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "StreamLocalBindUnlink=yes",
                 "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}",
-                "-L", f"{local_sock}:127.0.0.1:{proxy_port}",
+                "-L", f"{local_sock}:{remote_sock}",
                 self.target,
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -433,7 +496,9 @@ def start_fake_jellyfin():
 
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(start_fake(build_library()))
+        return loop.run_until_complete(
+            start_fake(build_library(), enable_admin=False)
+        )
     finally:
         loop.close()
 
@@ -487,7 +552,7 @@ def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
 
 def main() -> int:
     RESULTS.clear()
-    install_sigterm_handler()
+    install_signal_handlers()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--host", default=os.environ.get("BOX_SSH_HOST", ""))
     ap.add_argument("--user", default=os.environ.get("BOX_SSH_USER", "root"))
@@ -509,6 +574,7 @@ def main() -> int:
     box = RemoteBox(host, args.user)
     remote_temp = ""
     unit = ""
+    unit_bridge = ""
     tunnel = None
     fake = None
     local_root = pathlib.Path(tempfile.mkdtemp(prefix="jk-box-", dir="/tmp"))
@@ -517,6 +583,8 @@ def main() -> int:
         print(f"[box] isolated remote-daemon test on {box.target}", flush=True)
         box.run("echo ok", timeout=30)
         check("ssh.key_auth", True, "BatchMode ssh succeeded")
+        reclaimed = box.run(stale_reclaim_command(), timeout=30)
+        check("box.stale_staging_reclaimed", True, reclaimed or "none")
 
         live_before = snapshot_live(box)
 
@@ -524,6 +592,9 @@ def main() -> int:
             box.run(f"mktemp -d {shlex.quote(REMOTE_TEMP_PARENT + '/jellykodi-e2e-XXXXXX')}")
         )
         unit = unit_name_for_temp(remote_temp)
+        unit_bridge = f"{unit}-bridge"
+        run_host = host_run_dir(remote_temp)
+        bridge_host = host_bridge_dir(remote_temp)
         check("box.temp_dir_created", True, f"{remote_temp} (unit {unit})")
 
         fake = start_fake_jellyfin()
@@ -533,17 +604,17 @@ def main() -> int:
             raise RuntimeError(f"fake Jellyfin is not loopback: {fake.base_url}")
 
         remote_port = find_remote_free_port(box)
-        proxy_port = find_remote_free_port(box)
-        while proxy_port == remote_port:
-            proxy_port = find_remote_free_port(box)
         remote_server_url = f"http://127.0.0.1:{remote_port}"
         config = build_config(SERVICE_TEMP, remote_server_url)
         assert_isolated_config(config, SERVICE_TEMP)
 
         box.run(
-            f"mkdir -p {shlex.quote(remote_temp + '/Database')} "
-            f"{shlex.quote(remote_temp + '/temp')} "
-            f"{shlex.quote(remote_temp + '/bin')}"
+            f"mkdir -p {shlex.quote(run_host + '/Database')} "
+            f"{shlex.quote(run_host + '/temp')} "
+            f"{shlex.quote(run_host + '/bin')} {shlex.quote(bridge_host)} && "
+            f"chmod 0700 {shlex.quote(remote_temp)} {shlex.quote(run_host)} "
+            f"{shlex.quote(bridge_host)} && "
+            f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
 
         local_home = KodiHome(local_root)
@@ -551,17 +622,29 @@ def main() -> int:
         local_config = local_root / "config.json"
         local_config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
-        box.scp_to(local_config, f"{remote_temp}/config.json")
-        box.scp_to(local_root / "MyVideos150.db", f"{remote_temp}/Database/MyVideos150.db")
-        box.scp_to(binary, f"{remote_temp}/bin/jellykodi-rs")
+        box.scp_to(local_config, f"{run_host}/config.json")
+        box.scp_to(local_root / "MyVideos150.db", f"{run_host}/Database/MyVideos150.db")
+        box.scp_to(binary, f"{run_host}/bin/jellykodi-rs")
         box.run(
-            f"chmod 0755 {shlex.quote(remote_temp + '/bin/jellykodi-rs')} && "
-            f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(remote_temp)}"
+            f"chmod 0755 {shlex.quote(run_host + '/bin/jellykodi-rs')} && "
+            f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
+
+        box.run(bridge_run_command(unit, remote_temp), timeout=30)
+        bridge_sock = f"{bridge_host}/bridge.sock"
+        deadline = time.monotonic() + 15
+        while box.run(
+            f"test -S {shlex.quote(bridge_sock)} && echo yes || echo no",
+            check=False,
+        ) != "yes":
+            if time.monotonic() >= deadline:
+                raise RuntimeError("sandbox IPC bridge socket did not appear")
+            time.sleep(0.05)
+        check("box.bridge_started", True, bridge_sock)
 
         local_sock = local_home.profile / "jellykodi.sock"
         tunnel = box.spawn_tunnel(
-            local_sock, remote_port, local_port, proxy_port
+            local_sock, remote_port, local_port, bridge_sock
         )
         deadline = time.monotonic() + 15
         while not local_sock.exists():
@@ -573,7 +656,7 @@ def main() -> int:
                 raise RuntimeError("ssh local socket forward did not appear")
             time.sleep(0.05)
 
-        box.run(systemd_run_command(unit, remote_temp, proxy_port), timeout=30)
+        box.run(systemd_run_command(unit, remote_temp), timeout=30)
         check("box.daemon_launched", True, f"systemd unit {unit}")
 
         status = wait_for_ipc_status(
@@ -596,7 +679,7 @@ def main() -> int:
         remote_db.write_bytes(box.run_bytes(sandbox_read_command(
             remote_temp, unit, "Database/MyVideos150.db")))
         wal_rel = "Database/MyVideos150.db-wal"
-        if box.run(f"test -e {shlex.quote(remote_temp + '/' + wal_rel)} && echo yes || echo no",
+        if box.run(f"test -e {shlex.quote(run_host + '/' + wal_rel)} && echo yes || echo no",
                    check=False) == "yes":
             (local_root / "remote-MyVideos150.db-wal").write_bytes(
                 box.run_bytes(sandbox_read_command(remote_temp, unit, wal_rel))
@@ -655,9 +738,14 @@ def main() -> int:
         if remote_temp:
             try:
                 validate_remote_temp(remote_temp)
-                stopped, state = _stop_unit(box, unit)
+                stopped_main, state_main = _stop_unit(box, unit)
+                stopped_bridge, state_bridge = _stop_unit(box, unit_bridge)
                 if unit:
-                    check("cleanup.unit_stopped", stopped, f"{unit} state={state!r}")
+                    check("cleanup.unit_stopped", stopped_main, f"{unit} state={state_main!r}")
+                if unit_bridge:
+                    check("cleanup.bridge_stopped", stopped_bridge,
+                          f"{unit_bridge} state={state_bridge!r}")
+                stopped = stopped_main and stopped_bridge
                 if stopped:
                     if box.run(f"test -e {shlex.quote(remote_temp)} && echo yes || echo no",
                                check=False) == "yes":

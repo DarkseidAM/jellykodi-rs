@@ -68,9 +68,11 @@ class FakeJellyfin:
     (``push_ws``, ``close``) marshal onto the server loop.
     """
 
-    def __init__(self, library: Library, bind_host: str = "127.0.0.1"):
+    def __init__(self, library: Library, bind_host: str = "127.0.0.1",
+                 enable_admin: bool = True):
         self.base_url = ""
         self._bind_host = bind_host
+        self._enable_admin = enable_admin
         self.requests: list[dict] = []
         self.ws_messages: list[dict] = []
         self.session_reports: list[dict] = []
@@ -208,7 +210,9 @@ class FakeJellyfin:
     async def _start_server(self) -> None:
         app = web.Application(middlewares=[_middleware(self)])
         app.add_routes(_routes())
-        setup_admin(app, self)
+        app[FAKE_KEY] = self
+        if self._enable_admin:
+            setup_admin(app, self)
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         site = web.TCPSite(runner, self._bind_host, 0)
@@ -218,17 +222,20 @@ class FakeJellyfin:
         self._dispatcher = asyncio.create_task(self._dispatch_ws())
 
 
-async def start_fake(library: Library, bind_host: str = "127.0.0.1") -> FakeJellyfin:
+async def start_fake(library: Library, bind_host: str = "127.0.0.1",
+                     enable_admin: bool = True) -> FakeJellyfin:
     """Start the fake server on an ephemeral port and return its handle.
 
     ``bind_host`` defaults to loopback; the Kodi container tier binds the
     Docker bridge gateway so the container can reach the fake without host
-    networking (and without exposing it to the LAN).
+    networking (and without exposing it to the LAN). ``enable_admin=False``
+    omits the unauthenticated ``/__admin`` control plane for tiers that expose
+    the listener to a candidate under test.
 
     The server runs on a dedicated daemon thread; the returned handle is safe to
     use from the caller's thread/loop, including blocking HTTP calls.
     """
-    fake = FakeJellyfin(library, bind_host=bind_host)
+    fake = FakeJellyfin(library, bind_host=bind_host, enable_admin=enable_admin)
     thread = threading.Thread(target=fake._serve, name="fake-jellyfin", daemon=True)
     fake._thread = thread
     thread.start()

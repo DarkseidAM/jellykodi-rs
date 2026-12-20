@@ -12,7 +12,7 @@ All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
 
 | Command | What it runs | What it proves |
 | --- | --- | --- |
-| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (85 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
+| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (87 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
 | `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (15 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
 | `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, runs the fake Jellyfin and real Kodi as containers on a dedicated bridge network (only Kodi's webserver is published, on host loopback), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown removes only the containers/network this run created; the machine's production Docker stack is untouched. |
 | `scripts/e2e.sh box` | `python3 e2e/box/isolated.py --binary target/release/jellykodi-rs` | **Isolated CoreELEC box tier**: starts the candidate aarch64 daemon as a sandboxed `nobody` systemd transient unit in a fresh `/tmp` temp directory on the box, against a runner-hosted fake Jellyfin (SSH reverse tunnel) and fake Kodi APIs (existing `xbmc*` stubs), with temp config/socket/DB/staging/map paths. Proves the candidate runs on the real CoreELEC device without modifying or playing on the live Kodi installation. |
@@ -55,7 +55,7 @@ e2e/
   fixtures/
     library.py           # fabricated library (movies, multi-library series, multi-version, boxsets…)
     shapes/              # committed real-server shape snapshots (shape strings only)
-  tests/                 # Tier 0 host suite (85 tests)
+  tests/                 # Tier 0 host suite (87 tests)
   parity/                # capture_shapes.py (live capture) + test_parity.py (offline comparison)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker tier
   box/                   # isolated.py — isolated remote-daemon CoreELEC box tier
@@ -150,38 +150,45 @@ aarch64 daemon as a separate temp process, never deploying into or driving the
 live Kodi install:
 
 1. Copies the aarch64 binary, a generated `config.json`, and an empty generated
-   `MyVideos150.db` into a fresh `mktemp -d /tmp/jellykodi-e2e-*` directory on
-   the box, then starts it as a sandboxed transient `systemd-run` unit as
-   uid/gid 65534 with `ProtectSystem=strict`, `ProtectHome=yes`,
-   `NoNewPrivileges=yes`, `PrivateTmp=yes`,
+   `MyVideos150.db` into a fresh root-owned `mktemp -d /tmp/jellykodi-e2e-*`
+   directory's `run/` subtree, then starts it as a sandboxed transient
+   `systemd-run` unit as uid/gid 65534 with `ProtectSystem=strict`,
+   `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
    `InaccessiblePaths=/storage/.kodi /storage/backup`,
-   `BindPaths=<host-temp>:/tmp/run` (private `/tmp` + only this run's dir
+   `BindPaths=<host-temp>/run:/tmp/run` (private `/tmp` + only this run's dir
    mounted at `/tmp/run`, so concurrent runs cannot see each other),
-   `RuntimeMaxSec=300`, and `ExecStopPost` host temp cleanup. Every daemon path
+   `RuntimeMaxSec=300`, and `ExecStopPost` cleanup. Every daemon path
    (`socket_path`, `kodi_db_dir`, `staging_dir`, `map_db_path`, `daemon.log`)
    lives inside `/tmp/run`.
-2. Starts fake Jellyfin on the runner and exposes it to the box only through an
-   SSH reverse tunnel bound to `127.0.0.1` on the box; the daemon's
-   `server_url` is loopback-only (no real Jellyfin URL/token or library data).
-3. Runs the candidate binary under that unit (with an in-sandbox TCP→Unix
-   bridge for the temp IPC socket) and waits for `STATUS` plus full-sync
-   completion via an SSH-forwarded local socket.
+2. Starts fake Jellyfin on the runner (`enable_admin=False`, so no `/__admin`
+   control plane is exposed) and exposes it to the box only through an SSH
+   reverse tunnel bound to `127.0.0.1` on the box; the daemon's `server_url` is
+   loopback-only (no real Jellyfin URL/token or library data).
+3. Starts a sandboxed root bridge unit whose Unix socket lives in a root-owned
+   `0700` `bridge/` dir the candidate cannot reach, and forwards the runner's
+   SSH local socket to the daemon's `/tmp/run/jellykodi.sock` through it; then
+   runs the candidate binary under its unit and waits for `STATUS` plus
+   full-sync completion via the forwarded socket.
 4. Imitates Kodi's Python APIs on the runner with `e2e.harness.kodi_stubs` and
    `e2e.harness.addon.run_plugin`, driving the real shim against the temp
    daemon: widget rendering and `PLAY` source resolution (including the exact
    stream URL) are exercised without Kodi JSON-RPC, `Player.Open`, or TV
    playback.
 5. Reads the temp `MyVideos150.db` (+ WAL) and `daemon.log` inside the same
-   sandbox via `systemd-run --pipe` (so candidate symlinks cannot reach live
-   paths), asserts the fabricated fixture movies, series, seasons, episodes,
-   and set synced, verifies the log has no ANSI-stripped `ERROR` lines, and
-   compares validated read-only pre/post snapshots of the live Kodi service
-   PID/state, live addon checksum, and live DB stat lines. Live DB stat changes
-   are reported but tolerated (user/Kodi activity), since the temp daemon never
-   references live paths.
-6. Always stops only the recorded transient unit, removes only the host temp
-   dir (normally via `ExecStopPost`, with runner fallback), closes the SSH
-   tunnels, stops fake Jellyfin, and removes the local temp dir.
+   nobody sandbox via `systemd-run --pipe` (so candidate symlinks cannot reach
+   live or root-only paths), asserts the fabricated fixture movies, series,
+   seasons, episodes, and set synced, verifies the log has no ANSI-stripped
+   `ERROR` lines, and compares validated read-only pre/post snapshots of the
+   live Kodi service PID/state, live addon checksum, and live DB stat lines.
+   Live DB stat changes are reported but tolerated (user/Kodi activity), since
+   the temp daemon never references live paths.
+6. Always stops only this run's daemon and bridge transient units, removes only
+   the host temp dir (normally via unit cleanup, with runner fallback), closes
+   the SSH tunnels, stops fake Jellyfin, and removes the local temp dir. Old
+   staging dirs left by an abruptly killed runner are reclaimed on later runs
+   only when older than 15 minutes and no matching unit is active/loaded.
+   SIGTERM/SIGINT are deferred during cleanup so the units and temp dirs are
+   still removed.
 
 There is **no playback leg**, no `KODI_RPC_*` credential use, no Kodi
 stop/start, no addon copy into `/storage/.kodi/addons`, and no backup/rollback step — a failed run
