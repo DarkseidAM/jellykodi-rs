@@ -103,7 +103,13 @@ acquire_box_lock() {
       else
         owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || true)
         if [ -z \"\$owner\" ]; then
-          echo no-owner
+          # Never reclaim an ownerless lock that may still be mid-acquisition:
+          # only one older than two minutes is provably abandoned.
+          if [ -n \"\$(find '$BOX_LOCK_DIR' -mmin +2 -print 2>/dev/null)\" ]; then
+            echo no-owner-stale
+          else
+            echo acquisition-in-progress
+          fi
         else
           echo \"held: \$owner\"
         fi
@@ -114,11 +120,14 @@ acquire_box_lock() {
         log "box lock acquired ($BOX_LOCK_DIR)"
         return 0
         ;;
-      no-owner)
-        # A lock directory without an owner is an interrupted acquisition that
-        # never published ownership; reclaim it rather than blocking forever.
-        log "removing an abandoned box lock (no owner recorded)"
+      no-owner-stale)
+        # An ownerless lock older than the grace period is an interrupted
+        # acquisition that never published ownership; reclaim it.
+        log "removing an abandoned box lock (ownerless for over 2 minutes)"
         ssh_box "rm -rf '$BOX_LOCK_DIR'" || die "could not remove the abandoned box lock"
+        ;;
+      acquisition-in-progress)
+        die "another lock acquisition is still in progress — retry shortly, or remove $BOX_LOCK_DIR if it is stale"
         ;;
       owner-write-failed)
         die "could not record the box lock owner — lock not acquired"
