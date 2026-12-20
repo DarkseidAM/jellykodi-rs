@@ -90,7 +90,27 @@ def install_tier_patches(fapp, gate_file: str) -> None:
     avi = build_avi()
 
     async def playable_video_stream(request):
-        return web.Response(body=avi, content_type="video/x-msvideo")
+        # Trickle the body (~1.2 MB/s). Kodi decodes these tiny frames faster
+        # than real time when they arrive at once, which can close the player
+        # before drive.py observes it; a streaming response keeps the playback
+        # window open for several seconds.
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "video/x-msvideo",
+                "Content-Length": str(len(avi)),
+            },
+        )
+        await resp.prepare(request)
+        chunk = 64 * 1024
+        try:
+            for offset in range(0, len(avi), chunk):
+                await resp.write(avi[offset:offset + chunk])
+                await asyncio.sleep(0.05)
+        except ConnectionResetError:
+            return resp
+        await resp.write_eof()
+        return resp
 
     fapp.video_stream = playable_video_stream
 

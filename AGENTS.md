@@ -107,10 +107,13 @@ Every run is bound to a **fresh** `E2E_DEPLOY_ID` (CI uses
 `<run_id>-<run_attempt>`; `deploy.sh` refuses an id whose group directory
 already exists) and an `E2E_DEPLOY_TOKEN` recorded in `deploying`; rollback
 compares the token when the caller supplies it (manual recovery must too). A
-box-wide lock at `/storage/backup/.jellykodi-e2e-lock` serializes deploy,
-smoke and rollback across CI and local runs (`E2E_HOLD_LOCK_FOR_SMOKE=1` keeps
-it held through smoke; smoke releases it on success, rollback takes it over on
-failure). Remove it only after confirming that no deploy, smoke or rollback is
+box-wide lock at `/storage/backup/.jellykodi-e2e.lock` (plus a
+`.jellykodi-e2e.rollback-claim` file while a rollback owns it) serializes
+deploy, smoke and rollback across CI and local runs. Both are created
+atomically with `ln` and never reclaimed by age; a crashed rollback claim
+requires manual removal. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
+smoke; smoke releases it on success, rollback takes it over on failure. Remove
+the lock/claim only after confirming that no deploy, smoke or rollback is
 active (a rollback can take over a killed run's lock), and suspend new CI and
 local box operations until removal is complete. The box job also serializes on
 the `e2e-box` concurrency group.

@@ -67,97 +67,117 @@ SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o Serve
 ssh_box() { ssh "${SSH_OPTS[@]}" "$BOX_SSH_USER@$BOX_SSH_HOST" "$@"; }
 
 # ---- box-wide lock (shared with deploy.sh) ------------------------------
-BOX_LOCK_DIR=$BACKUP_DIR/.jellykodi-e2e-lock
+# The lock and the rollback claim are FILES created atomically with `ln`, so
+# each always has complete owner content. There is no ownerless window to
+# reclaim and age is never used to break a lock or a claim. A claim is never
+# deleted by anyone but its owner; a crashed claim requires manual removal.
+BOX_LOCK=$BACKUP_DIR/.jellykodi-e2e.lock
+BOX_CLAIM=$BACKUP_DIR/.jellykodi-e2e.rollback-claim
 LOCK_OWNER="$DEPLOY_ID:$DEPLOY_TOKEN"
 BOX_LOCK_OWNED=0
+BOX_CLAIM_OWNED=0
 
 acquire_box_lock() {
-  local attempt got
+  local got
   # The lock lives under BACKUP_DIR; create the parent first so a missing
   # directory is not mistaken for a held lock (and a missing group still
   # reaches its successful no-op).
   ssh_box "mkdir -p '$BACKUP_DIR'" || die "could not create $BACKUP_DIR on the box"
-  for attempt in 1 2; do
-    got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
-        if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
-          if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
-            echo acquired
-          else
-            rm -rf '$BOX_LOCK_DIR'
-            echo claim-failed
-          fi
-        else
-          rm -rf '$BOX_LOCK_DIR'
-          echo owner-write-failed
-        fi
+  got=$(ssh_box "
+    if [ -d '$BOX_LOCK' ]; then echo legacy-lock; exit 0; fi
+    if [ -d '$BOX_CLAIM' ]; then echo legacy-claim; exit 0; fi
+
+    tmp=\$(mktemp '$BACKUP_DIR/.jellykodi-e2e.lock.XXXXXX') || { echo temp-failed; exit 0; }
+    printf '%s\n' '$LOCK_OWNER' > \"\$tmp\" || { rm -f \"\$tmp\"; echo temp-failed; exit 0; }
+    if ln \"\$tmp\" '$BOX_LOCK' 2>/dev/null; then
+      lock_state=created
+    else
+      owner=\$(cat '$BOX_LOCK' 2>/dev/null || true)
+      if [ \"\$owner\" = '$LOCK_OWNER' ]; then
+        lock_state=takeover
       else
-        owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || true)
-        if [ -z \"\$owner\" ]; then
-          # Never reclaim an ownerless lock that may still be mid-acquisition:
-          # only one older than two minutes is provably abandoned.
-          if [ -n \"\$(find '$BOX_LOCK_DIR' -mmin +2 -print 2>/dev/null)\" ]; then
-            echo no-owner-stale
-          else
-            echo acquisition-in-progress
-          fi
-        elif [ \"\$owner\" = '$LOCK_OWNER' ]; then
-          # Reclaim a claim older than 10 minutes: a restore is bounded well
-          # below that, so the owning run is gone. Newer claims stay guarded.
-          if [ -d '$BOX_LOCK_DIR/rollback-claim' ] && [ -z \"\$(find '$BOX_LOCK_DIR/rollback-claim' -mmin +10 -print 2>/dev/null)\" ]; then
-            echo claim-held
-          else
-            rm -rf '$BOX_LOCK_DIR/rollback-claim'
-            if mkdir '$BOX_LOCK_DIR/rollback-claim' 2>/dev/null; then
-              echo acquired-existing
-            else
-              echo claim-held
-            fi
-          fi
-        else
-          echo \"held: \$owner\"
-        fi
-      fi") || die "could not acquire the box-wide rollback lock"
-    case "$got" in
-      acquired)
-        BOX_LOCK_OWNED=1
-        log "box lock acquired ($BOX_LOCK_DIR)"
-        return 0
-        ;;
-      acquired-existing)
-        # deploy.sh retained the lock for smoke; this rollback owns the same
-        # invocation, so it takes the lock over under an exclusive claim.
-        BOX_LOCK_OWNED=1
-        log "box lock taken over ($BOX_LOCK_DIR)"
-        return 0
-        ;;
-      no-owner-stale)
-        # An ownerless lock older than the grace period is an interrupted
-        # acquisition that never published ownership; reclaim it.
-        log "removing an abandoned box lock (ownerless for over 2 minutes)"
-        ssh_box "rm -rf '$BOX_LOCK_DIR'" || die "could not remove the abandoned box lock"
-        ;;
-      acquisition-in-progress)
-        die "another lock acquisition is still in progress — retry shortly, or remove $BOX_LOCK_DIR if it is stale"
-        ;;
-      claim-held)
-        die "another rollback for $DEPLOY_ID is already running — wait for it, or remove $BOX_LOCK_DIR if it is stale"
-        ;;
-      owner-write-failed|claim-failed)
-        die "could not record the rollback lock state — lock not acquired"
-        ;;
-      *)
-        die "another deployment/rollback holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
-        ;;
-    esac
-  done
-  die "could not acquire the box lock after clearing an abandoned lock"
+        rm -f \"\$tmp\"
+        echo \"held: \$owner\"
+        exit 0
+      fi
+    fi
+    rm -f \"\$tmp\"
+
+    ctmp=\$(mktemp '$BACKUP_DIR/.jellykodi-e2e.claim.XXXXXX') || {
+      [ \"\$lock_state\" = created ] && rm -f '$BOX_LOCK'
+      echo temp-failed; exit 0
+    }
+    printf '%s\n' '$LOCK_OWNER' > \"\$ctmp\" || {
+      rm -f \"\$ctmp\"; [ \"\$lock_state\" = created ] && rm -f '$BOX_LOCK'
+      echo temp-failed; exit 0
+    }
+    if ln \"\$ctmp\" '$BOX_CLAIM' 2>/dev/null; then
+      rm -f \"\$ctmp\"
+      if [ \"\$lock_state\" = created ]; then echo acquired; else echo acquired-existing; fi
+    else
+      rm -f \"\$ctmp\"
+      if [ -e '$BOX_CLAIM' ]; then
+        # Another rollback owns the claim; leave the lock in place for it.
+        echo claim-held
+      else
+        [ \"\$lock_state\" = created ] && rm -f '$BOX_LOCK'
+        echo claim-failed
+      fi
+    fi
+  ") || die "could not acquire the box-wide rollback lock"
+  case "$got" in
+    acquired)
+      BOX_LOCK_OWNED=1
+      BOX_CLAIM_OWNED=1
+      log "box lock acquired ($BOX_LOCK)"
+      ;;
+    acquired-existing)
+      # deploy.sh retained the lock for smoke; this rollback owns the same
+      # invocation, so it takes it over under an exclusive claim.
+      BOX_LOCK_OWNED=1
+      BOX_CLAIM_OWNED=1
+      log "box lock taken over ($BOX_LOCK)"
+      ;;
+    claim-held)
+      die "another rollback for $DEPLOY_ID holds the claim — wait for it, or remove $BOX_LOCK and $BOX_CLAIM if stale"
+      ;;
+    legacy-lock|legacy-claim)
+      die "a legacy lock/claim directory exists under $BACKUP_DIR — remove it after confirming no box operation is active"
+      ;;
+    temp-failed|claim-failed)
+      die "could not record the rollback lock state — lock not acquired"
+      ;;
+    *)
+      die "another deployment/rollback holds the box lock ($got) — retry later, or remove $BOX_LOCK if it is stale"
+      ;;
+  esac
 }
 
 release_box_lock() {
   [ "$BOX_LOCK_OWNED" = "1" ] || return 0
-  ssh_box "if [ \"\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null)\" = '$LOCK_OWNER' ]; then rm -rf '$BOX_LOCK_DIR'; fi" \
-    || log "warning: could not release the box lock (remove $BOX_LOCK_DIR manually)"
+  local state
+  if [ "$BOX_CLAIM_OWNED" = "1" ]; then
+    state=$(ssh_box "rm -f '$BOX_CLAIM';
+      if [ -f '$BOX_LOCK' ] && [ \"\$(cat '$BOX_LOCK' 2>/dev/null)\" = '$LOCK_OWNER' ]; then
+        if rm -f '$BOX_LOCK'; then echo removed; else echo remove-failed; fi
+      else echo absent; fi") \
+      || { log "warning: could not release the box lock (remove $BOX_LOCK manually)"; return 0; }
+    BOX_CLAIM_OWNED=0
+  else
+    state=$(ssh_box "if [ -f '$BOX_CLAIM' ]; then echo claim;
+        elif [ -f '$BOX_LOCK' ] && [ \"\$(cat '$BOX_LOCK' 2>/dev/null)\" = '$LOCK_OWNER' ]; then
+          if rm -f '$BOX_LOCK'; then echo removed; else echo remove-failed; fi
+        else echo absent; fi") \
+      || { log "warning: could not release the box lock (remove $BOX_LOCK manually)"; return 0; }
+  fi
   BOX_LOCK_OWNED=0
+  case "$state" in
+    removed) log "box lock released" ;;
+    absent) : ;;
+    claim) log "leaving the box lock for an active rollback claim" ;;
+    remove-failed) log "warning: could not remove the box lock (remove $BOX_LOCK manually)" ;;
+    *) log "warning: unexpected box lock state: $state" ;;
+  esac
 }
 
 cleanup() {

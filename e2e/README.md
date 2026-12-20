@@ -204,18 +204,22 @@ retained (rerun to retry). An incomplete group only restarts Kodi and is
 removed; a missing group exits 0.
 
 `deploy.sh` and `rollback.sh` also take a **box-wide lock**
-(`/storage/backup/.jellykodi-e2e-lock`) so CI and local runs cannot interleave
-writers on one box. The automated paths (CI and `scripts/e2e.sh box`) set
+(`/storage/backup/.jellykodi-e2e.lock`, plus a
+`/storage/backup/.jellykodi-e2e.rollback-claim` file while a rollback owns it)
+so CI and local runs cannot interleave writers on one box. Both files are
+created atomically with `ln`, so they always carry a complete owner and are
+never reclaimed by age; a claim left by a crashed rollback requires manual
+removal. The automated paths (CI and `scripts/e2e.sh box`) set
 `E2E_HOLD_LOCK_FOR_SMOKE=1`, so deploy retains the lock through smoke; a passing
 smoke releases it, and a failing smoke leaves it for rollback to take over via
 the same id/token. For a direct `deploy.sh` + `smoke.py` pair, export the same
 nonempty `E2E_DEPLOY_ID` and `E2E_DEPLOY_TOKEN` **and** export
 `E2E_HOLD_LOCK_FOR_SMOKE=1` before both commands (deploy's generated defaults
 stay inside its own process), or use `scripts/e2e.sh box`, which exports all
-three. If a run is killed and leaves the lock behind, remove that directory
-only after confirming that no deploy, smoke or rollback is still active (a
-rollback can take over a killed run's lock), and suspend new CI and local box
-operations until removal is complete.
+three. If a run is killed and leaves the lock/claim behind, remove them only
+after confirming that no deploy, smoke or rollback is still active (a rollback
+can take over a killed run's lock), and suspend new CI and local box operations
+until removal is complete.
 
 ## Shim fixes that landed with the harness
 

@@ -62,7 +62,8 @@ import urllib.request
 
 ADDON_DATA = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi"
 SOCK_PATH = ADDON_DATA + "/jellykodi.sock"
-BOX_LOCK_DIR = "/storage/backup/.jellykodi-e2e-lock"
+BOX_LOCK = "/storage/backup/.jellykodi-e2e.lock"
+BOX_CLAIM = "/storage/backup/.jellykodi-e2e.rollback-claim"
 DAEMON_LOG = ADDON_DATA + "/daemon.log"
 KODI_LOG = "/storage/.kodi/temp/kodi.log"
 BACKUP_DIR = "/storage/backup"
@@ -658,9 +659,11 @@ def release_inherited_box_lock(box: Box) -> None:
     owner = f"{deploy_id}:{token}"
     try:
         out = box.ssh(
-            f"if [ -d '{BOX_LOCK_DIR}' ]; then "
-            f"if [ \"$(cat '{BOX_LOCK_DIR}/owner' 2>/dev/null)\" = '{owner}' ]; then "
-            f"if rm -rf '{BOX_LOCK_DIR}'; then echo released; "
+            f"if [ -d '{BOX_LOCK}' ]; then echo legacy; "
+            f"elif [ -f '{BOX_CLAIM}' ]; then echo claim-active; "
+            f"elif [ -f '{BOX_LOCK}' ]; then "
+            f"if [ \"$(cat '{BOX_LOCK}' 2>/dev/null)\" = '{owner}' ]; then "
+            f"if rm -f '{BOX_LOCK}'; then echo released; "
             f"else echo release-failed; exit 1; fi; "
             f"else echo foreign; fi; "
             f"else echo absent; fi"
@@ -669,13 +672,20 @@ def release_inherited_box_lock(box: Box) -> None:
         check("box.lock_released", False, f"could not release the box lock: {exc}")
         return
     state = next(
-        (line for line in reversed(out.splitlines()) if line in ("released", "absent", "foreign")),
+        (line for line in reversed(out.splitlines())
+         if line in ("released", "absent", "foreign", "claim-active", "legacy")),
         "foreign",
     )
     if state == "released":
         check("box.lock_released", True, "box lock released")
     elif state == "absent":
         check("box.lock_released", True, "no box lock was held")
+    elif state == "claim-active":
+        check("box.lock_released", False,
+              "a rollback claim is active; left the box lock for it")
+    elif state == "legacy":
+        check("box.lock_released", False,
+              "a legacy lock directory exists; remove it after confirming it is stale")
     else:
         check("box.lock_released", False,
               "box lock is held by a different invocation; remove it after confirming it is stale")
