@@ -68,6 +68,9 @@ LIVE_ADDON_BIN = "/storage/.kodi/addons/plugin.video.jellykodi/bin/jellykodi-rs"
 LIVE_MAP_DB = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db"
 LIVE_DB_GLOB = "/storage/.kodi/userdata/Database/MyVideos*.db"
 SANDBOX_UID = 65534  # nobody/nogroup on CoreELEC
+BRIDGE_USER = "systemd-network"  # distinct unprivileged identity (uid 193)
+BRIDGE_GROUP = "systemd-network"
+GLOBAL_LOCK = "/tmp/jellykodi-e2e-global.lock"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 ADDON_SHA_RE = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 ACTIVE_UNIT_STATES = ("active", "activating", "deactivating", "reloading")
@@ -195,6 +198,9 @@ with open("/tmp/e2e-snapshot.db", "rb") as f:
 """
 LOCKED_TEMP_SCRIPT = (
     "set -eu\n"
+    "umask 077\n"
+    f"exec 9>>{GLOBAL_LOCK}\n"
+    "if ! flock -n 9; then echo BUSY; exit 75; fi\n"
     "d=$(mktemp -d /tmp/jellykodi-e2e-XXXXXX)\n"
     "printf '%s\\n' \"$d\"\n"
     "exec flock -x \"$d\" sh -c 'echo locked; "
@@ -356,6 +362,10 @@ def validate_snapshot(snap: dict) -> dict:
         )
     if not snap.get("live_files"):
         raise RuntimeError("incomplete live snapshot: no live DB stat lines")
+    if not any(
+        re.fullmatch(r".+:\d+:\d+", entry) for entry in snap["live_files"]
+    ):
+        raise RuntimeError("incomplete live snapshot: no numeric live DB stat lines")
     return snap
 
 
@@ -401,8 +411,8 @@ def bridge_run_command(unit: str, remote_temp: str) -> str:
     bridge_dir = host_bridge_dir(remote_temp)
     run_dir = host_run_dir(remote_temp)
     props = [
-        f"User={SANDBOX_UID}",
-        f"Group={SANDBOX_UID}",
+        f"User={BRIDGE_USER}",
+        f"Group={BRIDGE_GROUP}",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "ProtectHome=yes",
@@ -538,7 +548,12 @@ class RemoteBox:
             line, buf = buf.split(b"\n", 1)
             return line.decode().strip()
 
-        path = validate_remote_temp(read_line())
+        path = read_line()
+        if path == "BUSY":
+            raise RuntimeError(
+                "another isolated box run is active on the box; refusing to overlap"
+            )
+        path = validate_remote_temp(path)
         if read_line() != "locked":
             raise RuntimeError(f"lock holder did not confirm lock on {path}")
         return path, proc
@@ -740,9 +755,10 @@ def main() -> int:
             f"mkdir -p {shlex.quote(run_host + '/Database')} "
             f"{shlex.quote(run_host + '/temp')} "
             f"{shlex.quote(run_host + '/bin')} {shlex.quote(bridge_host)} && "
-            f"chmod 0700 {shlex.quote(remote_temp)} {shlex.quote(run_host)} "
-            f"{shlex.quote(bridge_host)} && "
-            f"chown {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(bridge_host)} && "
+            f"chmod 0700 {shlex.quote(remote_temp)} && "
+            f"chmod 0711 {shlex.quote(run_host)} && "
+            f"chmod 0700 {shlex.quote(bridge_host)} && "
+            f"chown {BRIDGE_USER}:{BRIDGE_GROUP} {shlex.quote(bridge_host)} && "
             f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
         ensure_lock_holder(lock_proc)

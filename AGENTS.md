@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (91 tests)
+  tests/                 # Tier 0 host suite (92 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -109,31 +109,37 @@ their values.
 
 `e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
 on the CoreELEC box. It SSHes in, creates a fresh root-owned `/tmp/jellykodi-e2e-*`
-dir (`mktemp -d`, mode 0700) while holding an exclusive `flock` on that dir for
-the whole run, with a `nobody`-owned `run/` subtree and a root-owned `bridge/`
-subtree, copies the binary plus a generated temp `config.json` + empty
-`MyVideos150.db` into `run/`, and starts the binary as a
-sandboxed transient systemd unit as uid/gid 65534 (`nobody`) with
+dir (`mktemp -d`, mode 0700) while holding the global box-run lock plus an
+exclusive `flock` on that dir for the whole run, with a `nobody`-owned `run/`
+subtree (mode `0711` so the bridge can traverse to the socket) and a
+`systemd-network`-owned `bridge/` subtree (`0700`), copies the binary plus a
+generated temp `config.json` + empty `MyVideos150.db` into `run/`, and starts
+the binary as a sandboxed transient systemd unit as uid/gid 65534 (`nobody`)
+with
 `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
 `InaccessiblePaths=/storage/.kodi /storage/backup`,
 `BindPaths=<host-temp>/run:/tmp/run`, `RuntimeMaxSec=300`, and
 `ExecStopPost=+/bin/rm -rf <host-temp>/run`. The private `/tmp` plus per-run
 bind means concurrent runs cannot see or alter each other's fixtures. Every
 daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
-DB, log). Each run holds an exclusive `flock` on its staging dir from `mktemp`
-through cleanup, and setup aborts if the lock-holder SSH session dies before
-the bridge/daemon units take ownership. A second sandboxed unprivileged
-(`nobody`) transient unit (`<unit>-bridge`) listens on `bridge/bridge.sock`
-(mode 0600 inside the `bridge/` dir owned by nobody under the root-only temp
-tree the candidate cannot reach) and forwards to the daemon's
-`/tmp/run/jellykodi.sock`; the runner's SSH local forward targets only that
-bridge socket. Running the bridge as nobody (with `InaccessiblePaths`) means a
-candidate-controlled socket symlink cannot follow `/proc/1/root` into live
-Kodi. Fake Jellyfin runs on the runner with the unauthenticated `/__admin`
-control plane disabled (`enable_admin=False`) and is exposed to the box via an
-SSH reverse tunnel bound to box loopback; the real shim runs on the runner
-against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over the forwarded bridge
-socket.
+DB, log). Each run holds the global `/tmp/jellykodi-e2e-global.lock` plus an
+exclusive `flock` on its staging dir from `mktemp` through cleanup; a second
+concurrent box run fails `BUSY` (no overlap), and setup aborts if the lock-holder
+SSH session dies before the bridge/daemon units take ownership. A second
+sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct
+`systemd-network` identity (uid/gid 193, not the candidate's 65534) and listens
+on `bridge/bridge.sock` (mode 0600 inside the `systemd-network`-owned `bridge/`
+dir under the root-only temp tree the candidate cannot reach), forwarding to
+the daemon's `0666` socket at `/tmp/run/jellykodi.sock`; the runner's SSH local
+forward targets only that bridge socket. The distinct bridge UID (plus
+`InaccessiblePaths`) means the candidate cannot replace the SSH-facing endpoint
+via `/proc/<bridge-pid>/root` or follow a candidate-controlled socket symlink
+into live Kodi. Fake Jellyfin runs on the runner with the unauthenticated
+`/__admin` control plane disabled (`enable_admin=False`) and is exposed to the
+box via an SSH reverse tunnel bound to box loopback; the single-run global lock
+prevents overlapping runs from sharing loopback fake listeners. The real shim
+runs on the runner against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over
+the forwarded bridge socket.
 Artifact reads (`daemon.log`) run inside the same nobody sandbox via
 `systemd-run --pipe`, and the temp DB is captured as one SQLite-consistent
 backup (`sqlite3.Connection.backup`) inside that sandbox before the runner

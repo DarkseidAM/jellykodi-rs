@@ -78,7 +78,9 @@ def test_unit_name_for_temp_and_sandbox_command():
 
     bridge = isolated.bridge_run_command(unit, remote_temp)
     assert "--unit=jellykodi-e2e-AbC123-bridge" in bridge
-    assert "User=65534" in bridge and "Group=65534" in bridge
+    assert f"User={isolated.BRIDGE_USER}" in bridge
+    assert f"Group={isolated.BRIDGE_GROUP}" in bridge
+    assert "User=65534" not in bridge
     assert "ProtectSystem=strict" in bridge and "ProtectHome=yes" in bridge
     assert "PrivateTmp=yes" in bridge
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in bridge
@@ -105,11 +107,34 @@ def test_stale_reclaim_command_checks_lock_both_units_and_recognized_state():
 
 def test_locked_temp_command_allocates_and_holds_flock():
     cmd = isolated.locked_temp_command()
+    assert isolated.GLOBAL_LOCK in cmd
+    assert "exec 9>>" in cmd and "flock -n 9" in cmd and "echo BUSY" in cmd
     assert "mktemp -d /tmp/jellykodi-e2e-XXXXXX" in cmd
     assert "printf '%s\\n' \"$d\"" in cmd
     assert "exec flock -x \"$d\"" in cmd
     assert "echo locked" in cmd
     assert "HUP TERM INT PIPE" in cmd
+
+
+def test_validate_snapshot_requires_numeric_db_stat_evidence():
+    good_sha = "a" * 64
+    base = {
+        "kodi_active": "active",
+        "kodi_pid": "101032",
+        "addon_sha": good_sha,
+        "live_files": ["/storage/.kodi/userdata/Database/MyVideos150.db:1700000000:4096"],
+    }
+    assert isolated.validate_snapshot(dict(base)) is not None
+    mixed = dict(base, live_files=[
+        "/storage/.kodi/userdata/Database/MyVideos150.db:1700000000:4096",
+        "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db:?:?",
+    ])
+    assert isolated.validate_snapshot(mixed) is not None
+    with pytest.raises(RuntimeError):
+        isolated.validate_snapshot(dict(base, live_files=[
+            "/storage/.kodi/userdata/Database/MyVideos150.db:?:?",
+            "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db:?:?",
+        ]))
 
 
 def test_sandbox_sqlite_snapshot_command_is_confined_and_consistent():
