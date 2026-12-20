@@ -13,7 +13,8 @@ on:
       run_box: { type: boolean, default: false }
       run_live_parity: { type: boolean, default: false }
     secrets:
-      TS_AUTHKEY: { required: false }
+      TS_OAUTH_CLIENT_ID: { required: false }
+      TS_OAUTH_SECRET: { required: false }
       BOX_SSH_KEY: { required: false }
       BOX_SSH_HOST: { required: false }
       BOX_SSH_HOST_KEY: { required: false }
@@ -149,7 +150,10 @@ jobs:
         with: { python-version: "3.12" }
       - run: python3 -m pip install -r e2e/requirements.txt
       - uses: tailscale/github-action@v3
-        with: { authkey: "${{ secrets.TS_AUTHKEY }}" }
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
       - name: Install the box host key
         env:
           BOX_SSH_HOST_KEY: ${{ secrets.BOX_SSH_HOST_KEY }}

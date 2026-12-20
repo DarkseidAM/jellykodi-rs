@@ -95,7 +95,9 @@ builds; the `jellykodi_rs` lib target exists to support these tests.
 
 ## Required GitHub secrets (names only)
 
-`TS_AUTHKEY` (Tailscale for the box job), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
+`TS_OAUTH_CLIENT_ID` + `TS_OAUTH_SECRET` (a Tailscale OAuth client with the
+`auth_keys` write scope and tag `tag:ci`; unlike a 90-day auth key its secret
+does not expire — each run mints a short-lived node key), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
 `BOX_SSH_HOST_KEY` (a known_hosts line for the box; the job installs it before
 SSH and fails if it is missing), `KODI_RPC_USER`, `KODI_RPC_PASS` (box tier),
 `JF_URL`, `JF_TOKEN`, `JF_USER_ID` (live parity capture). Never commit their
