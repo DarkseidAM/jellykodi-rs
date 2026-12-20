@@ -88,11 +88,69 @@ def test_unit_name_for_temp_and_sandbox_command():
     assert "RuntimeMaxSec=300" in bridge
 
 
-def test_stale_reclaim_command_checks_unit_state_and_age():
+def test_stale_reclaim_command_checks_lock_both_units_and_recognized_state():
     cmd = isolated.stale_reclaim_command()
-    assert "systemctl is-active" in cmd and "LoadState" in cmd
+    assert "flock -n \"$d\"" in cmd
+    assert "ActiveState" in cmd and "LoadState" in cmd
+    assert "$unit\" \"$unit-bridge\"" in cmd
     assert "active|activating|deactivating|reloading" in cmd
+    assert "inactive|failed|maintenance" in cmd
+    assert "not-found|dead|masked|stale" in cmd
+    assert "loaded) exit" in cmd
+    assert "exit 10" in cmd
     assert "age" in cmd and "900" in cmd and "rm -rf" in cmd
+    assert "systemctl is-active" not in cmd
+
+
+def test_locked_temp_command_allocates_and_holds_flock():
+    cmd = isolated.locked_temp_command()
+    assert "mktemp -d /tmp/jellykodi-e2e-XXXXXX" in cmd
+    assert "printf '%s\\n' \"$d\"" in cmd
+    assert "exec flock -x \"$d\"" in cmd
+    assert "echo locked" in cmd
+    assert "HUP TERM INT PIPE" in cmd
+
+
+def test_sandbox_sqlite_snapshot_command_is_confined_and_consistent():
+    remote_temp = "/tmp/jellykodi-e2e-AbC123"
+    cmd = isolated.sandbox_sqlite_snapshot_command(remote_temp, "jellykodi-e2e-AbC123")
+    assert "--wait" in cmd and "--pipe" in cmd and "--quiet" in cmd
+    assert "User=65534" in cmd and "Group=65534" in cmd
+    assert "NoNewPrivileges=yes" in cmd
+    assert "ProtectSystem=strict" in cmd and "ProtectHome=yes" in cmd
+    assert "PrivateTmp=yes" in cmd
+    assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
+    assert f"BindPaths={remote_temp}/run:/tmp/run" in cmd
+    assert "/usr/bin/python3" in cmd
+    assert "mode=ro" in isolated.SNAPSHOT_PY
+    assert "src.backup(dst)" in isolated.SNAPSHOT_PY
+    assert "base64.b64encode" in isolated.SNAPSHOT_PY
+
+
+def test_cleanup_units_attempts_bridge_even_if_main_stop_errors():
+    class _Box:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, command, **kwargs):
+            self.calls.append(command)
+            if "systemctl stop jellykodi-e2e-AbC123 " in command:
+                raise RuntimeError("ssh lost")
+            if "systemctl stop" in command:
+                return ""
+            return "state=inactive\nload=not-found"
+
+    box = _Box()
+    results = isolated.cleanup_units(
+        box, "jellykodi-e2e-AbC123", "jellykodi-e2e-AbC123-bridge"
+    )
+    assert results["main"][0] is False and "ssh lost" in results["main"][1]
+    assert results["bridge"] == (True, "inactive/not-found")
+    assert any("jellykodi-e2e-AbC123-bridge" in c for c in box.calls)
+    assert isolated.cleanup_units(box, "", "") == {
+        "main": (True, "no unit"),
+        "bridge": (True, "no unit"),
+    }
 
 
 def test_sandbox_read_command_confines_reads_and_validates_paths():

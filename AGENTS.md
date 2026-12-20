@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (87 tests)
+  tests/                 # Tier 0 host suite (90 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -109,9 +109,10 @@ their values.
 
 `e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
 on the CoreELEC box. It SSHes in, creates a fresh root-owned `/tmp/jellykodi-e2e-*`
-dir (`mktemp -d`, mode 0700) with a `nobody`-owned `run/` subtree and a
-root-owned `bridge/` subtree, copies the binary plus a generated temp
-`config.json` + empty `MyVideos150.db` into `run/`, and starts the binary as a
+dir (`mktemp -d`, mode 0700) while holding an exclusive `flock` on that dir for
+the whole run, with a `nobody`-owned `run/` subtree and a root-owned `bridge/`
+subtree, copies the binary plus a generated temp `config.json` + empty
+`MyVideos150.db` into `run/`, and starts the binary as a
 sandboxed transient systemd unit as uid/gid 65534 (`nobody`) with
 `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
 `InaccessiblePaths=/storage/.kodi /storage/backup`,
@@ -127,11 +128,17 @@ Jellyfin runs on the runner with the unauthenticated `/__admin` control plane
 disabled (`enable_admin=False`) and is exposed to the box via an SSH reverse
 tunnel bound to box loopback; the real shim runs on the runner against
 `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over the forwarded bridge socket.
-Artifact reads (temp DB/WAL/log) run inside the same nobody sandbox via
-`systemd-run --pipe`, so candidate-created symlinks cannot reach live or
-root-only files. Old staging dirs (>15 min) are reclaimed on the next run only
-when no matching transient unit is active/loaded. SIGTERM and SIGINT are
-deferred during cleanup so both units stop and both temp subtrees are removed.
+Artifact reads (`daemon.log`) run inside the same nobody sandbox via
+`systemd-run --pipe`, and the temp DB is captured as one SQLite-consistent
+backup (`sqlite3.Connection.backup`) inside that sandbox before the runner
+evaluates counts, so candidate-created symlinks cannot reach live or root-only
+files and DB/WAL writes cannot produce a mixed snapshot. Old staging dirs
+(>15 min) are reclaimed only after taking the directory flock (so active runs
+are skipped) and confirming complete, recognized `ActiveState`/`LoadState`
+values for both the daemon and bridge units are non-active/not-loaded; status
+queries fail closed. SIGTERM and SIGINT are deferred during cleanup so both
+units stop and both temp subtrees are removed, with each unit stop attempted
+independently.
 No live Kodi/profile/DB/socket/addon path is readable or writable, no
 `systemctl` Kodi stop/start, no `killall`, no `KODI_RPC_*` credentials, and no
 TV playback.

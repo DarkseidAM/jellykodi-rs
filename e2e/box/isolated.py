@@ -7,29 +7,33 @@ APIs, without touching the live Kodi installation, profile, databases, socket,
 service, or TV.
 
 Isolation guarantees:
-  * every remote path lives under a fresh mktemp dir in /tmp;
+  * every remote path lives under a fresh root-owned mktemp dir in /tmp, held
+    by an exclusive flock for the whole run and reclaimed only when old and
+    both units are confirmed stopped/unloaded;
   * the daemon runs as uid/gid 65534 (nobody/nogroup) in a sandboxed transient
     systemd unit with ProtectSystem=strict, ProtectHome=yes,
-    InaccessiblePaths=/storage/.kodi /storage/backup, ReadWritePaths=/tmp,
-    NoNewPrivileges=yes, and a RuntimeMaxSec=300 lifetime; ExecStopPost removes
-    the temp dir when the unit stops;
+    InaccessiblePaths=/storage/.kodi /storage/backup, PrivateTmp=yes + a
+    per-run BindPaths=/tmp/run, NoNewPrivileges=yes, and a RuntimeMaxSec=300
+    lifetime;
   * the daemon gets its own config, socket, DB dir, staging dir, map DB and log;
-  * fake Jellyfin runs on the runner and is reachable only through an SSH
-    reverse tunnel bound to box loopback;
+  * fake Jellyfin runs on the runner (no /__admin control plane) and is
+    reachable only through an SSH reverse tunnel bound to box loopback;
   * the real shim runs on the runner against e2e.harness.kodi_stubs (no Kodi
     JSON-RPC, no Player.Open/Stop, no real media playback);
-  * cleanup stops only this run's systemd unit and removes only its temp dir.
+  * cleanup stops both this run's systemd units and removes only its temp dir.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import itertools
 import json
 import os
 import pathlib
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -178,23 +182,90 @@ def host_bridge_dir(remote_temp: str) -> str:
     return f"{remote_temp}/bridge"
 
 
+SNAPSHOT_PY = """import base64, sqlite3, sys
+src = sqlite3.connect("file:/tmp/run/Database/MyVideos150.db?mode=ro", uri=True, timeout=10.0)
+dst = sqlite3.connect("/tmp/e2e-snapshot.db")
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+with open("/tmp/e2e-snapshot.db", "rb") as f:
+    sys.stdout.write(base64.b64encode(f.read()).decode())
+"""
+LOCKED_TEMP_SCRIPT = (
+    "set -eu\n"
+    "d=$(mktemp -d /tmp/jellykodi-e2e-XXXXXX)\n"
+    "printf '%s\\n' \"$d\"\n"
+    "exec flock -x \"$d\" sh -c 'echo locked; "
+    "trap \"exit 0\" HUP TERM INT PIPE; while read -r _; do :; done'\n"
+)
+
+
+def locked_temp_command() -> str:
+    return LOCKED_TEMP_SCRIPT
+
+
 def stale_reclaim_command() -> str:
-    """Reclaim old staging dirs whose transient units are no longer active."""
+    """Reclaim old, unlocked staging dirs whose units are confirmed stopped."""
     return (
-        "now=$(date +%s); "
-        "for d in /tmp/jellykodi-e2e-*; do "
-        "  [ -d \"$d\" ] || continue; "
-        "  case \"$d\" in /tmp/jellykodi-e2e-[A-Za-z0-9]*) ;; *) continue ;; esac; "
-        "  suffix=${d##*-}; unit=jellykodi-e2e-$suffix; "
-        "  state=$(systemctl is-active \"$unit\" 2>/dev/null || true); "
-        "  load=$(systemctl show -p LoadState --value \"$unit\" 2>/dev/null || true); "
-        "  case \"$state\" in active|activating|deactivating|reloading) continue ;; esac; "
-        "  [ \"$load\" = \"loaded\" ] && continue; "
-        "  mtime=$(stat -c %Y \"$d\" 2>/dev/null || echo 0); "
-        "  age=$((now - mtime)); "
-        "  if [ \"$age\" -gt 900 ]; then rm -rf -- \"$d\" && echo \"reclaimed:$d\"; fi; "
-        "done; true"
-    )
+        "now=$(date +%s)\n"
+        "for d in /tmp/jellykodi-e2e-*; do\n"
+        "  [ -d \"$d\" ] || continue\n"
+        "  suffix=${d##*-}\n"
+        "  case \"$suffix\" in ''|*[!A-Za-z0-9]*) continue ;; esac\n"
+        "  mtime=$(stat -c %Y \"$d\" 2>/dev/null) || continue\n"
+        "  age=$((now - mtime))\n"
+        "  [ \"$age\" -gt 900 ] || continue\n"
+        "  flock -n \"$d\" sh -c '\n"
+        "    d=$1\n"
+        "    suffix=${d##*-}\n"
+        "    unit=jellykodi-e2e-$suffix\n"
+        "    for u in \"$unit\" \"$unit-bridge\"; do\n"
+        "      state=$(systemctl show -p ActiveState --value \"$u\" 2>/dev/null) || exit 10\n"
+        "      load=$(systemctl show -p LoadState --value \"$u\" 2>/dev/null) || exit 10\n"
+        "      case \"$state\" in\n"
+        "        active|activating|deactivating|reloading) exit 11 ;;\n"
+        "        inactive|failed|maintenance) ;;\n"
+        "        *) exit 12 ;;\n"
+        "      esac\n"
+        "      case \"$load\" in\n"
+        "        loaded) exit 13 ;;\n"
+        "        not-found|dead|masked|stale) ;;\n"
+        "        *) exit 14 ;;\n"
+        "      esac\n"
+        "    done\n"
+        "    rm -rf -- \"$d\" && echo \"reclaimed:$d\"\n"
+        "  ' sh \"$d\" 2>/dev/null || true\n"
+        "done\n"
+        "true\n"
+    ).strip()
+
+
+def sandbox_sqlite_snapshot_command(host_temp: str, unit: str) -> str:
+    """Capture a consistent SQLite backup inside the run's sandbox."""
+    validate_remote_temp(host_temp)
+    helper = f"{unit}-s{next(_HELPER_UNITS)}"
+    props = [
+        f"User={SANDBOX_UID}",
+        f"Group={SANDBOX_UID}",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "InaccessiblePaths=/storage/.kodi /storage/backup",
+        f"BindPaths={host_run_dir(host_temp)}:{SERVICE_TEMP}",
+        "RuntimeMaxSec=30",
+    ]
+    args = ["systemd-run", f"--unit={helper}", "--collect", "--quiet",
+            "--wait", "--pipe"]
+    args.extend(f"--property={prop}" for prop in props)
+    args.extend(["/usr/bin/python3", "-c", SNAPSHOT_PY])
+    return " ".join(shlex.quote(arg) for arg in args)
 
 
 def build_config(remote_temp: str, remote_server_url: str) -> dict:
@@ -435,6 +506,41 @@ class RemoteBox:
         if proc.returncode != 0:
             raise RuntimeError(f"scp failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
+    def spawn_locked_temp(self, timeout: float = 15.0) -> tuple[str, subprocess.Popen]:
+        """Allocate a temp dir and hold an exclusive flock on it for the run."""
+        proc = subprocess.Popen(
+            ["ssh", *SSH_OPTS, self.target, locked_temp_command()],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._procs.append(proc)
+        deadline = time.monotonic() + timeout
+        buf = b""
+
+        def read_line() -> str:
+            nonlocal buf
+            while b"\n" not in buf:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"locked temp command exited early: {proc.stderr.read().decode().strip()}"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("locked temp command timed out")
+                ready, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.2))
+                if ready:
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        raise RuntimeError("locked temp command closed stdout")
+                    buf += chunk
+            line, buf = buf.split(b"\n", 1)
+            return line.decode().strip()
+
+        path = validate_remote_temp(read_line())
+        if read_line() != "locked":
+            raise RuntimeError(f"lock holder did not confirm lock on {path}")
+        return path, proc
+
     def spawn_tunnel(self, local_sock: pathlib.Path, remote_port: int,
                      local_port: int, remote_sock: str) -> subprocess.Popen:
         proc = subprocess.Popen(
@@ -550,6 +656,20 @@ def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
     return _parse_unit_status(status)
 
 
+def cleanup_units(box: RemoteBox, unit: str, unit_bridge: str) -> dict[str, tuple[bool, str]]:
+    """Attempt each unit stop independently; fail closed on either error."""
+    out: dict[str, tuple[bool, str]] = {}
+    for key, name in (("main", unit), ("bridge", unit_bridge)):
+        if not name:
+            out[key] = (True, "no unit")
+            continue
+        try:
+            out[key] = _stop_unit(box, name)
+        except Exception as exc:  # noqa: BLE001
+            out[key] = (False, f"error: {exc}")
+    return out
+
+
 def main() -> int:
     RESULTS.clear()
     install_signal_handlers()
@@ -575,6 +695,7 @@ def main() -> int:
     remote_temp = ""
     unit = ""
     unit_bridge = ""
+    lock_proc = None
     tunnel = None
     fake = None
     local_root = pathlib.Path(tempfile.mkdtemp(prefix="jk-box-", dir="/tmp"))
@@ -588,14 +709,12 @@ def main() -> int:
 
         live_before = snapshot_live(box)
 
-        remote_temp = validate_remote_temp(
-            box.run(f"mktemp -d {shlex.quote(REMOTE_TEMP_PARENT + '/jellykodi-e2e-XXXXXX')}")
-        )
+        remote_temp, lock_proc = box.spawn_locked_temp()
         unit = unit_name_for_temp(remote_temp)
         unit_bridge = f"{unit}-bridge"
         run_host = host_run_dir(remote_temp)
         bridge_host = host_bridge_dir(remote_temp)
-        check("box.temp_dir_created", True, f"{remote_temp} (unit {unit})")
+        check("box.temp_dir_created", True, f"{remote_temp} (unit {unit}, locked)")
 
         fake = start_fake_jellyfin()
         parsed = urllib.parse.urlsplit(fake.base_url)
@@ -676,14 +795,15 @@ def main() -> int:
               f"widget_gen={status.get('widget_gen')!r}")
 
         remote_db = local_root / "remote-MyVideos150.db"
-        remote_db.write_bytes(box.run_bytes(sandbox_read_command(
-            remote_temp, unit, "Database/MyVideos150.db")))
-        wal_rel = "Database/MyVideos150.db-wal"
-        if box.run(f"test -e {shlex.quote(run_host + '/' + wal_rel)} && echo yes || echo no",
-                   check=False) == "yes":
-            (local_root / "remote-MyVideos150.db-wal").write_bytes(
-                box.run_bytes(sandbox_read_command(remote_temp, unit, wal_rel))
-            )
+        encoded = box.run(
+            sandbox_sqlite_snapshot_command(remote_temp, unit), timeout=90
+        ).strip()
+        try:
+            remote_db.write_bytes(base64.b64decode(encoded, validate=True))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"invalid SQLite snapshot from sandbox ({len(encoded)} chars): {exc}"
+            ) from exc
         movies = scalar(remote_db, "SELECT COUNT(*) FROM movie") or 0
         sample_movie = scalar(remote_db,
                               "SELECT COUNT(*) FROM movie WHERE c00=?",
@@ -738,8 +858,9 @@ def main() -> int:
         if remote_temp:
             try:
                 validate_remote_temp(remote_temp)
-                stopped_main, state_main = _stop_unit(box, unit)
-                stopped_bridge, state_bridge = _stop_unit(box, unit_bridge)
+                results = cleanup_units(box, unit, unit_bridge)
+                stopped_main, state_main = results["main"]
+                stopped_bridge, state_bridge = results["bridge"]
                 if unit:
                     check("cleanup.unit_stopped", stopped_main, f"{unit} state={state_main!r}")
                 if unit_bridge:
@@ -766,6 +887,12 @@ def main() -> int:
                         tunnel.kill()
             except Exception as exc:  # noqa: BLE001
                 check("cleanup.remote", False, str(exc))
+        if lock_proc is not None and lock_proc.poll() is None:
+            lock_proc.terminate()
+            try:
+                lock_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                lock_proc.kill()
         try:
             box.close()
         except Exception:  # noqa: BLE001
