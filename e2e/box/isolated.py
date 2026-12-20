@@ -93,6 +93,7 @@ def handle(client):
         unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         unix.settimeout(10)
         unix.connect(target)
+        unix.settimeout(None)
         t = threading.Thread(target=pump, args=(client, unix), daemon=True)
         t.start()
         pump(unix, client)
@@ -303,8 +304,16 @@ def sandbox_read_command(host_temp: str, unit: str, relpath: str) -> str:
     _validate_relpath(relpath)
     helper = f"{unit}-r{next(_HELPER_UNITS)}"
     props = [
+        f"User={SANDBOX_UID}",
+        f"Group={SANDBOX_UID}",
         "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
         "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
         f"BindPaths={host_temp}:{SERVICE_TEMP}",
         "RuntimeMaxSec=30",

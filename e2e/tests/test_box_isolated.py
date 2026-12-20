@@ -81,6 +81,9 @@ def test_sandbox_read_command_confines_reads_and_validates_paths():
     remote_temp = "/tmp/jellykodi-e2e-AbC123"
     cmd = isolated.sandbox_read_command(remote_temp, "jellykodi-e2e-AbC123", "daemon.log")
     assert "--wait" in cmd and "--pipe" in cmd and "--quiet" in cmd
+    assert "User=65534" in cmd and "Group=65534" in cmd
+    assert "NoNewPrivileges=yes" in cmd
+    assert "ProtectSystem=strict" in cmd and "ProtectHome=yes" in cmd
     assert "PrivateTmp=yes" in cmd
     assert f"BindPaths={remote_temp}:/tmp/run" in cmd
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
@@ -88,6 +91,11 @@ def test_sandbox_read_command_confines_reads_and_validates_paths():
     for bad in ("/etc/passwd", "../daemon.log", "Database/../x", "a b", ""):
         with pytest.raises(RuntimeError):
             isolated.sandbox_read_command(remote_temp, "unit", bad)
+
+
+def test_bridge_clears_connect_timeout_for_slow_ipc_responses():
+    assert "unix.settimeout(10)" in isolated.BRIDGE_PY
+    assert "unix.settimeout(None)" in isolated.BRIDGE_PY
 
 
 def test_build_config_keeps_every_path_inside_service_temp():
