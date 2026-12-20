@@ -122,8 +122,9 @@ with
 `ExecStopPost=+/bin/rm -rf <host-temp>/run`. The private `/tmp` plus per-run
 bind means concurrent runs cannot see or alter each other's fixtures. Every
 daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
-DB, log). Each run holds the global `/tmp/jellykodi-e2e-global.lock` plus an
-exclusive `flock` on its staging dir from `mktemp` through cleanup; a second
+DB, log). Each run holds the global `/run/jellykodi-e2e-global.lock` (root-only
+`/run`, mode 0600) plus an exclusive `flock` on its staging dir from `mktemp`
+through cleanup; a second
 concurrent box run fails `BUSY` (no overlap), and setup aborts if the lock-holder
 SSH session dies before the bridge/daemon units take ownership. A second
 sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct

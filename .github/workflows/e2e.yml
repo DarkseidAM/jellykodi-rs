@@ -130,9 +130,11 @@ jobs:
 
   box:
     # Final qualification stage: an isolated temp-process check on the CoreELEC
-    # box (fake Jellyfin + fake Kodi APIs; never touches the live addon,
-    # profile, DBs, socket, Kodi service or TV). Manual dispatch is restricted
-    # to main; tags run it automatically after every other tier passes.
+    # box (fake Jellyfin + fake Kodi APIs; the candidate sandbox cannot access
+    # the live addon, profile, DBs, socket, Kodi service or TV; the runner
+    # takes read-only pre/post snapshots of live Kodi state/PID, addon checksum
+    # and DB stat metadata). Manual dispatch is restricted to main; tags run it
+    # automatically after every other tier passes.
     if: ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (inputs.run_box && github.ref == 'refs/heads/main')) && needs.rust.result == 'success' && needs.python.result == 'success' && needs.host.result == 'success' && needs.parity-offline.result == 'success' && needs.kodi-container.outputs.outcome == 'success' && (needs.live-parity.result == 'success' || (inputs.run_box && !inputs.run_live_parity && needs.live-parity.result == 'skipped')) }}
     needs: [rust, python, host, parity-offline, kodi-container, live-parity]
     runs-on: ubuntu-24.04-arm

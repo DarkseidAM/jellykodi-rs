@@ -8,7 +8,8 @@ case "$tier" in
   kodi)   bash e2e/kodi_container/run.sh ;;
   box)
     # Isolated temp-process smoke on the CoreELEC box: no live Kodi/profile/TV
-    # access, no deployment or rollback. Requires an ELF aarch64 release binary.
+    # mutation or control, no deployment or rollback. Requires an ELF aarch64
+    # release binary.
     BIN="${BINARY:-}"
     if [ -z "$BIN" ]; then
       if [ -f target/aarch64-unknown-linux-gnu/release/jellykodi-rs ]; then

@@ -107,6 +107,8 @@ def test_stale_reclaim_command_checks_lock_both_units_and_recognized_state():
 
 def test_locked_temp_command_allocates_and_holds_flock():
     cmd = isolated.locked_temp_command()
+    assert isolated.GLOBAL_LOCK.startswith("/run/")
+    assert "/tmp/" not in isolated.GLOBAL_LOCK
     assert isolated.GLOBAL_LOCK in cmd
     assert "exec 9>>" in cmd and "flock -n 9" in cmd and "echo BUSY" in cmd
     assert "mktemp -d /tmp/jellykodi-e2e-XXXXXX" in cmd
