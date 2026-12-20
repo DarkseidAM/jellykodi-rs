@@ -205,17 +205,27 @@ def test_prime_refresh_and_resync_commands(ipc, fake_admin):
     assert ipc("PRIME_WIDGETS", timeout=90) == {"ok": True}
     assert ipc("REFRESH_WIDGETS", timeout=90) == {"ok": True}
 
-    # Hold the first RESYNC's worker inside a gated library fetch, then wait
-    # for STATUS.syncing before sending the second request. The gate is
-    # released in `finally`, so the overlap is established by the daemon's own
-    # state rather than by timing between sockets.
+    # Hold the first RESYNC's worker inside a gated library fetch. Waiting for
+    # the gated request itself proves the full sync started (syncing is set
+    # before the request is sent), which a direct `syncing` poll can race with
+    # on a slow runner. The gate is released in `finally`.
     fake_admin.fault("/Users/u1/Items", gate=True)
+    seen = len(fake_admin.requests())
     try:
         first = ipc("RESYNC")
         assert first["queued"] is True
         assert set(first) == {"queued", "already_running", "already_pending"}
 
-        _poll(lambda: ipc("STATUS")["syncing"] is True, timeout=10.0, interval=0.02)
+        _poll(
+            lambda: any(
+                request["path"] == "/Users/u1/Items"
+                and "IncludeItemTypes" in request.get("query", {})
+                for request in fake_admin.requests()[seen:]
+            ),
+            timeout=20.0,
+            interval=0.05,
+        )
+        _poll(lambda: ipc("STATUS")["syncing"] is True, timeout=20.0, interval=0.05)
         second = ipc("RESYNC")
         assert second["already_pending"] is True or second["already_running"] is True, second
     finally:
