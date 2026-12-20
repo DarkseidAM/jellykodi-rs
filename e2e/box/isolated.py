@@ -344,6 +344,29 @@ def close_fake_jellyfin(fake) -> None:
         asyncio.run(fake.close())
 
 
+def _parse_unit_status(text: str) -> tuple[bool, str]:
+    fields = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            fields[key.strip()] = value.strip()
+    state = fields.get("state", "")
+    load = fields.get("load", "")
+    if not state or not load:
+        raise RuntimeError(f"empty systemd status fields: state={state!r} load={load!r}")
+    if load == "not-found":
+        if state in ("inactive", "failed", "unknown"):
+            return True, f"{state}/{load}"
+        raise RuntimeError(f"unexpected systemd state for absent unit: {state}/{load}")
+    if load == "loaded":
+        if state in ("inactive", "failed"):
+            return True, f"{state}/{load}"
+        if state in ACTIVE_UNIT_STATES:
+            return False, f"{state}/{load}"
+        raise RuntimeError(f"unexpected systemd state: {state}/{load}")
+    raise RuntimeError(f"unexpected systemd load state: state={state!r} load={load!r}")
+
+
 def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
     if not unit:
         return True, "no unit"
@@ -354,17 +377,13 @@ def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
         f"systemctl reset-failed {shlex.quote(unit)} >/dev/null 2>&1 || true",
         check=True, timeout=30,
     )
-    state = box.run(
+    status = box.run(
         f"state=$(systemctl is-active {shlex.quote(unit)} 2>/dev/null || true); "
-        "printf '%s\\n' \"${state:-unknown}\"",
+        f"load=$(systemctl show -p LoadState --value {shlex.quote(unit)} 2>/dev/null || true); "
+        "printf 'state=%s\\nload=%s\\n' \"$state\" \"$load\"",
         check=True, timeout=30,
-    ).strip()
-    if not state:
-        raise RuntimeError(f"empty systemd state reading for {unit}")
-    stopped = state in ("inactive", "failed", "unknown")
-    if not stopped and state not in ACTIVE_UNIT_STATES:
-        raise RuntimeError(f"unexpected systemd state for {unit}: {state!r}")
-    return stopped, state
+    )
+    return _parse_unit_status(status)
 
 
 def main() -> int:

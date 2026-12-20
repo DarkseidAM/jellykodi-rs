@@ -205,12 +205,20 @@ def test_stop_unit_fails_closed_on_ssh_or_state_errors():
                 raise reply
             return reply
 
-    assert isolated._stop_unit(_Box(["", "inactive"]), "unit") == (True, "inactive")
-    assert isolated._stop_unit(_Box(["", "active"]), "unit") == (False, "active")
+    assert isolated._stop_unit(_Box(["", "state=inactive\nload=not-found"]),
+                              "unit") == (True, "inactive/not-found")
+    assert isolated._stop_unit(_Box(["", "state=inactive\nload=loaded"]),
+                              "unit") == (True, "inactive/loaded")
+    assert isolated._stop_unit(_Box(["", "state=failed\nload=loaded"]),
+                              "unit") == (True, "failed/loaded")
+    assert isolated._stop_unit(_Box(["", "state=active\nload=loaded"]),
+                              "unit") == (False, "active/loaded")
     with pytest.raises(RuntimeError):
-        isolated._stop_unit(_Box(["", ""]), "unit")
+        isolated._stop_unit(_Box(["", "state=\nload="]), "unit")
     with pytest.raises(RuntimeError):
-        isolated._stop_unit(_Box(["", "weird"]), "unit")
+        isolated._stop_unit(_Box(["", "state=weird\nload=loaded"]), "unit")
+    with pytest.raises(RuntimeError):
+        isolated._stop_unit(_Box(["", "state=unknown\nload=loaded"]), "unit")
     with pytest.raises(RuntimeError):
         isolated._stop_unit(_Box([RuntimeError("ssh down")]), "unit")
     assert isolated._stop_unit(_Box([]), "") == (True, "no unit")
