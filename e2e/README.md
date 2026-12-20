@@ -132,7 +132,8 @@ Names and purposes only — never commit real values:
 | `JELLYKODI_E2E_FAKE_CONTAINER` | `e2e/kodi_container/run.sh` | Container name for the tier's fake Jellyfin (default `jellykodi-e2e-fake`; also the hostname the sidecar resolves). |
 | `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes via `capture_shapes.py --out` (CI passes `--out $E2E_SHAPES_DIR`, making the two coincide). |
 | `E2E_VERBOSE` | `e2e/harness/sidecar.py` | `1` → `RUST_LOG=debug` on the spawned daemon. |
-| `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. |
+| `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. `JF_USER_ID` is optional (first `/Users` entry) but pins the sampled library. |
+| `E2E_SEGMENT_SCAN_LIMIT` | `e2e/parity/capture_shapes.py` | Episodes probed for a segmented one (default `50`). Jellyfin exposes segments only per item, so a full scan is one request per episode; the fallback is recorded on stderr. |
 
 ## The hard rule: no real data, ever
 

@@ -563,18 +563,27 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
     if not series_episode:
         series_episode = episodes[0]
 
-    # The discovery rule is "an episode with MediaSegments if one exists", so
-    # page the whole episode list instead of trusting the first six.
+    # The discovery rule is "an episode with MediaSegments if one exists".
+    # Jellyfin 12 exposes segments only per item (there is no segment field on
+    # /Items and no list/filter endpoint), so a full scan costs one request per
+    # episode — 14k+ on a real library. Scan a bounded, configurable sample and
+    # record the outcome explicitly instead of silently falling back.
+    try:
+        scan_limit = max(1, int(os.environ.get("E2E_SEGMENT_SCAN_LIMIT", "50")))
+    except ValueError:
+        scan_limit = 50
     segmented_episode = ""
-    page_size = 50
     scanned = 0
     start = 0
-    while True:
+    page_size = min(50, scan_limit)
+    while scanned < scan_limit:
         page = ids_of("Episode", page_size, start)
         if not page:
             break
-        scanned += len(page)
         for ep in page:
+            if scanned >= scan_limit:
+                break
+            scanned += 1
             probe = Probe("_discover", "GET", f"/MediaSegments/{ep}")
             resp = request(base, token, probe)
             items = resp if isinstance(resp, list) else (resp or {}).get("Items")
@@ -583,14 +592,16 @@ def discover(base: str, token: str, user_id: str | None = None) -> dict:
                 break
         if segmented_episode:
             break
-        start += page_size
+        start += len(page)
     # No silent fallback: say so, and let the probe target a known-unsegmented
     # episode (the fake models no segments), which the parity diff can still
     # compare field-for-field against the real capture's fallback.
     if not segmented_episode:
         print(
-            f"note: no episode with MediaSegments found (paged {scanned} episode(s)); "
-            "the MediaSegments probe uses an unsegmented episode",
+            f"note: scanned {scanned} episode(s) (limit {scan_limit}; "
+            "set E2E_SEGMENT_SCAN_LIMIT to widen) without MediaSegments; "
+            "Jellyfin has no segment list/filter, so a full scan is one request "
+            "per episode. The MediaSegments probe uses an unsegmented episode.",
             file=sys.stderr,
         )
 
