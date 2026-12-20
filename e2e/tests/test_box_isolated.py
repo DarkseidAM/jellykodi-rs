@@ -78,6 +78,7 @@ def test_unit_name_for_temp_and_sandbox_command():
 
     bridge = isolated.bridge_run_command(unit, remote_temp)
     assert "--unit=jellykodi-e2e-AbC123-bridge" in bridge
+    assert "User=65534" in bridge and "Group=65534" in bridge
     assert "ProtectSystem=strict" in bridge and "ProtectHome=yes" in bridge
     assert "PrivateTmp=yes" in bridge
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in bridge
@@ -125,6 +126,14 @@ def test_sandbox_sqlite_snapshot_command_is_confined_and_consistent():
     assert "mode=ro" in isolated.SNAPSHOT_PY
     assert "src.backup(dst)" in isolated.SNAPSHOT_PY
     assert "base64.b64encode" in isolated.SNAPSHOT_PY
+
+
+def test_ensure_lock_holder_aborts_when_holder_exits():
+    isolated.ensure_lock_holder(SimpleNamespace(poll=lambda: None))
+    with pytest.raises(RuntimeError):
+        isolated.ensure_lock_holder(None)
+    with pytest.raises(RuntimeError):
+        isolated.ensure_lock_holder(SimpleNamespace(poll=lambda: 1))
 
 
 def test_cleanup_units_attempts_bridge_even_if_main_stop_errors():

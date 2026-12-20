@@ -401,6 +401,8 @@ def bridge_run_command(unit: str, remote_temp: str) -> str:
     bridge_dir = host_bridge_dir(remote_temp)
     run_dir = host_run_dir(remote_temp)
     props = [
+        f"User={SANDBOX_UID}",
+        f"Group={SANDBOX_UID}",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "ProtectHome=yes",
@@ -656,6 +658,11 @@ def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
     return _parse_unit_status(status)
 
 
+def ensure_lock_holder(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        raise RuntimeError("staging lock holder is no longer running; aborting setup")
+
+
 def cleanup_units(box: RemoteBox, unit: str, unit_bridge: str) -> dict[str, tuple[bool, str]]:
     """Attempt each unit stop independently; fail closed on either error."""
     out: dict[str, tuple[bool, str]] = {}
@@ -710,6 +717,7 @@ def main() -> int:
         live_before = snapshot_live(box)
 
         remote_temp, lock_proc = box.spawn_locked_temp()
+        ensure_lock_holder(lock_proc)
         unit = unit_name_for_temp(remote_temp)
         unit_bridge = f"{unit}-bridge"
         run_host = host_run_dir(remote_temp)
@@ -727,29 +735,38 @@ def main() -> int:
         config = build_config(SERVICE_TEMP, remote_server_url)
         assert_isolated_config(config, SERVICE_TEMP)
 
+        ensure_lock_holder(lock_proc)
         box.run(
             f"mkdir -p {shlex.quote(run_host + '/Database')} "
             f"{shlex.quote(run_host + '/temp')} "
             f"{shlex.quote(run_host + '/bin')} {shlex.quote(bridge_host)} && "
             f"chmod 0700 {shlex.quote(remote_temp)} {shlex.quote(run_host)} "
             f"{shlex.quote(bridge_host)} && "
+            f"chown {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(bridge_host)} && "
             f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
+        ensure_lock_holder(lock_proc)
 
         local_home = KodiHome(local_root)
         make_myvideos150(local_root / "MyVideos150.db", repo_root)
         local_config = local_root / "config.json"
         local_config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
+        ensure_lock_holder(lock_proc)
         box.scp_to(local_config, f"{run_host}/config.json")
+        ensure_lock_holder(lock_proc)
         box.scp_to(local_root / "MyVideos150.db", f"{run_host}/Database/MyVideos150.db")
+        ensure_lock_holder(lock_proc)
         box.scp_to(binary, f"{run_host}/bin/jellykodi-rs")
+        ensure_lock_holder(lock_proc)
         box.run(
             f"chmod 0755 {shlex.quote(run_host + '/bin/jellykodi-rs')} && "
             f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
+        ensure_lock_holder(lock_proc)
 
         box.run(bridge_run_command(unit, remote_temp), timeout=30)
+        ensure_lock_holder(lock_proc)
         bridge_sock = f"{bridge_host}/bridge.sock"
         deadline = time.monotonic() + 15
         while box.run(
