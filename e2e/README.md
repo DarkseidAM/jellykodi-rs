@@ -125,14 +125,14 @@ Names and purposes only — never commit real values:
 | `E2E_DEPLOY_TOKEN` | `e2e/box/deploy.sh`, `rollback.sh`, `scripts/e2e.sh box` | Per-invocation token written into `deploying`. `rollback.sh` compares it only when supplied; manual recovery should pass the value from the group's `deploying` file. `scripts/e2e.sh box` regenerates it every run. |
 | `E2E_HOLD_LOCK_FOR_SMOKE` | `e2e/box/deploy.sh`, `smoke.py`, `scripts/e2e.sh box` | `1` keeps the box lock held after a successful deploy; a passing smoke releases it, a failing smoke leaves it for rollback to take over. Set by CI and `scripts/e2e.sh box`. |
 | `KODI_RPC_USER` / `KODI_RPC_PASS` | `e2e/box/*` | Kodi webserver JSON-RPC credentials (box tier). |
-| `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `run_box` manual dispatches — both mutate TV playback. |
+| `E2E_BOX_FULL` | `e2e/box/smoke.py` | `1` enables the play/stop leg, which mutates playback on the user's TV (opt-in for local runs; the read-only subset runs alone by default). CI sets it unconditionally on `v*` tag runs **and** `main`-only `run_box` manual dispatches — both mutate TV playback. |
 | `E2E_BOX_WIDGET_BUDGET_SECS` | `e2e/box/smoke.py` | Widget latency budget for the box smoke (default `10`). |
 | `JELLYKODI_E2E_KODI_PORT` | `e2e/kodi_container/run.sh` | Host loopback port for real-Kodi JSON-RPC in the container tier (default `8080`). |
 | `JELLYKODI_E2E_NETWORK` | `e2e/kodi_container/run.sh` | Docker bridge network for the container tier (default `jellykodi-e2e-net`; the fake runs in a container on it, never on a host interface). |
 | `JELLYKODI_E2E_FAKE_CONTAINER` | `e2e/kodi_container/run.sh` | Container name for the tier's fake Jellyfin (default `jellykodi-e2e-fake`; also the hostname the sidecar resolves). |
 | `E2E_SHAPES_DIR` | `e2e/parity/test_parity.py` | Where to load real-server shapes from; unset means the committed `e2e/fixtures/shapes/`. Live re-capture writes via `capture_shapes.py --out` (CI passes `--out $E2E_SHAPES_DIR`, making the two coincide). |
 | `E2E_VERBOSE` | `e2e/harness/sidecar.py` | `1` → `RUST_LOG=debug` on the spawned daemon. |
-| `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. `JF_USER_ID` is optional (first `/Users` entry) but pins the sampled library. |
+| `JF_URL` / `JF_TOKEN` / `JF_USER_ID` | `e2e/parity/capture_shapes.py` | Real Jellyfin server endpoint + credentials for live shape capture. `JF_URL` must be `https://` when `JF_TOKEN` is sent in the Authorization header. `JF_USER_ID` is optional (first `/Users` entry) but pins the sampled library. |
 | `E2E_SEGMENT_SCAN_LIMIT` | `e2e/parity/capture_shapes.py` | Episodes probed for a segmented one (default `50`). Jellyfin exposes segments only per item, so a full scan is one request per episode; the fallback is recorded on stderr. |
 
 ## The hard rule: no real data, ever

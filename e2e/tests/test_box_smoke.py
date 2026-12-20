@@ -35,6 +35,12 @@ def test_item_id_parsing_is_exact_for_colliding_ids():
     assert smoke.playing_file_item_id(
         "http://box/Videos/1/stream?Static=true"
     ) != "10"
+    assert smoke.playing_file_item_id(
+        "http://box/videos/AbC-123/stream?Static=true"
+    ) == "AbC-123"
+    assert smoke.playing_file_item_id(
+        "http://box/VIDEOS/10/stream"
+    ) != "1"
     line_for_10 = (
         "2026-12-20 INFO ipc event=started item=10 psid=psid-10 pos=0.0s dur=10.0s"
     )

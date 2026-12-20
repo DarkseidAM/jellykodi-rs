@@ -235,8 +235,10 @@ def playing_file_item_id(file_url: str) -> str:
     """Return the exact item id encoded in a playing file URL, or ``""``.
 
     Plugin URLs carry the id in the ``id`` query parameter; resolved stream
-    URLs carry it as the ``/Videos/<id>/...`` path segment. Compare the parsed
-    value exactly, never by substring: item id ``1`` must not match ``10``.
+    URLs carry it as the ``/Videos/<id>/...`` path segment (matched
+    case-insensitively while preserving the original id casing). Compare the
+    parsed value exactly, never by substring: item id ``1`` must not match
+    ``10``.
     """
     if not file_url:
         return ""
@@ -244,9 +246,11 @@ def playing_file_item_id(file_url: str) -> str:
     query_ids = urllib.parse.parse_qs(parts.query).get("id") or []
     if query_ids:
         return query_ids[0]
-    marker = "/Videos/"
-    if marker in parts.path:
-        return urllib.parse.unquote(parts.path.split(marker, 1)[1].split("/", 1)[0])
+    marker = "/videos/"
+    lowered = parts.path.lower()
+    if marker in lowered:
+        start = lowered.index(marker) + len(marker)
+        return urllib.parse.unquote(parts.path[start:].split("/", 1)[0])
     return ""
 
 

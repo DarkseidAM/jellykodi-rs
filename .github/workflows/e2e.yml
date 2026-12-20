@@ -109,7 +109,8 @@ jobs:
   live-parity:
     # Manual dispatch is restricted to main so branch-controlled code never
     # runs with JF_TOKEN; protection rules on the environment should require
-    # reviewer approval before this secret-bearing job runs.
+    # reviewer approval before this secret-bearing job runs. The repo owner
+    # ensures JF_URL is https:// (JF_TOKEN is sent in the Authorization header).
     if: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (inputs.run_live_parity && github.ref == 'refs/heads/main') }}
     needs: [host]
     runs-on: ubuntu-latest
@@ -130,8 +131,12 @@ jobs:
       - run: python3 -m pytest e2e/parity -q
 
   box:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.run_box }}
-    needs: [host, kodi-container]
+    # Final qualification stage: deploy only after every other tier passed, so
+    # a passing smoke commits the trial instead of leaving an unqualified
+    # candidate on the box. Manual dispatch is restricted to main; protection
+    # rules on e2e-box should require reviewer approval.
+    if: ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (inputs.run_box && github.ref == 'refs/heads/main')) && needs.rust.result == 'success' && needs.python.result == 'success' && needs.host.result == 'success' && needs.parity-offline.result == 'success' && needs.kodi-container.outputs.outcome == 'success' && (needs.live-parity.result == 'success' || (inputs.run_box && !inputs.run_live_parity && needs.live-parity.result == 'skipped')) }}
+    needs: [rust, python, host, parity-offline, kodi-container, live-parity]
     runs-on: ubuntu-24.04-arm
     # Delete this line for fully unattended tag runs; deploy.sh + rollback.sh are the safety net.
     environment: e2e-box
