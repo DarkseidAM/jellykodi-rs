@@ -7,17 +7,26 @@ use crate::state::AppState;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
+fn initial_backoff(tuning: &crate::state::Tuning) -> std::time::Duration {
+    tuning.ws_reconnect_initial.min(tuning.ws_reconnect_max)
+}
+
+fn next_backoff(current: std::time::Duration, max: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(max)
+}
+
 pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
-    let mut backoff = Duration::from_secs(1);
+    let tuning = state.tuning();
+    let initial = initial_backoff(&tuning);
+    let mut backoff = initial;
     loop {
         match connect_and_serve(&client, &state).await {
             Ok(()) => {
-                backoff = Duration::from_secs(1);
+                backoff = initial;
             }
             Err(e) => {
                 warn!("jellyfin websocket error: {e}");
@@ -25,7 +34,7 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
             }
         }
         sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        backoff = next_backoff(backoff, tuning.ws_reconnect_max);
     }
 }
 
@@ -96,4 +105,46 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Tuning;
+    use std::time::Duration;
+
+    #[test]
+    fn initial_backoff_is_clamped_to_the_configured_maximum() {
+        let tuning = Tuning {
+            ws_reconnect_initial: Duration::from_millis(1000),
+            ws_reconnect_max: Duration::from_millis(200),
+            ..Tuning::default()
+        };
+        assert_eq!(initial_backoff(&tuning), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn default_initial_backoff_is_unchanged() {
+        let tuning = Tuning::default();
+        assert_eq!(initial_backoff(&tuning), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn next_backoff_doubles_and_clamps_to_the_configured_maximum() {
+        assert_eq!(
+            next_backoff(Duration::from_millis(500), Duration::from_millis(800)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            next_backoff(Duration::from_millis(500), Duration::from_secs(60)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn next_backoff_saturates_instead_of_overflowing() {
+        let max = Duration::from_millis(u64::MAX);
+        assert_eq!(next_backoff(Duration::MAX, max), max);
+        assert_eq!(next_backoff(max, max), max);
+    }
 }

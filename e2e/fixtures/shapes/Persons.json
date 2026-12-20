@@ -1,0 +1,23 @@
+[
+ "Items[].BackdropImageTags[]:array",
+ "Items[].ChannelId:NoneType",
+ "Items[].EndDate:str",
+ "Items[].Id:str",
+ "Items[].ImageBlurHashes.<key>.<key>:str",
+ "Items[].ImageTags.<key>:str",
+ "Items[].LocationType:str",
+ "Items[].MediaType:str",
+ "Items[].Name:str",
+ "Items[].PremiereDate:str",
+ "Items[].ServerId:str",
+ "Items[].Type:str",
+ "Items[].UserData.IsFavorite:bool",
+ "Items[].UserData.ItemId:str",
+ "Items[].UserData.Key:str",
+ "Items[].UserData.PlayCount:int",
+ "Items[].UserData.PlaybackPositionTicks:int",
+ "Items[].UserData.Played:bool",
+ "Items[]:array",
+ "StartIndex:int",
+ "TotalRecordCount:int"
+]

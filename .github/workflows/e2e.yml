@@ -1,0 +1,244 @@
+name: e2e
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule: [{ cron: "0 4 * * 1" }]
+  workflow_dispatch:
+    inputs:
+      run_box: { type: boolean, default: false }
+      run_live_parity: { type: boolean, default: false }
+  workflow_call:
+    inputs:
+      run_box: { type: boolean, default: false }
+      run_live_parity: { type: boolean, default: false }
+    secrets:
+      TS_OAUTH_CLIENT_ID: { required: false }
+      TS_OAUTH_SECRET: { required: false }
+      BOX_SSH_KEY: { required: false }
+      BOX_SSH_HOST: { required: false }
+      BOX_SSH_HOST_KEY: { required: false }
+      KODI_RPC_USER: { required: false }
+      KODI_RPC_PASS: { required: false }
+      JF_URL: { required: false }
+      JF_TOKEN: { required: false }
+      JF_USER_ID: { required: false }
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.0"
+
+jobs:
+  rust:
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: "1.100.0", components: clippy }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test
+      - run: cargo test --all-features
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo build
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+      - run: python3 tests/test_version_match.py
+      - run: python3 tests/test_kodi_playback.py
+
+  host:
+    needs: [rust]
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-latest, ubuntu-24.04-arm] } }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 -m pytest e2e/tests -q
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "e2e-logs-${{ matrix.os }}", path: "e2e-artifacts/", if-no-files-found: ignore }
+
+  parity-offline:
+    needs: [python]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 -m pytest e2e/parity -q
+
+  kodi-container:
+    needs: [host]
+    runs-on: ubuntu-latest
+    # Runs on every MR but is non-blocking until proven stable; strictly blocking on tags.
+    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    # continue-on-error masks failures in needs.*.result; expose the job's real
+    # status from a final always() step (setup-step failures skip `run`).
+    outputs:
+      outcome: ${{ steps.result.outputs.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - id: run
+        run: bash e2e/kodi_container/run.sh
+      - id: result
+        if: always()
+        run: echo "outcome=${{ job.status }}" >> "$GITHUB_OUTPUT"
+
+  live-parity:
+    # Manual dispatch is restricted to main so branch-controlled code never
+    # runs with JF_TOKEN; protection rules on the environment should require
+    # reviewer approval before this secret-bearing job runs. The repo owner
+    # ensures JF_URL is https:// (JF_TOKEN is sent in the Authorization header).
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule' || (inputs.run_live_parity && github.ref == 'refs/heads/main') }}
+    needs: [host]
+    runs-on: ubuntu-latest
+    environment: live-parity
+    timeout-minutes: 10
+    env:
+      E2E_SHAPES_DIR: /tmp/shapes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - run: python3 e2e/parity/capture_shapes.py --out /tmp/shapes
+        env:
+          JF_URL: ${{ secrets.JF_URL }}
+          JF_TOKEN: ${{ secrets.JF_TOKEN }}
+          JF_USER_ID: ${{ secrets.JF_USER_ID }}
+      - run: python3 -m pytest e2e/parity -q
+
+  box:
+    # Final qualification stage: deploy only after every other tier passed, so
+    # a passing smoke commits the trial instead of leaving an unqualified
+    # candidate on the box. Manual dispatch is restricted to main; protection
+    # rules on e2e-box should require reviewer approval.
+    if: ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (inputs.run_box && github.ref == 'refs/heads/main')) && needs.rust.result == 'success' && needs.python.result == 'success' && needs.host.result == 'success' && needs.parity-offline.result == 'success' && needs.kodi-container.outputs.outcome == 'success' && (needs.live-parity.result == 'success' || (inputs.run_box && !inputs.run_live_parity && needs.live-parity.result == 'skipped')) }}
+    needs: [rust, python, host, parity-offline, kodi-container, live-parity]
+    runs-on: ubuntu-24.04-arm
+    # Delete this line for fully unattended tag runs; deploy.sh + rollback.sh are the safety net.
+    environment: e2e-box
+    # environment: controls approval, not execution: serialize every run that
+    # targets this box so deploy, smoke and rollback cannot interleave.
+    concurrency:
+      group: e2e-box
+      cancel-in-progress: false
+    env:
+      # Binds this run's backup group, smoke baseline and rollback together.
+      E2E_DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      E2E_DEPLOY_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
+      # Hold the box lock from deploy through smoke; smoke releases it on
+      # success and rollback takes over the same-owner lock on failure.
+      E2E_HOLD_LOCK_FOR_SMOKE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: "1.100.0" }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: { python-version: "3.12" }
+      - run: python3 -m pip install -r e2e/requirements.txt
+      - uses: tailscale/github-action@6cae46e2d796f265265cfcf628b72a32b4d7cade # v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      - name: Install the box host key
+        env:
+          BOX_SSH_HOST_KEY: ${{ secrets.BOX_SSH_HOST_KEY }}
+        run: |
+          set -eu
+          [ -n "${BOX_SSH_HOST_KEY:-}" ] || {
+            echo "::error::BOX_SSH_HOST_KEY (a known_hosts line for the box) is not set"
+            exit 1
+          }
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$BOX_SSH_HOST_KEY" >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+      - uses: webfactory/ssh-agent@dc588b651fe13675774614f8e6a936a468676387 # v0.9.0
+        with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
+      - run: bash e2e/box/deploy.sh
+        env:
+          BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
+          KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
+          KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
+      - run: python3 e2e/box/smoke.py
+        env:
+          E2E_BOX_FULL: "1"
+          BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
+          KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
+          KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
+      - if: failure()
+        run: bash e2e/box/rollback.sh
+        env:
+          BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
+
+  gate:
+    if: always()
+    needs: [rust, python, host, parity-offline, kodi-container, live-parity, box]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce suite results
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          R_RUST: ${{ needs.rust.result }}
+          R_PYTHON: ${{ needs.python.result }}
+          R_HOST: ${{ needs.host.result }}
+          R_PARITY: ${{ needs.parity-offline.result }}
+          R_KODI: ${{ needs.kodi-container.result }}
+          KODI_OUTCOME: ${{ needs.kodi-container.outputs.outcome }}
+          R_LIVE: ${{ needs.live-parity.result }}
+          R_BOX: ${{ needs.box.result }}
+        run: |
+          set -uo pipefail
+          fail=0
+          check() {
+            case "$2" in
+              success) echo "::notice::$1 passed" ;;
+              skipped) echo "::notice::$1 skipped" ;;
+              *)
+                if [ "$1" = "kodi-container" ] && [ "$IS_TAG" != "true" ]; then
+                  echo "::warning::$1 $2 (non-blocking outside tags)"
+                else
+                  echo "::error::$1 $2"; fail=1
+                fi ;;
+            esac
+          }
+          check rust "$R_RUST"
+          check python "$R_PYTHON"
+          check host "$R_HOST"
+          check parity-offline "$R_PARITY"
+          # continue-on-error masks kodi-container failures in R_KODI; prefer the
+          # job-status output from the always() step. A skipped output with a
+          # non-skipped job result also means a setup step failed before `run`.
+          kodi_outcome="${KODI_OUTCOME:-$R_KODI}"
+          if [ "$kodi_outcome" = "skipped" ] && [ "$R_KODI" != "skipped" ]; then
+            kodi_outcome="$R_KODI"
+          fi
+          check kodi-container "$kodi_outcome"
+          check live-parity "$R_LIVE"
+          check box "$R_BOX"
+          exit "$fail"

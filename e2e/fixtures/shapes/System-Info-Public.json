@@ -1,0 +1,9 @@
+[
+ "Id:str",
+ "LocalAddress:str",
+ "OperatingSystem:str",
+ "ProductName:str",
+ "ServerName:str",
+ "StartupWizardCompleted:bool",
+ "Version:str"
+]

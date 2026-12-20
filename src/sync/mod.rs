@@ -34,10 +34,14 @@ const SQLITE_COMMIT_EVERY: usize = 4500;
 
 /// KodiSyncQueue stamps an add when it is queued, then publishes after this inactivity delay.
 /// A checkpoint taken at request time can sit past an item that is not visible yet.
-const KODISYNC_PUBLISH_DELAY_SECS: i64 = 5;
-
-fn delta_checkpoint_at(started: chrono::DateTime<Utc>) -> String {
-    (started - chrono::Duration::seconds(KODISYNC_PUBLISH_DELAY_SECS)).to_rfc3339()
+/// The delay comes from `Config::kodisync_publish_delay_secs` via `AppState::tuning()`.
+fn delta_checkpoint_at(started: chrono::DateTime<Utc>, delay_secs: i64) -> String {
+    let delay = chrono::Duration::try_seconds(delay_secs.max(0))
+        .unwrap_or_else(chrono::Duration::zero);
+    started
+        .checked_sub_signed(delay)
+        .unwrap_or(started)
+        .to_rfc3339()
 }
 
 /// Refuse to replace a populated library with a suspiciously smaller build (partial
@@ -115,7 +119,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         let started = Utc::now();
         match delta_sync(&client, &cfg, &state, &last_delta).await {
             Ok(changes) => {
-                last_delta = delta_checkpoint_at(started);
+                last_delta = delta_checkpoint_at(started, state.tuning().kodisync_publish_delay_secs);
                 let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                 // Catch-up can apply userdata or library changes after the
                 // initial Full rebuild; refresh widgets when it did.
@@ -184,7 +188,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 let started = Utc::now();
                 let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
                     Ok(changes) => {
-                        last_delta = delta_checkpoint_at(started);
+                        last_delta = delta_checkpoint_at(started, state.tuning().kodisync_publish_delay_secs);
                         let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                         delta_refresh_scope(changes.structural, state.has_library_changed())
                     }
@@ -211,7 +215,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 let started = Utc::now();
                 let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
                     Ok(_) => {
-                        last_delta = delta_checkpoint_at(started);
+                        last_delta = delta_checkpoint_at(started, state.tuning().kodisync_publish_delay_secs);
                         let _ = MapDb::set_meta(&cfg.map_db_path, "last_delta", &last_delta);
                         WidgetScope::Full
                     }
@@ -1584,10 +1588,22 @@ mod tests {
         let started = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:10Z")
             .unwrap()
             .with_timezone(&Utc);
-        let saved = chrono::DateTime::parse_from_rfc3339(&delta_checkpoint_at(started)).unwrap();
+        let saved = chrono::DateTime::parse_from_rfc3339(&delta_checkpoint_at(started, 5)).unwrap();
         assert_eq!(
             saved.timestamp(),
-            (started - chrono::Duration::seconds(KODISYNC_PUBLISH_DELAY_SECS)).timestamp()
+            (started - chrono::Duration::seconds(5)).timestamp()
+        );
+    }
+
+    #[test]
+    fn extreme_publish_delay_does_not_panic_in_checkpoint() {
+        let started = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:10Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(delta_checkpoint_at(started, i64::MAX), started.to_rfc3339());
+        assert_eq!(
+            delta_checkpoint_at(started, -1),
+            started.to_rfc3339()
         );
     }
 

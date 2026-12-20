@@ -1,0 +1,19 @@
+[
+ "ItemsAdded[]:array",
+ "ItemsAdded[]:str",
+ "ItemsRemoved[]:array",
+ "ItemsRemoved[]:str",
+ "ItemsUpdated[]:array",
+ "ItemsUpdated[]:str",
+ "UserDataChanged[].IsFavorite:bool",
+ "UserDataChanged[].ItemId:str",
+ "UserDataChanged[].Key:str",
+ "UserDataChanged[].LastPlayedDate:str",
+ "UserDataChanged[].PlayCount:int",
+ "UserDataChanged[].PlaybackPositionTicks:int",
+ "UserDataChanged[].Played:bool",
+ "UserDataChanged[].PlayedPercentage:float",
+ "UserDataChanged[].PlayedPercentage:int",
+ "UserDataChanged[].UnplayedItemCount:int",
+ "UserDataChanged[]:array"
+]

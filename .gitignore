@@ -34,6 +34,9 @@ docs/internal/
 __pycache__/
 *.pyc
 
+# E2E failure-log captures (uploaded by CI, never committed)
+e2e-artifacts/
+
 plugin.video.jellykodi-*.zip
 plugin.video.jellykodi/bin/
 /target/
