@@ -111,8 +111,9 @@ box-wide lock at `/storage/backup/.jellykodi-e2e-lock` serializes deploy,
 smoke and rollback across CI and local runs (`E2E_HOLD_LOCK_FOR_SMOKE=1` keeps
 it held through smoke; smoke releases it on success, rollback takes it over on
 failure). Remove it only after confirming that no deploy, smoke or rollback is
-active (a rollback can take over a killed run's lock). The box job also
-serializes on the `e2e-box` concurrency group.
+active (a rollback can take over a killed run's lock), and suspend new CI and
+local box operations until removal is complete. The box job also serializes on
+the `e2e-box` concurrency group.
 
 1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
    then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so

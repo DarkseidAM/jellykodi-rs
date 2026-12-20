@@ -88,32 +88,47 @@ LOCK_OWNER="$DEPLOY_ID:$DEPLOY_TOKEN"
 BOX_LOCK_OWNED=0
 
 acquire_box_lock() {
-  local got
+  local attempt got
   # The lock lives under BACKUP_DIR; create the parent first so a missing
   # directory is not mistaken for a held lock.
   ssh_box "mkdir -p '$BACKUP_DIR'" || die "could not create $BACKUP_DIR on the box"
-  got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
-      if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
-        echo acquired
+  for attempt in 1 2; do
+    got=$(ssh_box "if mkdir '$BOX_LOCK_DIR' 2>/dev/null; then
+        if printf '%s\n' '$LOCK_OWNER' > '$BOX_LOCK_DIR/owner'; then
+          echo acquired
+        else
+          rm -rf '$BOX_LOCK_DIR'
+          echo owner-write-failed
+        fi
       else
-        rm -rf '$BOX_LOCK_DIR'
-        echo owner-write-failed
-      fi
-    else
-      echo \"held: \$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || echo unknown)\"
-    fi") || die "could not acquire the box-wide deploy lock"
-  case "$got" in
-    acquired)
-      BOX_LOCK_OWNED=1
-      log "box lock acquired ($BOX_LOCK_DIR)"
-      ;;
-    owner-write-failed)
-      die "could not record the box lock owner — lock not acquired"
-      ;;
-    *)
-      die "another deployment holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
-      ;;
-  esac
+        owner=\$(cat '$BOX_LOCK_DIR/owner' 2>/dev/null || true)
+        if [ -z \"\$owner\" ]; then
+          echo no-owner
+        else
+          echo \"held: \$owner\"
+        fi
+      fi") || die "could not acquire the box-wide deploy lock"
+    case "$got" in
+      acquired)
+        BOX_LOCK_OWNED=1
+        log "box lock acquired ($BOX_LOCK_DIR)"
+        return 0
+        ;;
+      no-owner)
+        # A lock directory without an owner is an interrupted acquisition that
+        # never published ownership; reclaim it rather than blocking forever.
+        log "removing an abandoned box lock (no owner recorded)"
+        ssh_box "rm -rf '$BOX_LOCK_DIR'" || die "could not remove the abandoned box lock"
+        ;;
+      owner-write-failed)
+        die "could not record the box lock owner — lock not acquired"
+        ;;
+      *)
+        die "another deployment holds the box lock ($got) — retry later, or remove $BOX_LOCK_DIR if it is stale"
+        ;;
+    esac
+  done
+  die "could not acquire the box lock after clearing an abandoned lock"
 }
 
 release_box_lock() {

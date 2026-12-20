@@ -214,7 +214,8 @@ nonempty `E2E_DEPLOY_ID` and `E2E_DEPLOY_TOKEN` **and** export
 stay inside its own process), or use `scripts/e2e.sh box`, which exports all
 three. If a run is killed and leaves the lock behind, remove that directory
 only after confirming that no deploy, smoke or rollback is still active (a
-rollback can take over a killed run's lock).
+rollback can take over a killed run's lock), and suspend new CI and local box
+operations until removal is complete.
 
 ## Shim fixes that landed with the harness
 
