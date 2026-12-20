@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import os
 import pathlib
@@ -58,13 +59,53 @@ SSH_OPTS = [
 ]
 REMOTE_TEMP_PARENT = "/tmp"
 REMOTE_TEMP_RE = re.compile(r"^/tmp/jellykodi-e2e-[A-Za-z0-9]+$")
+SERVICE_TEMP = "/tmp/run"
 LIVE_ADDON_BIN = "/storage/.kodi/addons/plugin.video.jellykodi/bin/jellykodi-rs"
 LIVE_MAP_DB = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db"
 LIVE_DB_GLOB = "/storage/.kodi/userdata/Database/MyVideos*.db"
 SANDBOX_UID = 65534  # nobody/nogroup on CoreELEC
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ADDON_SHA_RE = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 ACTIVE_UNIT_STATES = ("active", "activating", "deactivating", "reloading")
 REQUIRED_SNAPSHOT_FIELDS = ("kodi_active", "kodi_pid", "addon_sha")
+_HELPER_UNITS = itertools.count(1)
+BRIDGE_PY = """import socket, sys, threading
+listen = int(sys.argv[1]); target = sys.argv[2]
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", listen))
+srv.listen(32)
+def pump(a, b):
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    try:
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+def handle(client):
+    try:
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix.settimeout(10)
+        unix.connect(target)
+        t = threading.Thread(target=pump, args=(client, unix), daemon=True)
+        t.start()
+        pump(unix, client)
+        t.join()
+        unix.close()
+    except OSError:
+        pass
+    finally:
+        client.close()
+while True:
+    client, _ = srv.accept()
+    threading.Thread(target=handle, args=(client,), daemon=True).start()
+"""
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -168,10 +209,13 @@ def remote_snapshot_command() -> str:
         "printf 'kodi_pid=%s\\n' \"$(systemctl show -p MainPID --value kodi 2>/dev/null || true)\"; "
         f"f='{LIVE_ADDON_BIN}'; "
         "if [ -f \"$f\" ]; then "
-        "  h=$(command -v sha256sum >/dev/null 2>&1 && sha256sum \"$f\" | awk '{print $1}'); "
-        "  [ -n \"$h\" ] || h=$(command -v md5sum >/dev/null 2>&1 && md5sum \"$f\" | awk '{print $1}'); "
-        "  [ -n \"$h\" ] || h=\"$(stat -c %s:%Y \"$f\" 2>/dev/null || echo '?')\"; "
-        "  printf 'addon_sha=%s\\n' \"$h\"; "
+        "  if command -v sha256sum >/dev/null 2>&1; then "
+        "    printf 'addon_sha=%s\\n' \"$(sha256sum \"$f\" | awk '{print $1}')\"; "
+        "  elif command -v md5sum >/dev/null 2>&1; then "
+        "    printf 'addon_sha=%s\\n' \"$(md5sum \"$f\" | awk '{print $1}')\"; "
+        "  else "
+        "    printf 'addon_sha=\\n'; "
+        "  fi; "
         "fi; "
         f"for f in {LIVE_DB_GLOB} '{LIVE_MAP_DB}'; do "
         "  [ -e \"$f\" ] || continue; "
@@ -200,6 +244,10 @@ def validate_snapshot(snap: dict) -> dict:
                if not str(snap.get(field, "")).strip()]
     if missing:
         raise RuntimeError(f"incomplete live snapshot: missing {missing}")
+    if not ADDON_SHA_RE.fullmatch(str(snap.get("addon_sha", ""))):
+        raise RuntimeError(
+            f"invalid live addon checksum: {snap.get('addon_sha')!r}"
+        )
     if not snap.get("live_files"):
         raise RuntimeError("incomplete live snapshot: no live DB stat lines")
     return snap
@@ -210,32 +258,61 @@ def snapshot_live(box: "RemoteBox") -> dict:
     return validate_snapshot(parse_snapshot(raw))
 
 
-def systemd_run_command(unit: str, remote_temp: str) -> str:
+def systemd_run_command(unit: str, remote_temp: str, proxy_port: int) -> str:
     validate_remote_temp(remote_temp)
     props = [
         f"User={SANDBOX_UID}",
         f"Group={SANDBOX_UID}",
-        f"WorkingDirectory={remote_temp}",
+        f"WorkingDirectory={SERVICE_TEMP}",
         "NoNewPrivileges=yes",
         "ProtectSystem=strict",
         "ProtectHome=yes",
+        "PrivateTmp=yes",
         "PrivateDevices=yes",
         "ProtectKernelTunables=yes",
         "ProtectKernelModules=yes",
         "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
-        "ReadWritePaths=/tmp",
+        f"BindPaths={remote_temp}:{SERVICE_TEMP}",
         "RuntimeMaxSec=300",
         "TimeoutStopSec=10",
         f"ExecStopPost=+/bin/rm -rf {remote_temp}",
     ]
-    args = ["systemd-run", f"--unit={unit}", "--collect"]
+    args = ["systemd-run", f"--unit={unit}", "--collect", "--quiet"]
     args.extend(f"--property={prop}" for prop in props)
     args.extend(["--setenv=NO_COLOR=1", "--setenv=RUST_LOG=info"])
-    args.extend([
-        "/bin/sh", "-c",
-        "exec ./bin/jellykodi-rs --config config.json >> daemon.log 2>&1",
-    ])
+    inner = (
+        f"python3 -c {shlex.quote(BRIDGE_PY)} {proxy_port} "
+        f"{SERVICE_TEMP}/jellykodi.sock >/dev/null 2>&1 &\n"
+        "exec ./bin/jellykodi-rs --config config.json >> daemon.log 2>&1"
+    )
+    args.extend(["/bin/sh", "-c", inner])
+    return " ".join(shlex.quote(arg) for arg in args)
+
+
+def _validate_relpath(relpath: str) -> str:
+    if (not relpath or relpath.startswith("/") or ".." in relpath.split("/")
+            or not re.fullmatch(r"[A-Za-z0-9._/-]+", relpath)):
+        raise RuntimeError(f"refusing unsafe artifact path: {relpath!r}")
+    return relpath
+
+
+def sandbox_read_command(host_temp: str, unit: str, relpath: str) -> str:
+    """systemd-run command that reads an artifact inside the run's sandbox."""
+    validate_remote_temp(host_temp)
+    _validate_relpath(relpath)
+    helper = f"{unit}-r{next(_HELPER_UNITS)}"
+    props = [
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "InaccessiblePaths=/storage/.kodi /storage/backup",
+        f"BindPaths={host_temp}:{SERVICE_TEMP}",
+        "RuntimeMaxSec=30",
+    ]
+    args = ["systemd-run", f"--unit={helper}", "--collect", "--quiet",
+            "--wait", "--pipe"]
+    args.extend(f"--property={prop}" for prop in props)
+    args.extend(["/bin/cat", f"{SERVICE_TEMP}/{relpath}"])
     return " ".join(shlex.quote(arg) for arg in args)
 
 
@@ -257,6 +334,19 @@ class RemoteBox:
             )
         return proc.stdout.strip()
 
+    def run_bytes(self, command: str, timeout: float = 60.0,
+                  check: bool = True) -> bytes:
+        proc = subprocess.run(
+            ["ssh", *SSH_OPTS, self.target, command],
+            capture_output=True, timeout=timeout,
+        )
+        if check and proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip()
+            raise RuntimeError(
+                f"ssh command failed ({proc.returncode}): {err}"
+            )
+        return proc.stdout
+
     def scp_to(self, local: pathlib.Path, remote: str, timeout: float = 120.0) -> None:
         proc = subprocess.run(
             ["scp", *SSH_OPTS, str(local), f"{self.target}:{remote}"],
@@ -273,15 +363,15 @@ class RemoteBox:
         if proc.returncode != 0:
             raise RuntimeError(f"scp failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
-    def spawn_tunnel(self, local_sock: pathlib.Path, remote_sock: str,
-                     remote_port: int, local_port: int) -> subprocess.Popen:
+    def spawn_tunnel(self, local_sock: pathlib.Path, remote_port: int,
+                     local_port: int, proxy_port: int) -> subprocess.Popen:
         proc = subprocess.Popen(
             [
                 "ssh", *SSH_OPTS, "-N",
                 "-o", "ExitOnForwardFailure=yes",
                 "-o", "StreamLocalBindUnlink=yes",
                 "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}",
-                "-L", f"{local_sock}:{remote_sock}",
+                "-L", f"{local_sock}:127.0.0.1:{proxy_port}",
                 self.target,
             ],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -434,9 +524,12 @@ def main() -> int:
             raise RuntimeError(f"fake Jellyfin is not loopback: {fake.base_url}")
 
         remote_port = find_remote_free_port(box)
+        proxy_port = find_remote_free_port(box)
+        while proxy_port == remote_port:
+            proxy_port = find_remote_free_port(box)
         remote_server_url = f"http://127.0.0.1:{remote_port}"
-        config = build_config(remote_temp, remote_server_url)
-        assert_isolated_config(config, remote_temp)
+        config = build_config(SERVICE_TEMP, remote_server_url)
+        assert_isolated_config(config, SERVICE_TEMP)
 
         box.run(
             f"mkdir -p {shlex.quote(remote_temp + '/Database')} "
@@ -459,7 +552,7 @@ def main() -> int:
 
         local_sock = local_home.profile / "jellykodi.sock"
         tunnel = box.spawn_tunnel(
-            local_sock, f"{remote_temp}/jellykodi.sock", remote_port, local_port
+            local_sock, remote_port, local_port, proxy_port
         )
         deadline = time.monotonic() + 15
         while not local_sock.exists():
@@ -471,7 +564,7 @@ def main() -> int:
                 raise RuntimeError("ssh local socket forward did not appear")
             time.sleep(0.05)
 
-        box.run(systemd_run_command(unit, remote_temp), timeout=30)
+        box.run(systemd_run_command(unit, remote_temp, proxy_port), timeout=30)
         check("box.daemon_launched", True, f"systemd unit {unit}")
 
         status = wait_for_ipc_status(
@@ -491,11 +584,14 @@ def main() -> int:
               f"widget_gen={status.get('widget_gen')!r}")
 
         remote_db = local_root / "remote-MyVideos150.db"
-        box.scp_from(f"{remote_temp}/Database/MyVideos150.db", remote_db)
-        wal = f"{remote_temp}/Database/MyVideos150.db-wal"
-        if box.run(f"test -e {shlex.quote(wal)} && echo yes || echo no",
+        remote_db.write_bytes(box.run_bytes(sandbox_read_command(
+            remote_temp, unit, "Database/MyVideos150.db")))
+        wal_rel = "Database/MyVideos150.db-wal"
+        if box.run(f"test -e {shlex.quote(remote_temp + '/' + wal_rel)} && echo yes || echo no",
                    check=False) == "yes":
-            box.scp_from(wal, local_root / "remote-MyVideos150.db-wal")
+            (local_root / "remote-MyVideos150.db-wal").write_bytes(
+                box.run_bytes(sandbox_read_command(remote_temp, unit, wal_rel))
+            )
         movies = scalar(remote_db, "SELECT COUNT(*) FROM movie") or 0
         sample_movie = scalar(remote_db,
                               "SELECT COUNT(*) FROM movie WHERE c00=?",
@@ -535,7 +631,9 @@ def main() -> int:
         check("shim.play_resolved", play_ok,
               f"succeeded={resolved.get('succeeded')!r} path={resolved_path!r}")
 
-        daemon_log = box.run(f"cat {shlex.quote(remote_temp + '/daemon.log')}")
+        daemon_log = box.run_bytes(
+            sandbox_read_command(remote_temp, unit, "daemon.log")
+        ).decode("utf-8", "replace")
         bad_lines = error_lines(daemon_log)
         check("daemon.no_error_lines", not bad_lines,
               f"{len(bad_lines)} ERROR line(s)" if bad_lines else "no ERROR lines")

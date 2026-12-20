@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (83 tests)
+  tests/                 # Tier 0 host suite (84 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -112,15 +112,19 @@ on the CoreELEC box. It SSHes in, creates a fresh `/tmp/jellykodi-e2e-*` dir
 (`mktemp -d`), copies the binary plus a generated temp `config.json` + empty
 `MyVideos150.db`, and starts the binary as a sandboxed transient systemd unit
 as uid/gid 65534 (`nobody`) with `ProtectSystem=strict`, `ProtectHome=yes`,
-`NoNewPrivileges=yes`, `InaccessiblePaths=/storage/.kodi /storage/backup`,
-`ReadWritePaths=/tmp`, `RuntimeMaxSec=300`, and
-`ExecStopPost=+/bin/rm -rf <temp>`. Every daemon path lives inside that temp
-dir (socket, `kodi_db_dir`, `staging_dir`, map DB, log). Fake Jellyfin runs on
-the runner and is exposed to the box via an SSH reverse tunnel bound to box
-loopback; the real shim runs on the runner against `e2e.harness.kodi_stubs`
-(fake `xbmc*` APIs) over an SSH-forwarded Unix socket. No live Kodi/profile/DB/
-socket/addon path is readable or writable, no `systemctl` Kodi stop/start, no
-`killall`, no `KODI_RPC_*` credentials, and no TV playback.
+`NoNewPrivileges=yes`, `PrivateTmp=yes`, `InaccessiblePaths=/storage/.kodi
+/storage/backup`, `BindPaths=<host-temp>:/tmp/run`,
+`RuntimeMaxSec=300`, and `ExecStopPost=+/bin/rm -rf <host-temp>`. The private
+`/tmp` plus per-run bind means concurrent runs cannot see or alter each other's
+fixtures. Every daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`,
+`staging_dir`, map DB, log). Fake Jellyfin runs on the runner and is exposed to
+the box via an SSH reverse tunnel bound to box loopback; the real shim runs on
+the runner against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over an
+SSH-forwarded local socket that reaches an in-sandbox TCP→Unix bridge. Artifact
+reads (temp DB/WAL/log) also run inside the same sandbox via
+`systemd-run --pipe`, so candidate-created symlinks cannot reach live paths. No
+live Kodi/profile/DB/socket/addon path is readable or writable, no `systemctl`
+Kodi stop/start, no `killall`, no `KODI_RPC_*` credentials, and no TV playback.
 
 Assertions: `STATUS` online, full sync completes into the temp DB (fabricated
 movie/series/season/episode/set fixture rows verified after fetching the temp DB
@@ -136,7 +140,7 @@ The job serializes on the `e2e-box` concurrency group; tag runs execute it
 automatically as the final qualification stage (after every other tier passes),
 and manual `run_box` dispatch is `main` only. The old live-deploy
 `deploy.sh`/`rollback.sh`/`smoke.py` flow is retired; manual release deployment
-to the box remains an explicit operator action (see `../AGENTS.md`). No GitHub
+to the box remains an explicit operator action outside CI. No GitHub
 `environment:` is referenced by the box job (the previous auto-created
 `e2e-box` environment should be deleted in repo Settings → Environments).
 

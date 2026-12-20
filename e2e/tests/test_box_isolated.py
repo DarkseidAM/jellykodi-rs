@@ -58,49 +58,65 @@ def test_unit_name_for_temp_and_sandbox_command():
     remote_temp = "/tmp/jellykodi-e2e-AbC123"
     unit = isolated.unit_name_for_temp(remote_temp)
     assert unit == "jellykodi-e2e-AbC123"
-    cmd = isolated.systemd_run_command(unit, remote_temp)
+    cmd = isolated.systemd_run_command(unit, remote_temp, 45678)
     assert "--unit=jellykodi-e2e-AbC123" in cmd
     assert "--collect" in cmd
+    assert "--quiet" in cmd
     assert "User=65534" in cmd and "Group=65534" in cmd
     assert "NoNewPrivileges=yes" in cmd
     assert "ProtectSystem=strict" in cmd
     assert "ProtectHome=yes" in cmd
+    assert "PrivateTmp=yes" in cmd
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
-    assert "ReadWritePaths=/tmp" in cmd
+    assert f"BindPaths={remote_temp}:/tmp/run" in cmd
+    assert "ReadWritePaths=/tmp" not in cmd
     assert "RuntimeMaxSec=300" in cmd
     assert f"ExecStopPost=+/bin/rm -rf {remote_temp}" in cmd
     assert "--setenv=NO_COLOR=1" in cmd
+    assert "python3 -c" in cmd and "45678" in cmd
     assert "jellykodi-rs --config config.json" in cmd
 
 
-def test_build_config_keeps_every_path_inside_remote_temp():
+def test_sandbox_read_command_confines_reads_and_validates_paths():
     remote_temp = "/tmp/jellykodi-e2e-AbC123"
-    cfg = isolated.build_config(remote_temp, "http://127.0.0.1:4567/")
+    cmd = isolated.sandbox_read_command(remote_temp, "jellykodi-e2e-AbC123", "daemon.log")
+    assert "--wait" in cmd and "--pipe" in cmd and "--quiet" in cmd
+    assert "PrivateTmp=yes" in cmd
+    assert f"BindPaths={remote_temp}:/tmp/run" in cmd
+    assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
+    assert "/bin/cat /tmp/run/daemon.log" in cmd
+    for bad in ("/etc/passwd", "../daemon.log", "Database/../x", "a b", ""):
+        with pytest.raises(RuntimeError):
+            isolated.sandbox_read_command(remote_temp, "unit", bad)
+
+
+def test_build_config_keeps_every_path_inside_service_temp():
+    cfg = isolated.build_config(isolated.SERVICE_TEMP, "http://127.0.0.1:4567/")
     assert cfg["server_url"] == "http://127.0.0.1:4567"
     for field in ("socket_path", "kodi_db_dir", "staging_dir", "map_db_path"):
-        assert cfg[field].startswith(remote_temp + "/"), (field, cfg[field])
-    isolated.assert_isolated_config(cfg, remote_temp)
+        assert cfg[field].startswith(isolated.SERVICE_TEMP + "/"), (field, cfg[field])
+    isolated.assert_isolated_config(cfg, isolated.SERVICE_TEMP)
 
 
 def test_assert_isolated_config_rejects_live_paths_and_real_server():
-    remote_temp = "/tmp/jellykodi-e2e-AbC123"
-    cfg = isolated.build_config(remote_temp, "http://127.0.0.1:4567")
+    service_temp = isolated.SERVICE_TEMP
+    cfg = isolated.build_config(service_temp, "http://127.0.0.1:4567")
 
     escaped = dict(cfg, map_db_path="/storage/.kodi/userdata/plugin/jellykodi_map.db")
     with pytest.raises(RuntimeError):
-        isolated.assert_isolated_config(escaped, remote_temp)
+        isolated.assert_isolated_config(escaped, service_temp)
 
     live_addon = dict(cfg, staging_dir="/storage/.kodi/addons/plugin.video.jellykodi/temp")
     with pytest.raises(RuntimeError):
-        isolated.assert_isolated_config(live_addon, remote_temp)
+        isolated.assert_isolated_config(live_addon, service_temp)
 
     real_server = dict(cfg, server_url="https://jellyfin.darkseid.in")
     with pytest.raises(RuntimeError):
-        isolated.assert_isolated_config(real_server, remote_temp)
+        isolated.assert_isolated_config(real_server, service_temp)
 
     external = dict(cfg, socket_path="/tmp/jellykodi.sock")
     with pytest.raises(RuntimeError):
-        isolated.assert_isolated_config(external, remote_temp)
+        isolated.assert_isolated_config(external, service_temp)
 
 
 def test_expected_stream_url():
@@ -124,17 +140,18 @@ def test_error_lines_ignores_ansi_colour_codes():
 
 
 def test_parse_snapshot_reads_live_state_fields():
+    good_sha = "a" * 64
     text = "\n".join([
         "kodi_active=active",
         "kodi_pid=1234",
-        "addon_sha=deadbeef",
+        f"addon_sha={good_sha}",
         "live_file=/storage/.kodi/userdata/Database/MyVideos150.db:1700000000:4096",
         "live_file=/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db:1700000001:1024",
     ])
     snap = isolated.parse_snapshot(text)
     assert snap["kodi_active"] == "active"
     assert snap["kodi_pid"] == "1234"
-    assert snap["addon_sha"] == "deadbeef"
+    assert snap["addon_sha"] == good_sha
     assert snap["live_files"] == [
         "/storage/.kodi/userdata/Database/MyVideos150.db:1700000000:4096",
         "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db:1700000001:1024",
@@ -146,6 +163,9 @@ def test_parse_snapshot_reads_live_state_fields():
         incomplete.pop(missing)
         with pytest.raises(RuntimeError):
             isolated.validate_snapshot(incomplete)
+    for bad_sha in ("", "?", "deadbeef", "12345:67890", "z" * 64):
+        with pytest.raises(RuntimeError):
+            isolated.validate_snapshot(dict(snap, addon_sha=bad_sha))
     with pytest.raises(RuntimeError):
         isolated.validate_snapshot(dict(snap, live_files=[]))
     with pytest.raises(RuntimeError):
