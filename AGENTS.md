@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (78 tests)
+  tests/                 # Tier 0 host suite (81 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -61,9 +61,9 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | `box` | ❌ skipped | ✅ blocking | Isolated temp-process check on the CoreELEC box (`fake Jellyfin` via SSH reverse tunnel + `xbmc*` fake Kodi APIs; never touches the live addon, profile, DBs, socket, Kodi service, or TV). Final qualification stage: runs only after every other tier passes. Also on manual dispatch with `run_box` from `main` only. |
 | `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
 
-Policy invariants: only `live-parity` sets `timeout-minutes` (10) — it is
-read-only and bounded. No tag-triggered job sets
-`continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
+Policy invariants: `live-parity` sets `timeout-minutes` (10) and `box` sets
+`timeout-minutes` (20) — both are read-only and bounded. No tag-triggered job
+sets `continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
 tags, `release.yml` packaging and publishing wait on the `e2e` workflow's
 `gate` job; pushes to `main` (and PRs) build `-dev` packages ungated
 (`test-and-build` whitelists a `skipped` e2e result) while the e2e suite runs
@@ -108,24 +108,29 @@ their values.
 ## Box-tier procedure (isolated remote daemon)
 
 `e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
-on the CoreELEC box. It SSHes in, creates a fresh
-`/storage/.kodi/temp/jellykodi-e2e-*` dir (`mktemp -d`), copies the binary plus
-a generated temp `config.json` + empty `MyVideos150.db`, and starts the binary
-as a separate process with every daemon path inside that temp dir (socket,
-`kodi_db_dir`, `staging_dir`, map DB, log). Fake Jellyfin runs on the runner and
-is exposed to the box via an SSH reverse tunnel bound to box loopback; the real
-shim runs on the runner against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs)
-over an SSH-forwarded Unix socket. No live Kodi/profile/DB/socket/addon path is
-read or written, no `systemctl` stop/start, no `killall`, no `KODI_RPC_*`
-credentials, and no TV playback.
+on the CoreELEC box. It SSHes in, creates a fresh `/tmp/jellykodi-e2e-*` dir
+(`mktemp -d`), copies the binary plus a generated temp `config.json` + empty
+`MyVideos150.db`, and starts the binary as a sandboxed transient systemd unit
+as uid/gid 65534 (`nobody`) with `ProtectSystem=strict`, `ProtectHome=yes`,
+`NoNewPrivileges=yes`, `InaccessiblePaths=/storage/.kodi /storage/backup`,
+`ReadWritePaths=/tmp`, `RuntimeMaxSec=300`, and
+`ExecStopPost=+/bin/rm -rf <temp>`. Every daemon path lives inside that temp
+dir (socket, `kodi_db_dir`, `staging_dir`, map DB, log). Fake Jellyfin runs on
+the runner and is exposed to the box via an SSH reverse tunnel bound to box
+loopback; the real shim runs on the runner against `e2e.harness.kodi_stubs`
+(fake `xbmc*` APIs) over an SSH-forwarded Unix socket. No live Kodi/profile/DB/
+socket/addon path is readable or writable, no `systemctl` Kodi stop/start, no
+`killall`, no `KODI_RPC_*` credentials, and no TV playback.
 
 Assertions: `STATUS` online, full sync completes into the temp DB (fabricated
-fixture movies verified after fetching the temp DB back), shim widget render and
-`PLAY` resolution succeed, daemon log has no `ERROR` lines, cleanup kills only
-the recorded temp PID and removes only the temp dir, and a read-only snapshot
-proves live Kodi service PID/state + live addon binary checksum did not change
-(live DB stat changes are reported as possible user/Kodi activity, not failure).
-A failed run needs no rollback because the live installation was never changed.
+movie/series/season/episode/set fixture rows verified after fetching the temp DB
+back), shim widget render and `PLAY` resolution (including the exact resolved
+stream URL) succeed, daemon log read is checked and has no `ERROR` lines (ANSI
+stripped), cleanup stops only the recorded transient unit and removes only the
+temp dir, and validated read-only snapshots prove live Kodi service PID/state +
+live addon binary checksum did not change (live DB stat changes are reported as
+possible user/Kodi activity, not failure). A failed run needs no rollback because
+the live installation was never changed.
 
 The job serializes on the `e2e-box` concurrency group; tag runs execute it
 automatically as the final qualification stage (after every other tier passes),

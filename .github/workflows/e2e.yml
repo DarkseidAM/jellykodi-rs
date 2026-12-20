@@ -136,6 +136,7 @@ jobs:
     if: ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (inputs.run_box && github.ref == 'refs/heads/main')) && needs.rust.result == 'success' && needs.python.result == 'success' && needs.host.result == 'success' && needs.parity-offline.result == 'success' && needs.kodi-container.outputs.outcome == 'success' && (needs.live-parity.result == 'success' || (inputs.run_box && !inputs.run_live_parity && needs.live-parity.result == 'skipped')) }}
     needs: [rust, python, host, parity-offline, kodi-container, live-parity]
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     # Serialize isolated runs on the same box (no live-state mutation).
     concurrency:
       group: e2e-box

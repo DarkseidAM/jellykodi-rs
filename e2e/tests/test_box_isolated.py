@@ -39,22 +39,42 @@ def test_elf_is_aarch64_checks_class_and_machine(tmp_path):
 
 
 def test_validate_remote_temp_only_accepts_mktemp_paths():
-    valid = "/storage/.kodi/temp/jellykodi-e2e-AbC123"
+    valid = "/tmp/jellykodi-e2e-AbC123"
     assert isolated.validate_remote_temp(valid) == valid
     for bad in (
         "",
         "/storage/.kodi/addons/plugin.video.jellykodi",
-        "/storage/.kodi/temp/jellykodi-e2e-../escape",
-        "/storage/.kodi/temp/jellykodi-e2e-abc\n",
-        "/storage/.kodi/temp/somethingelse",
-        "/storage/backup/jellykodi-e2e-abc",
+        "/storage/.kodi/temp/jellykodi-e2e-AbC123",
+        "/tmp/jellykodi-e2e-../escape",
+        "/tmp/jellykodi-e2e-abc\n",
+        "/tmp/somethingelse",
+        "/storage/jellykodi-e2e-abc",
     ):
         with pytest.raises(RuntimeError):
             isolated.validate_remote_temp(bad)
 
 
+def test_unit_name_for_temp_and_sandbox_command():
+    remote_temp = "/tmp/jellykodi-e2e-AbC123"
+    unit = isolated.unit_name_for_temp(remote_temp)
+    assert unit == "jellykodi-e2e-AbC123"
+    cmd = isolated.systemd_run_command(unit, remote_temp)
+    assert "--unit=jellykodi-e2e-AbC123" in cmd
+    assert "--collect" in cmd
+    assert "User=65534" in cmd and "Group=65534" in cmd
+    assert "NoNewPrivileges=yes" in cmd
+    assert "ProtectSystem=strict" in cmd
+    assert "ProtectHome=yes" in cmd
+    assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
+    assert "ReadWritePaths=/tmp" in cmd
+    assert "RuntimeMaxSec=300" in cmd
+    assert f"ExecStopPost=+/bin/rm -rf {remote_temp}" in cmd
+    assert "--setenv=NO_COLOR=1" in cmd
+    assert "jellykodi-rs --config config.json" in cmd
+
+
 def test_build_config_keeps_every_path_inside_remote_temp():
-    remote_temp = "/storage/.kodi/temp/jellykodi-e2e-AbC123"
+    remote_temp = "/tmp/jellykodi-e2e-AbC123"
     cfg = isolated.build_config(remote_temp, "http://127.0.0.1:4567/")
     assert cfg["server_url"] == "http://127.0.0.1:4567"
     for field in ("socket_path", "kodi_db_dir", "staging_dir", "map_db_path"):
@@ -63,7 +83,7 @@ def test_build_config_keeps_every_path_inside_remote_temp():
 
 
 def test_assert_isolated_config_rejects_live_paths_and_real_server():
-    remote_temp = "/storage/.kodi/temp/jellykodi-e2e-AbC123"
+    remote_temp = "/tmp/jellykodi-e2e-AbC123"
     cfg = isolated.build_config(remote_temp, "http://127.0.0.1:4567")
 
     escaped = dict(cfg, map_db_path="/storage/.kodi/userdata/plugin/jellykodi_map.db")
@@ -83,6 +103,26 @@ def test_assert_isolated_config_rejects_live_paths_and_real_server():
         isolated.assert_isolated_config(external, remote_temp)
 
 
+def test_expected_stream_url():
+    assert isolated.expected_stream_url("http://127.0.0.1:4567/", "jf-movie-1080") == (
+        "http://127.0.0.1:4567/Videos/jf-movie-1080/stream"
+    )
+
+
+def test_error_lines_ignores_ansi_colour_codes():
+    log = "\n".join([
+        "2026-12-20T12:00:00Z  INFO jellykodi_rs: started",
+        "2026-12-20T12:00:01Z  WARN jellykodi_rs: retrying",
+        "2026-12-20T12:00:02Z \x1b[31mERROR\x1b[0m jellykodi_rs: sync failed",
+        "2026-12-20T12:00:03Z  ERROR jellykodi_rs: another failure",
+    ])
+    bad = isolated.error_lines(log)
+    assert len(bad) == 2
+    assert "sync failed" in bad[0]
+    assert "another failure" in bad[1]
+    assert isolated.error_lines("2026 INFO all good") == []
+
+
 def test_parse_snapshot_reads_live_state_fields():
     text = "\n".join([
         "kodi_active=active",
@@ -99,6 +139,17 @@ def test_parse_snapshot_reads_live_state_fields():
         "/storage/.kodi/userdata/Database/MyVideos150.db:1700000000:4096",
         "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db:1700000001:1024",
     ]
+    assert isolated.validate_snapshot(snap) is snap
+
+    for missing in ("kodi_active", "kodi_pid", "addon_sha"):
+        incomplete = dict(snap)
+        incomplete.pop(missing)
+        with pytest.raises(RuntimeError):
+            isolated.validate_snapshot(incomplete)
+    with pytest.raises(RuntimeError):
+        isolated.validate_snapshot(dict(snap, live_files=[]))
+    with pytest.raises(RuntimeError):
+        isolated.validate_snapshot(isolated.parse_snapshot(""))
 
 
 def test_find_remote_free_port_validates_python_output():
@@ -132,13 +183,13 @@ def test_remote_box_ssh_and_scp_commands(monkeypatch, tmp_path):
     assert calls[-1][0] == "ssh" and calls[-1][-2:] == ["root@100.127.197.112", "echo ok"]
 
     local = tmp_path / "file.bin"
-    box.scp_to(local, "/storage/.kodi/temp/jellykodi-e2e-abc/file")
+    box.scp_to(local, "/tmp/jellykodi-e2e-abc/file")
     assert calls[-1][0] == "scp"
-    assert calls[-1][-1] == "root@100.127.197.112:/storage/.kodi/temp/jellykodi-e2e-abc/file"
+    assert calls[-1][-1] == "root@100.127.197.112:/tmp/jellykodi-e2e-abc/file"
 
-    box.scp_from("/storage/.kodi/temp/jellykodi-e2e-abc/db", local)
+    box.scp_from("/tmp/jellykodi-e2e-abc/db", local)
     assert calls[-1][0] == "scp"
-    assert calls[-1][-2] == "root@100.127.197.112:/storage/.kodi/temp/jellykodi-e2e-abc/db"
+    assert calls[-1][-2] == "root@100.127.197.112:/tmp/jellykodi-e2e-abc/db"
 
 
 def test_remote_box_run_raises_on_ssh_failure(monkeypatch):
