@@ -57,11 +57,13 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; on failure, failing tests' `daemon.log` (plus any `*.log` shim/service log in the temp profile) is stashed into `e2e-artifacts/` and uploaded. |
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
 | `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
-| `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch. |
+| `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch. Bounded by a 10-minute job timeout. |
 | `box` | ❌ skipped | ✅ blocking | Deploy + smoke on the live CoreELEC box (`environment: e2e-box` = human approval gate; delete that line for unattended tag runs). Also on manual dispatch with `run_box`. |
 | `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
 
-Policy invariants: no job sets `timeout-minutes`; no tag-triggered job sets
+Policy invariants: only `live-parity` sets `timeout-minutes` (10) — it is
+read-only and bounded; the `box` job deliberately has none so its
+failure-only rollback step still runs after a failure. No tag-triggered job sets
 `continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
 tags, `release.yml` packaging and publishing wait on the `e2e` workflow's
 `gate` job; pushes to `main` (and PRs) build `-dev` packages ungated

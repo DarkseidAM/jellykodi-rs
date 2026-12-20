@@ -106,6 +106,7 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.run_live_parity || github.event_name == 'schedule' }}
     needs: [host]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       JF_URL: ${{ secrets.JF_URL }}
       JF_TOKEN: ${{ secrets.JF_TOKEN }}
