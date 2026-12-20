@@ -74,17 +74,18 @@ class Terminated(Exception):
 
 
 TERMINATED = False
+IN_CLEANUP = False
+
+
+def _on_sigterm(signum, _frame=None):
+    global TERMINATED
+    TERMINATED = True
+    if not IN_CLEANUP:
+        raise Terminated(f"received signal {signum}")
 
 
 def install_sigterm_handler() -> None:
-    def _handle(signum, _frame):
-        global TERMINATED
-        if TERMINATED:
-            return
-        TERMINATED = True
-        raise Terminated(f"received signal {signum}")
-
-    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -346,14 +347,24 @@ def close_fake_jellyfin(fake) -> None:
 def _stop_unit(box: RemoteBox, unit: str) -> tuple[bool, str]:
     if not unit:
         return True, "no unit"
+    # Both commands must succeed over SSH (the remote `|| true` keeps expected
+    # "unit absent" exits non-fatal); an SSH error raises and fails cleanup.
     box.run(
-        f"systemctl stop {shlex.quote(unit)} 2>/dev/null || true; "
-        f"systemctl reset-failed {shlex.quote(unit)} 2>/dev/null || true",
-        check=False, timeout=30,
+        f"systemctl stop {shlex.quote(unit)} >/dev/null 2>&1 || true; "
+        f"systemctl reset-failed {shlex.quote(unit)} >/dev/null 2>&1 || true",
+        check=True, timeout=30,
     )
-    state = box.run(f"systemctl is-active {shlex.quote(unit)} 2>/dev/null || true",
-                    check=False, timeout=30).strip()
-    return state not in ACTIVE_UNIT_STATES, state
+    state = box.run(
+        f"state=$(systemctl is-active {shlex.quote(unit)} 2>/dev/null || true); "
+        "printf '%s\\n' \"${state:-unknown}\"",
+        check=True, timeout=30,
+    ).strip()
+    if not state:
+        raise RuntimeError(f"empty systemd state reading for {unit}")
+    stopped = state in ("inactive", "failed", "unknown")
+    if not stopped and state not in ACTIVE_UNIT_STATES:
+        raise RuntimeError(f"unexpected systemd state for {unit}: {state!r}")
+    return stopped, state
 
 
 def main() -> int:
@@ -512,6 +523,8 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 - report and still clean up
         check("box.run", False, str(exc))
     finally:
+        global IN_CLEANUP
+        IN_CLEANUP = True
         # Stop only this run's systemd unit, then remove only its temp dir.
         if remote_temp:
             try:
@@ -574,6 +587,9 @@ def main() -> int:
                           "live MyVideos/map DB mtimes unchanged")
             except Exception as exc:  # noqa: BLE001
                 check("isolation.snapshot", False, str(exc))
+
+    if TERMINATED and not any(name == "signal.terminated" for name, _, _ in RESULTS):
+        check("signal.terminated", False, "terminated by SIGTERM")
 
     failed = [name for name, ok, _ in RESULTS if not ok]
     passed = len([name for name, ok, _ in RESULTS if ok])

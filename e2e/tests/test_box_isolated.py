@@ -192,6 +192,43 @@ def test_remote_box_ssh_and_scp_commands(monkeypatch, tmp_path):
     assert calls[-1][-2] == "root@100.127.197.112:/tmp/jellykodi-e2e-abc/db"
 
 
+def test_stop_unit_fails_closed_on_ssh_or_state_errors():
+    class _Box:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.calls = []
+
+        def run(self, command, **kwargs):
+            self.calls.append(command)
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+    assert isolated._stop_unit(_Box(["", "inactive"]), "unit") == (True, "inactive")
+    assert isolated._stop_unit(_Box(["", "active"]), "unit") == (False, "active")
+    with pytest.raises(RuntimeError):
+        isolated._stop_unit(_Box(["", ""]), "unit")
+    with pytest.raises(RuntimeError):
+        isolated._stop_unit(_Box(["", "weird"]), "unit")
+    with pytest.raises(RuntimeError):
+        isolated._stop_unit(_Box([RuntimeError("ssh down")]), "unit")
+    assert isolated._stop_unit(_Box([]), "") == (True, "no unit")
+
+
+def test_sigterm_handler_is_suppressed_only_during_cleanup(monkeypatch):
+    monkeypatch.setattr(isolated, "TERMINATED", False)
+    monkeypatch.setattr(isolated, "IN_CLEANUP", False)
+    with pytest.raises(isolated.Terminated):
+        isolated._on_sigterm(15)
+    assert isolated.TERMINATED is True
+
+    monkeypatch.setattr(isolated, "TERMINATED", False)
+    monkeypatch.setattr(isolated, "IN_CLEANUP", True)
+    isolated._on_sigterm(15)  # must not interrupt cleanup
+    assert isolated.TERMINATED is True
+
+
 def test_remote_box_run_raises_on_ssh_failure(monkeypatch):
     def fake_run(argv, **kwargs):
         return SimpleNamespace(returncode=255, stdout="", stderr="boom")
