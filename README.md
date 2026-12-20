@@ -58,7 +58,7 @@ a shape-parity check. See [`e2e/README.md`](e2e/README.md) for details
 scripts/e2e.sh tier0    # host black-box suite: real daemon + real addon Python vs the fake Jellyfin
 scripts/e2e.sh parity   # shape-only fake-vs-real Jellyfin parity (no values, no secrets)
 scripts/e2e.sh kodi     # real-Kodi-in-Docker JSON-RPC tier
-scripts/e2e.sh box      # live CoreELEC box deploy + smoke (backup/rollback safety net)
+scripts/e2e.sh box      # isolated temp-process CoreELEC box check (fake Kodi/Jellyfin; no live Kodi/TV)
 scripts/e2e.sh all      # tier0 + parity
 ```
 
@@ -71,9 +71,9 @@ the `test-util`-gated IPC integration tests), `cargo clippy --all-targets
 tests + clippy on x86_64 and aarch64, Python unit, host E2E on both
 architectures, offline parity, and the Kodi-container tier (non-blocking
 outside tags). Every `v*` tag runs literally everything — including live
-parity re-capture and the box deploy+smoke — all blocking; on those tag runs
-release packaging/publishing waits on the e2e workflow's `gate` job. Pushes
-to `main` build `-dev` packages ungated (the e2e suite runs in its own
+parity re-capture and the isolated CoreELEC box check — all blocking; on those
+tag runs release packaging/publishing waits on the e2e workflow's `gate` job.
+Pushes to `main` build `-dev` packages ungated (the e2e suite runs in its own
 workflow); publishing is tag-only.
 
 Develop: `rustup default 1.100.0`; `cargo build --release --target

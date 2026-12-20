@@ -18,8 +18,6 @@ on:
       BOX_SSH_KEY: { required: false }
       BOX_SSH_HOST: { required: false }
       BOX_SSH_HOST_KEY: { required: false }
-      KODI_RPC_USER: { required: false }
-      KODI_RPC_PASS: { required: false }
       JF_URL: { required: false }
       JF_TOKEN: { required: false }
       JF_USER_ID: { required: false }
@@ -131,27 +129,17 @@ jobs:
       - run: python3 -m pytest e2e/parity -q
 
   box:
-    # Final qualification stage: deploy only after every other tier passed, so
-    # a passing smoke commits the trial instead of leaving an unqualified
-    # candidate on the box. Manual dispatch is restricted to main; protection
-    # rules on e2e-box should require reviewer approval.
+    # Final qualification stage: an isolated temp-process check on the CoreELEC
+    # box (fake Jellyfin + fake Kodi APIs; never touches the live addon,
+    # profile, DBs, socket, Kodi service or TV). Manual dispatch is restricted
+    # to main; tags run it automatically after every other tier passes.
     if: ${{ always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (inputs.run_box && github.ref == 'refs/heads/main')) && needs.rust.result == 'success' && needs.python.result == 'success' && needs.host.result == 'success' && needs.parity-offline.result == 'success' && needs.kodi-container.outputs.outcome == 'success' && (needs.live-parity.result == 'success' || (inputs.run_box && !inputs.run_live_parity && needs.live-parity.result == 'skipped')) }}
     needs: [rust, python, host, parity-offline, kodi-container, live-parity]
     runs-on: ubuntu-24.04-arm
-    # Delete this line for fully unattended tag runs; deploy.sh + rollback.sh are the safety net.
-    environment: e2e-box
-    # environment: controls approval, not execution: serialize every run that
-    # targets this box so deploy, smoke and rollback cannot interleave.
+    # Serialize isolated runs on the same box (no live-state mutation).
     concurrency:
       group: e2e-box
       cancel-in-progress: false
-    env:
-      # Binds this run's backup group, smoke baseline and rollback together.
-      E2E_DEPLOY_ID: ${{ github.run_id }}-${{ github.run_attempt }}
-      E2E_DEPLOY_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
-      # Hold the box lock from deploy through smoke; smoke releases it on
-      # success and rollback takes over the same-owner lock on failure.
-      E2E_HOLD_LOCK_FOR_SMOKE: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -180,19 +168,7 @@ jobs:
           chmod 600 "$HOME/.ssh/known_hosts"
       - uses: webfactory/ssh-agent@dc588b651fe13675774614f8e6a936a468676387 # v0.9.0
         with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
-      - run: bash e2e/box/deploy.sh
-        env:
-          BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
-          KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
-          KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
-      - run: python3 e2e/box/smoke.py
-        env:
-          E2E_BOX_FULL: "1"
-          BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
-          KODI_RPC_USER: ${{ secrets.KODI_RPC_USER }}
-          KODI_RPC_PASS: ${{ secrets.KODI_RPC_PASS }}
-      - if: failure()
-        run: bash e2e/box/rollback.sh
+      - run: python3 e2e/box/isolated.py --binary target/release/jellykodi-rs
         env:
           BOX_SSH_HOST: ${{ secrets.BOX_SSH_HOST }}
 

@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Isolated CoreELEC box tier.
+
+Runs the candidate aarch64 ``jellykodi-rs`` binary as a separate temp process on
+the CoreELEC box, against fake Jellyfin and fake Kodi APIs, without touching the
+live Kodi installation, profile, databases, socket, service, or TV.
+
+Isolation guarantees:
+  * every remote path lives under a fresh mktemp dir in /storage/.kodi/temp;
+  * the daemon gets its own config, socket, DB dir, staging dir, map DB and log;
+  * fake Jellyfin runs on the runner and is reachable only through an SSH
+    reverse tunnel bound to box loopback;
+  * the real shim runs on the runner against e2e.harness.kodi_stubs (no Kodi
+    JSON-RPC, no Player.Open/Stop, no real media playback);
+  * cleanup kills only the recorded temp PID and removes only the temp dir.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from e2e.harness.addon import run_plugin  # noqa: E402
+from e2e.harness.ipc import ipc_send  # noqa: E402
+from e2e.harness.kodi_db import make_myvideos150, scalar  # noqa: E402
+from e2e.harness.kodi_home import KodiHome  # noqa: E402
+from e2e.harness.recorder import KodiRecorder  # noqa: E402
+from e2e.harness.sidecar import CONFIG_DEFAULTS  # noqa: E402
+
+SSH_OPTS = [
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=5",
+    "-o", "ServerAliveInterval=5",
+    "-o", "ServerAliveCountMax=3",
+]
+REMOTE_TEMP_PARENT = "/storage/.kodi/temp"
+REMOTE_TEMP_RE = re.compile(r"^/storage/\.kodi/temp/jellykodi-e2e-[A-Za-z0-9]+$")
+LIVE_ADDON_BIN = "/storage/.kodi/addons/plugin.video.jellykodi/bin/jellykodi-rs"
+LIVE_MAP_DB = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/jellykodi_map.db"
+LIVE_DB_GLOB = "/storage/.kodi/userdata/Database/MyVideos*.db"
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    RESULTS.append((name, bool(ok), detail))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""),
+          flush=True)
+    return ok
+
+
+def elf_is_aarch64(path: pathlib.Path) -> bool:
+    with open(path, "rb") as fh:
+        hdr = fh.read(20)
+    return (
+        len(hdr) >= 20
+        and hdr[:4] == b"\x7fELF"
+        and hdr[4] == 2  # ELFCLASS64
+        and struct.unpack("<H", hdr[18:20])[0] == 183  # EM_AARCH64
+    )
+
+
+def validate_remote_temp(path: str) -> str:
+    """Accept only a mktemp-created temp dir under /storage/.kodi/temp."""
+    if path != path.strip() or not REMOTE_TEMP_RE.fullmatch(path):
+        raise RuntimeError(f"refusing unsafe remote temp path: {path!r}")
+    return path
+
+
+def build_config(remote_temp: str, remote_server_url: str) -> dict:
+    temp = pathlib.PurePosixPath(remote_temp)
+    return {
+        **CONFIG_DEFAULTS,
+        "server_url": remote_server_url.rstrip("/"),
+        "socket_path": str(temp / "jellykodi.sock"),
+        "kodi_db_dir": str(temp / "Database"),
+        "staging_dir": str(temp / "temp"),
+        "map_db_path": str(temp / "jellykodi_map.db"),
+    }
+
+
+def assert_isolated_config(config: dict, remote_temp: str) -> None:
+    temp = pathlib.PurePosixPath(remote_temp)
+    for field in ("socket_path", "kodi_db_dir", "staging_dir", "map_db_path"):
+        value = pathlib.PurePosixPath(config[field])
+        if value != temp and temp not in value.parents:
+            raise RuntimeError(f"{field} escapes the temp dir: {value}")
+        text = str(value)
+        for forbidden in ("/storage/.kodi/addons", "/storage/.kodi/userdata",
+                          "/storage/backup"):
+            if forbidden in text:
+                raise RuntimeError(f"{field} points at live state: {text}")
+    if not config["server_url"].startswith("http://127.0.0.1:"):
+        raise RuntimeError(f"server_url must be loopback-only: {config['server_url']}")
+
+
+def remote_snapshot_command() -> str:
+    """Read-only snapshot of live Kodi state (proves the temp test touched nothing)."""
+    return (
+        "printf 'kodi_active=%s\\n' \"$(systemctl is-active kodi 2>/dev/null || true)\"; "
+        "printf 'kodi_pid=%s\\n' \"$(systemctl show -p MainPID --value kodi 2>/dev/null || true)\"; "
+        f"f='{LIVE_ADDON_BIN}'; "
+        "if [ -f \"$f\" ]; then "
+        "  h=$(command -v sha256sum >/dev/null 2>&1 && sha256sum \"$f\" | awk '{print $1}'); "
+        "  [ -n \"$h\" ] || h=$(command -v md5sum >/dev/null 2>&1 && md5sum \"$f\" | awk '{print $1}'); "
+        "  [ -n \"$h\" ] || h=\"$(stat -c %s:%Y \"$f\" 2>/dev/null || echo '?')\"; "
+        "  printf 'addon_sha=%s\\n' \"$h\"; "
+        "fi; "
+        f"for f in {LIVE_DB_GLOB} '{LIVE_MAP_DB}'; do "
+        "  [ -e \"$f\" ] || continue; "
+        "  printf 'live_file=%s:%s:%s\\n' \"$f\" "
+        "    \"$(stat -c %Y \"$f\" 2>/dev/null || echo '?')\" "
+        "    \"$(stat -c %s \"$f\" 2>/dev/null || echo '?')\"; "
+        "done"
+    )
+
+
+def parse_snapshot(text: str) -> dict:
+    snap: dict = {"live_files": []}
+    for line in text.splitlines():
+        if line.startswith("live_file="):
+            snap["live_files"].append(line.split("=", 1)[1])
+        elif line.startswith("addon_sha="):
+            snap["addon_sha"] = line.split("=", 1)[1]
+        elif "=" in line:
+            key, _, value = line.partition("=")
+            snap[key] = value
+    return snap
+
+
+def snapshot_live(box: "RemoteBox") -> dict:
+    return parse_snapshot(box.run(remote_snapshot_command(), check=False))
+
+
+class RemoteBox:
+    """Thin SSH/SCP wrapper around the CoreELEC box."""
+
+    def __init__(self, host: str, user: str = "root"):
+        self.target = f"{user}@{host}"
+        self._procs: list[subprocess.Popen] = []
+
+    def run(self, command: str, timeout: float = 60.0, check: bool = True) -> str:
+        proc = subprocess.run(
+            ["ssh", *SSH_OPTS, self.target, command],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if check and proc.returncode != 0:
+            raise RuntimeError(
+                f"ssh command failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return proc.stdout.strip()
+
+    def scp_to(self, local: pathlib.Path, remote: str, timeout: float = 120.0) -> None:
+        proc = subprocess.run(
+            ["scp", *SSH_OPTS, str(local), f"{self.target}:{remote}"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"scp failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+    def scp_from(self, remote: str, local: pathlib.Path, timeout: float = 120.0) -> None:
+        proc = subprocess.run(
+            ["scp", *SSH_OPTS, f"{self.target}:{remote}", str(local)],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"scp failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+    def spawn_tunnel(self, local_sock: pathlib.Path, remote_sock: str,
+                     remote_port: int, local_port: int) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [
+                "ssh", *SSH_OPTS, "-N",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "StreamLocalBindUnlink=yes",
+                "-R", f"127.0.0.1:{remote_port}:127.0.0.1:{local_port}",
+                "-L", f"{local_sock}:{remote_sock}",
+                self.target,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self._procs.append(proc)
+        return proc
+
+    def close(self) -> None:
+        for proc in self._procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        self._procs.clear()
+
+
+def find_remote_free_port(box: RemoteBox) -> int:
+    cmd = (
+        "python3 -c \"import socket; s=socket.socket(); "
+        "s.bind(('127.0.0.1', 0)); print(s.getsockname()[1]); s.close()\""
+    )
+    out = box.run(cmd)
+    if not out.isdigit():
+        raise RuntimeError(f"could not allocate a loopback port on the box: {out!r}")
+    return int(out)
+
+
+def wait_for_ipc_status(sock: str, predicate, *, timeout: float = 90.0,
+                        what: str = "condition") -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            status = ipc_send(sock, "STATUS", timeout=min(5.0, max(1.0, deadline - time.monotonic())))
+            last = status
+            if isinstance(status, dict) and predicate(status):
+                return status
+        except (OSError, ValueError) as exc:
+            last = exc
+        time.sleep(0.2)
+    raise TimeoutError(f"timed out waiting for {what}; last={last!r}")
+
+
+def start_fake_jellyfin():
+    from e2e.fakejellyfin.app import start_fake
+    from e2e.fixtures.library import build_library
+
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(start_fake(build_library()))
+    finally:
+        loop.close()
+
+
+def close_fake_jellyfin(fake) -> None:
+    if fake is not None:
+        asyncio.run(fake.close())
+
+
+def main() -> int:
+    RESULTS.clear()
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--host", default=os.environ.get("BOX_SSH_HOST", ""))
+    ap.add_argument("--user", default=os.environ.get("BOX_SSH_USER", "root"))
+    ap.add_argument("--binary", default="target/release/jellykodi-rs")
+    ap.add_argument("--repo-root", default=str(_REPO_ROOT))
+    ap.add_argument("--timeout", type=float, default=120.0)
+    args = ap.parse_args()
+
+    host = args.host or ap.error("BOX_SSH_HOST is not set and --host was not given")
+    repo_root = pathlib.Path(args.repo_root).resolve()
+    binary = pathlib.Path(args.binary)
+    if not binary.is_absolute():
+        binary = (repo_root / binary).resolve()
+    if not binary.is_file():
+        ap.error(f"binary not found: {binary}")
+    if not elf_is_aarch64(binary):
+        ap.error(f"not an ELF aarch64 binary: {binary}")
+
+    box = RemoteBox(host, args.user)
+    remote_temp = ""
+    remote_pid = ""
+    tunnel = None
+    fake = None
+    local_root = pathlib.Path(tempfile.mkdtemp(prefix="jk-box-", dir="/tmp"))
+    live_before = {}
+    try:
+        print(f"[box] isolated remote-daemon test on {box.target}", flush=True)
+        box.run("echo ok", timeout=30)
+        check("ssh.key_auth", True, "BatchMode ssh succeeded")
+
+        live_before = snapshot_live(box)
+
+        remote_temp = validate_remote_temp(
+            box.run(f"mktemp -d {shlex.quote(REMOTE_TEMP_PARENT + '/jellykodi-e2e-XXXXXX')}")
+        )
+        check("box.temp_dir_created", True, remote_temp)
+
+        fake = start_fake_jellyfin()
+        parsed = urllib.parse.urlsplit(fake.base_url)
+        local_port = parsed.port
+        if parsed.hostname != "127.0.0.1" or not local_port:
+            raise RuntimeError(f"fake Jellyfin is not loopback: {fake.base_url}")
+
+        remote_port = find_remote_free_port(box)
+        config = build_config(remote_temp, f"http://127.0.0.1:{remote_port}")
+        assert_isolated_config(config, remote_temp)
+
+        box.run(
+            f"mkdir -p {shlex.quote(remote_temp + '/Database')} "
+            f"{shlex.quote(remote_temp + '/temp')} "
+            f"{shlex.quote(remote_temp + '/bin')}"
+        )
+
+        local_home = KodiHome(local_root)
+        make_myvideos150(local_root / "MyVideos150.db", repo_root)
+        local_config = local_root / "config.json"
+        local_config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+        box.scp_to(local_config, f"{remote_temp}/config.json")
+        box.scp_to(local_root / "MyVideos150.db", f"{remote_temp}/Database/MyVideos150.db")
+        box.scp_to(binary, f"{remote_temp}/bin/jellykodi-rs")
+        box.run(f"chmod 0755 {shlex.quote(remote_temp + '/bin/jellykodi-rs')}")
+
+        local_sock = local_home.profile / "jellykodi.sock"
+        tunnel = box.spawn_tunnel(
+            local_sock, f"{remote_temp}/jellykodi.sock", remote_port, local_port
+        )
+        deadline = time.monotonic() + 15
+        while not local_sock.exists():
+            if tunnel.poll() is not None:
+                raise RuntimeError(
+                    f"ssh tunnel exited early: {tunnel.stderr.read().strip()}"
+                )
+            if time.monotonic() >= deadline:
+                raise RuntimeError("ssh local socket forward did not appear")
+            time.sleep(0.05)
+
+        launch = (
+            f"cd {shlex.quote(remote_temp)} || exit 1\n"
+            "nohup ./bin/jellykodi-rs --config config.json > daemon.log 2>&1 < /dev/null &\n"
+            "echo $! > daemon.pid\n"
+            "cat daemon.pid"
+        )
+        remote_pid = box.run(launch, timeout=30).strip()
+        if not remote_pid.isdigit():
+            raise RuntimeError(f"unexpected remote daemon PID: {remote_pid!r}")
+        check("box.daemon_launched", True, f"pid={remote_pid}")
+
+        status = wait_for_ipc_status(
+            str(local_sock), lambda s: s.get("online") is True,
+            timeout=min(args.timeout, 60.0), what="STATUS online",
+        )
+        check("daemon.status_online", status.get("online") is True,
+              f"online={status.get('online')!r}")
+
+        status = wait_for_ipc_status(
+            str(local_sock),
+            lambda s: not s.get("syncing") and bool(s.get("last_full_sync")),
+            timeout=args.timeout, what="full sync completion",
+        )
+        check("daemon.full_sync_completed", bool(status.get("last_full_sync")),
+              f"library_gen={status.get('library_gen')!r} "
+              f"widget_gen={status.get('widget_gen')!r}")
+
+        remote_db = local_root / "remote-MyVideos150.db"
+        box.scp_from(f"{remote_temp}/Database/MyVideos150.db", remote_db)
+        wal = f"{remote_temp}/Database/MyVideos150.db-wal"
+        if box.run(f"test -e {shlex.quote(wal)} && echo yes || echo no",
+                   check=False) == "yes":
+            box.scp_from(wal, local_root / "remote-MyVideos150.db-wal")
+        movies = scalar(remote_db, "SELECT COUNT(*) FROM movie") or 0
+        sample = scalar(remote_db,
+                        "SELECT COUNT(*) FROM movie WHERE c00=?",
+                        ("JF Sample Movie 1080",)) or 0
+        check("daemon.sync_wrote_fixture_db", movies >= 3 and sample == 1,
+              f"movies={movies} sample_movie={sample}")
+
+        ipc_send(str(local_sock), "REFRESH_WIDGETS", timeout=60)
+        local_home.install_addon(repo_root, binary)
+        recorder = KodiRecorder(local_home)
+        run_plugin(local_home.addon_dir, recorder,
+                   {"mode": "widget", "type": "recently_added_movies"})
+        check("shim.widget_rendered", bool(recorder.directory_items),
+              f"items={len(recorder.directory_items)}")
+        eod = recorder.end_of_directory[-1] if recorder.end_of_directory else {}
+        check("shim.widget_end_ok", eod.get("succeeded") is True,
+              f"end_of_directory={eod!r}")
+
+        recorder.reset()
+        recorder.settings["version_prompt"] = "false"
+        recorder.settings["resume_prompt"] = "false"
+        run_plugin(local_home.addon_dir, recorder,
+                   {"mode": "play", "id": "jf-movie-1080", "resume": "false"})
+        resolved = recorder.resolved[-1] if recorder.resolved else {}
+        check("shim.play_resolved", resolved.get("succeeded") is True,
+              f"resolved={resolved.get('succeeded')!r}")
+
+        daemon_log = box.run(f"cat {shlex.quote(remote_temp + '/daemon.log')}", check=False)
+        bad_lines = [ln for ln in daemon_log.splitlines()
+                     if re.search(r"\bERROR\b", ln)]
+        check("daemon.no_error_lines", not bad_lines,
+              f"{len(bad_lines)} ERROR line(s)" if bad_lines else "no ERROR lines")
+    except Exception as exc:  # noqa: BLE001 - report and still clean up
+        check("box.run", False, str(exc))
+    finally:
+        # Stop only the temp daemon, then remove only its temp dir.
+        if remote_temp:
+            try:
+                validate_remote_temp(remote_temp)
+                if remote_pid and remote_pid.isdigit():
+                    box.run(
+                        f"if kill -0 {remote_pid} 2>/dev/null; then "
+                        f"kill {remote_pid} 2>/dev/null || true; sleep 0.5; "
+                        f"kill -9 {remote_pid} 2>/dev/null || true; fi",
+                        check=False,
+                    )
+                if tunnel is not None:
+                    tunnel.terminate()
+                    try:
+                        tunnel.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        tunnel.kill()
+                if box.run(f"test -e {shlex.quote(remote_temp)} && echo yes || echo no",
+                           check=False) == "yes":
+                    box.run(f"rm -rf {shlex.quote(remote_temp)}", check=False)
+                removed = box.run(
+                    f"test -e {shlex.quote(remote_temp)} && echo yes || echo no",
+                    check=False,
+                ) == "no"
+                alive = box.run(
+                    f"if [ -n '{remote_pid}' ] && kill -0 {remote_pid} 2>/dev/null; "
+                    "then echo alive; else echo gone; fi", check=False,
+                ) if remote_pid and remote_pid.isdigit() else "gone"
+                check("cleanup.temp_removed", removed, remote_temp)
+                check("cleanup.daemon_stopped", alive == "gone", alive)
+            except Exception as exc:  # noqa: BLE001
+                check("cleanup.remote", False, str(exc))
+        try:
+            box.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            close_fake_jellyfin(fake)
+        except Exception as exc:  # noqa: BLE001
+            check("cleanup.fake_jellyfin", False, str(exc))
+        shutil.rmtree(local_root, ignore_errors=True)
+
+        if live_before:
+            try:
+                live_after = snapshot_live(box)
+                check("isolation.kodi_unchanged",
+                      live_before.get("kodi_active") == live_after.get("kodi_active")
+                      and live_before.get("kodi_pid") == live_after.get("kodi_pid"),
+                      f"before=({live_before.get('kodi_active')!r},"
+                      f"{live_before.get('kodi_pid')!r}) "
+                      f"after=({live_after.get('kodi_active')!r},"
+                      f"{live_after.get('kodi_pid')!r})")
+                check("isolation.live_addon_unchanged",
+                      live_before.get("addon_sha") == live_after.get("addon_sha"),
+                      "live addon binary checksum unchanged"
+                      if live_before.get("addon_sha") == live_after.get("addon_sha")
+                      else f"before={live_before.get('addon_sha')!r} "
+                           f"after={live_after.get('addon_sha')!r}")
+                if live_before.get("live_files") != live_after.get("live_files"):
+                    print("[box] note: live DB stats changed during the test "
+                          "(possibly Kodi/user activity); the temp daemon never "
+                          "referenced live paths", flush=True)
+                else:
+                    check("isolation.live_db_stats_unchanged", True,
+                          "live MyVideos/map DB mtimes unchanged")
+            except Exception as exc:  # noqa: BLE001
+                check("isolation.snapshot", False, str(exc))
+
+    failed = [name for name, ok, _ in RESULTS if not ok]
+    passed = len([name for name, ok, _ in RESULTS if ok])
+    print(f"[box] {passed} passed, {len(failed)} failed", flush=True)
+    if failed:
+        print(f"[box] FAILED: {', '.join(failed)}", flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
