@@ -55,6 +55,29 @@ async fn every_documented_command_is_routed() {
 }
 
 #[tokio::test]
+async fn resync_is_idempotent_while_pending() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+
+    let first = ipc::dispatch("RESYNC", &client, &state).await.unwrap();
+    assert_eq!(first["queued"].as_bool(), Some(true));
+    assert_eq!(first["already_pending"].as_bool(), Some(false));
+    assert_eq!(first["already_running"].as_bool(), Some(false));
+
+    // Nothing consumes the pending request in-process, so a second RESYNC
+    // reports already_pending instead of queueing a fresh one.
+    let second = ipc::dispatch("RESYNC", &client, &state).await.unwrap();
+    assert_eq!(second["queued"].as_bool(), Some(true));
+    assert_eq!(second["already_pending"].as_bool(), Some(true));
+    assert_eq!(second["already_running"].as_bool(), Some(false));
+
+    // Once a worker takes the pending request, the next RESYNC is new again.
+    assert!(state.take_pending_resync());
+    let third = ipc::dispatch("RESYNC", &client, &state).await.unwrap();
+    assert_eq!(third["already_pending"].as_bool(), Some(false));
+}
+
+#[tokio::test]
 async fn malformed_event_json_returns_error_and_keeps_state() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
