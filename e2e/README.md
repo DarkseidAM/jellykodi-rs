@@ -207,9 +207,12 @@ removed; a missing group exits 0.
 (`/storage/backup/.jellykodi-e2e.lock`, plus a
 `/storage/backup/.jellykodi-e2e.rollback-claim` file while a rollback owns it)
 so CI and local runs cannot interleave writers on one box. Both files are
-created atomically with `ln`, so they always carry a complete owner and are
-never reclaimed by age; a claim left by a crashed rollback requires manual
-removal. The automated paths (CI and `scripts/e2e.sh box`) set
+created atomically with `ln`, and every lock/claim decision runs under a kernel
+`flock` (`/storage/backup/.jellykodi-e2e.mutex`), so claim creation and lock
+removal cannot interleave and the flock is released automatically if a shell
+dies. The files are never reclaimed by age; a claim left by a crashed rollback
+requires manual removal. `flock` must exist on the box (CoreELEC's BusyBox has
+it). The automated paths (CI and `scripts/e2e.sh box`) set
 `E2E_HOLD_LOCK_FOR_SMOKE=1`, so deploy retains the lock through smoke; a passing
 smoke releases it, and a failing smoke leaves it for rollback to take over via
 the same id/token. For a direct `deploy.sh` + `smoke.py` pair, export the same
@@ -219,7 +222,8 @@ stay inside its own process), or use `scripts/e2e.sh box`, which exports all
 three. If a run is killed and leaves the lock/claim behind, remove them only
 after confirming that no deploy, smoke or rollback is still active (a rollback
 can take over a killed run's lock), and suspend new CI and local box operations
-until removal is complete.
+until removal is complete. The `.jellykodi-e2e.mutex` file can stay in place;
+it holds no state.
 
 ## Shim fixes that landed with the harness
 

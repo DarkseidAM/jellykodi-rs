@@ -110,8 +110,11 @@ compares the token when the caller supplies it (manual recovery must too). A
 box-wide lock at `/storage/backup/.jellykodi-e2e.lock` (plus a
 `.jellykodi-e2e.rollback-claim` file while a rollback owns it) serializes
 deploy, smoke and rollback across CI and local runs. Both are created
-atomically with `ln` and never reclaimed by age; a crashed rollback claim
-requires manual removal. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
+atomically with `ln`, and every decision runs under a kernel `flock` on
+`.jellykodi-e2e.mutex`, so claim creation and removal cannot interleave; the
+flock is released automatically if a shell dies. The files are never reclaimed
+by age; a crashed rollback claim requires manual removal. `flock` is required
+on the box. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
 smoke; smoke releases it on success, rollback takes it over on failure. Remove
 the lock/claim only after confirming that no deploy, smoke or rollback is
 active (a rollback can take over a killed run's lock), and suspend new CI and

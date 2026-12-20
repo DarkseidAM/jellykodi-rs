@@ -64,6 +64,7 @@ ADDON_DATA = "/storage/.kodi/userdata/addon_data/plugin.video.jellykodi"
 SOCK_PATH = ADDON_DATA + "/jellykodi.sock"
 BOX_LOCK = "/storage/backup/.jellykodi-e2e.lock"
 BOX_CLAIM = "/storage/backup/.jellykodi-e2e.rollback-claim"
+BOX_MUTEX = "/storage/backup/.jellykodi-e2e.mutex"
 DAEMON_LOG = ADDON_DATA + "/daemon.log"
 KODI_LOG = "/storage/.kodi/temp/kodi.log"
 BACKUP_DIR = "/storage/backup"
@@ -659,6 +660,8 @@ def release_inherited_box_lock(box: Box) -> None:
     owner = f"{deploy_id}:{token}"
     try:
         out = box.ssh(
+            f"exec 9>>'{BOX_MUTEX}'; "
+            f"flock -w 5 9 || {{ echo lock-timeout; exit 0; }}; "
             f"if [ -d '{BOX_LOCK}' ]; then echo legacy; "
             f"elif [ -f '{BOX_CLAIM}' ]; then echo claim-active; "
             f"elif [ -f '{BOX_LOCK}' ]; then "
@@ -673,7 +676,8 @@ def release_inherited_box_lock(box: Box) -> None:
         return
     state = next(
         (line for line in reversed(out.splitlines())
-         if line in ("released", "absent", "foreign", "claim-active", "legacy")),
+         if line in ("released", "absent", "foreign", "claim-active", "legacy",
+                     "lock-timeout")),
         "foreign",
     )
     if state == "released":
@@ -686,6 +690,9 @@ def release_inherited_box_lock(box: Box) -> None:
     elif state == "legacy":
         check("box.lock_released", False,
               "a legacy lock directory exists; remove it after confirming it is stale")
+    elif state == "lock-timeout":
+        check("box.lock_released", False,
+              "timed out waiting for the box lock mutex; retry the release")
     else:
         check("box.lock_released", False,
               "box lock is held by a different invocation; remove it after confirming it is stale")
