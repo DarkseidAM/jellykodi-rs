@@ -18,6 +18,8 @@ import xbmcgui
 import xbmcvfs
 
 ADDON = xbmcaddon.Addon()
+# Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
+COMPLETED_THRESHOLD = 0.90
 xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
@@ -308,6 +310,15 @@ class UnifiedJellyPlayer(xbmc.Player):
             xbmc.LOGINFO,
         )
 
+    def _cache_played_duration(self) -> None:
+        """Cache the played source's positive duration, overriding metadata."""
+        try:
+            played_duration = self.getTotalTime()
+        except Exception:
+            return
+        if played_duration > 0.0:
+            self.duration = played_duration
+
     def onAVStarted(self) -> None:
         xbmc.log("[jellykodi] onAVStarted", xbmc.LOGINFO)
         if self.isPlayingVideo():
@@ -388,11 +399,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-        try:
-            if self.duration <= 0.0:
-                self.duration = self.getTotalTime()
-        except Exception:
-            pass
+        self._cache_played_duration()
         xbmc.log(
             f"[jellykodi] onPlayBackSeek resolved pos={self.current_pos:.1f}s dur={self.duration:.1f}s",
             xbmc.LOGINFO,
@@ -476,13 +483,45 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         if self.item_id:
+            # Kodi also fires onPlayBackEnded() when a truncated HTTP read hits
+            # EOF mid-stream; avoid marking unwatched media completed or skipping
+            # ahead to the next episode. Re-read the live position/length first:
+            # the service loop samples every 2s, so a natural end (especially of
+            # a short item) can otherwise look premature, and a multi-version
+            # item's stored length can differ from the source that played.
+            try:
+                self.current_pos = self.getTime()
+            except RuntimeError:
+                pass
+            self._cache_played_duration()
+            # If getTime() is gone (playback already stopped) the cached sample
+            # is all we have. A natural end and a truncated read are then
+            # indistinguishable, and wall time is not playback time (a stalled
+            # stream can sit on an old position for a long while), so fall back
+            # to the plain threshold instead of guessing that a low position
+            # reached the end. That keeps the original truncated-stream fix.
+            premature = (
+                self.duration > 0.0
+                and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
+            )
+            if premature:
+                xbmc.log(
+                    f"[jellykodi] onPlayBackEnded premature EOF item_id={self.item_id} "
+                    f"pos={self.current_pos:.1f}s dur={self.duration:.1f}s; reporting stopped",
+                    xbmc.LOGWARNING,
+                )
+                event = "stopped"
+                report_pos = self.current_pos
+            else:
+                event = "ended"
+                report_pos = self.duration if self.duration > 0.0 else self.current_pos
             notify_daemon(
                 {
-                    "event": "ended",
+                    "event": event,
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
-                    "pos": self.duration if self.duration > 0.0 else self.current_pos,
+                    "pos": report_pos,
                     "duration": self.duration,
                 }
             )
@@ -509,7 +548,13 @@ class UnifiedJellyPlayer(xbmc.Player):
                 upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
             except Exception:
                 pass
-            if item_id and series_id and _setting_on("play_next") and not upnext_installed:
+            if (
+                not premature
+                and item_id
+                and series_id
+                and _setting_on("play_next")
+                and not upnext_installed
+            ):
                 _play_next(item_id, series_id, version_name, version_tier, version_hdr)
 
     def onPlayBackError(self) -> None:
@@ -723,8 +768,7 @@ def run_service() -> None:
                         ):
                             player.seekTime(intro_end)
                             player.intro_skipped = True
-                    if player.duration <= 0.0:
-                        player.duration = player.getTotalTime()
+                    player._cache_played_duration()
                     if _tick % 5 == 0 and player.item_id:
                         notify_daemon(
                             {

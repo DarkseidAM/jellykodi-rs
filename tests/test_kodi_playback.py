@@ -276,6 +276,8 @@ class UpNextServiceTest(KodiTest):
                 self.properties.update(props)
                 player = self.service.UnifiedJellyPlayer()
                 player.item_id = "current"
+                player.getTime = Mock(return_value=0.0)
+                player.getTotalTime = Mock(return_value=0.0)
                 self.xbmc.getCondVisibility.return_value = installed
                 with patch.object(self.service, "_play_next") as play_next:
                     player.onPlayBackEnded()
@@ -284,6 +286,253 @@ class UpNextServiceTest(KodiTest):
                     else:
                         play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
                 self.assertEqual(self.properties, {})
+
+    def test_premature_playback_end_reports_current_pos_and_skips_play_next(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        for pos, duration in ((3331.0, 5499.0), (89.9, 100.0), (0.0, 100.0)):
+            with self.subTest(pos=pos, duration=duration):
+                self.properties.update({
+                    "jellykodi.item_id": "current",
+                    "jellykodi.series_id": "show",
+                    "jellykodi.version_name": "4K Remux",
+                    "jellykodi.version_tier": "2160",
+                    "jellykodi.version_hdr": "dolbyvision",
+                })
+                self.service.notify_daemon.reset_mock()
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                player.current_pos = pos
+                player.duration = duration
+                player.getTime = Mock(return_value=pos)
+                player.getTotalTime = Mock(return_value=duration)
+                with patch.object(self.service, "_play_next") as play_next:
+                    player.onPlayBackEnded()
+                    play_next.assert_not_called()
+                self.service.notify_daemon.assert_called_once_with({
+                    "event": "stopped",
+                    "item_id": "current",
+                    "media_source_id": "",
+                    "play_session_id": "",
+                    "pos": pos,
+                    "duration": duration,
+                })
+                self.assertEqual(self.properties, {})
+
+    def test_completed_playback_end_reports_duration_and_autoplays(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        for pos, duration in ((90.0, 100.0), (98.5, 100.0)):
+            with self.subTest(pos=pos, duration=duration):
+                self.properties.update({
+                    "jellykodi.item_id": "current",
+                    "jellykodi.series_id": "show",
+                    "jellykodi.version_name": "4K Remux",
+                    "jellykodi.version_tier": "2160",
+                    "jellykodi.version_hdr": "dolbyvision",
+                })
+                self.service.notify_daemon.reset_mock()
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                player.current_pos = pos
+                player.duration = duration
+                player.getTime = Mock(return_value=pos)
+                player.getTotalTime = Mock(return_value=duration)
+                with patch.object(self.service, "_play_next") as play_next:
+                    player.onPlayBackEnded()
+                    play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+                self.service.notify_daemon.assert_called_once_with({
+                    "event": "ended",
+                    "item_id": "current",
+                    "media_source_id": "",
+                    "play_session_id": "",
+                    "pos": duration,
+                    "duration": duration,
+                })
+                self.assertEqual(self.properties, {})
+
+    def test_playback_end_refreshes_stale_position_before_classifying(self):
+        # The 2s service loop samples position, so a natural end can arrive with
+        # the cached value below the threshold. The callback must use the live
+        # getTime() reading, not the stale sample, and treat it as completed.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "4K Remux",
+            "jellykodi.version_tier": "2160",
+            "jellykodi.version_hdr": "dolbyvision",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 50.0  # stale sample from the last loop tick
+        player.duration = 100.0
+        player.getTime = Mock(return_value=99.5)
+        player.getTotalTime = Mock(return_value=100.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 100.0,
+            "duration": 100.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_playback_end_uses_playing_source_duration(self):
+        # Multi-version items: the stored duration is the item's, but the source
+        # that actually played can be shorter. Classify against getTotalTime(),
+        # not the stale item duration, or a real completion looks premature.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "1080p WEB-DL",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.version_hdr": "",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 88.0
+        player.duration = 100.0  # item's stored duration
+        player.getTime = Mock(return_value=88.0)
+        player.getTotalTime = Mock(return_value=90.0)  # source that played
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 90.0,
+            "duration": 90.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_playback_end_uses_cached_source_duration_when_eof_reads_fail(self):
+        # The playback loop caches getTotalTime(), so self.duration is the played
+        # source's length, not item metadata. With both EOF reads failing, 88s of
+        # a cached 90s source completes even though metadata says 100s.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "1080p WEB-DL",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.version_hdr": "",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 88.0
+        player.duration = 90.0  # cached from getTotalTime() while playing
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 90.0,
+            "duration": 90.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_cache_played_duration_overrides_metadata(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0  # item metadata
+        player.getTotalTime = Mock(return_value=90.0)  # played source length
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 90.0)
+
+    def test_cache_played_duration_keeps_metadata_when_unknown(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0
+        player.getTotalTime = Mock(return_value=0.0)
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 100.0)
+
+    def test_cache_played_duration_keeps_duration_when_player_raises(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0
+        player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 100.0)
+
+    def test_playback_end_stays_stopped_when_progress_unknown(self):
+        # A truncated read can fire onPlayBackEnded() while getTime() is gone and
+        # the cached position is stale (a stalled stream can sit on an old
+        # position for a long time). Wall time is not playback time, so the
+        # fallback must not guess completion: a low cached position reports
+        # stopped and skips auto-advance, preserving the truncation fix.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 10.0  # cached long ago on a 60s item
+        player.duration = 60.0
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(return_value=60.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_not_called()
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "stopped",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 10.0,
+            "duration": 60.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_playback_end_falls_back_to_cached_when_player_raises(self):
+        # Both getTime() and getTotalTime() can raise once playback stops; the
+        # cached sample and duration must be used rather than erroring out.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 40.0
+        player.duration = 100.0
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_not_called()
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "stopped",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 40.0,
+            "duration": 100.0,
+        })
+        self.assertEqual(self.properties, {})
 
     def test_old_session_cleanup_preserves_new_episode_properties(self):
         self.properties.update({
