@@ -14,10 +14,10 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (72 tests)
+  tests/                 # Tier 0 host suite (95 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
-  box/                   # deploy.sh, rollback.sh, smoke.py — live CoreELEC box tier
+  box/                   # isolated.py — isolated temp-process CoreELEC box tier
 ```
 
 ## Run commands
@@ -26,7 +26,7 @@ e2e/
 scripts/e2e.sh tier0    # cargo build + pytest e2e/tests (host black-box suite)
 scripts/e2e.sh parity   # pytest e2e/parity (shape-only fake-vs-real parity)
 scripts/e2e.sh kodi     # e2e/kodi_container/run.sh (real Kodi in Docker, fake Jellyfin on host)
-scripts/e2e.sh box      # e2e/box/deploy.sh + e2e/box/smoke.py (live box, see procedure below)
+scripts/e2e.sh box      # e2e/box/isolated.py (temp daemon on CoreELEC; fake Kodi/Jellyfin; no live Kodi/TV)
 scripts/e2e.sh all      # tier0 + parity
 ```
 
@@ -58,13 +58,12 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
 | `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
 | `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch (manual dispatch only from `main`, job behind the `live-parity` environment). Bounded by a 10-minute job timeout. |
-| `box` | ❌ skipped | ✅ blocking | Deploy + smoke on the live CoreELEC box (`environment: e2e-box` = human approval gate; delete that line for unattended tag runs). Final qualification stage: runs only after every other tier passes, so a passing smoke commits the trial. Also on manual dispatch with `run_box` from `main` only. |
+| `box` | ❌ skipped | ✅ blocking | Isolated temp-process check on the CoreELEC box (`fake Jellyfin` via SSH reverse tunnel + `xbmc*` fake Kodi APIs; the candidate sandbox cannot access the live addon, profile, DBs, socket, Kodi service, or TV; the runner takes read-only pre/post snapshots of live Kodi state/PID, addon checksum, and DB stat metadata, requiring read access and failing if the addon binary or all DB metadata is missing). Final qualification stage: runs only after every other tier passes. Also on manual dispatch with `run_box` from `main` only. |
 | `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
 
-Policy invariants: only `live-parity` sets `timeout-minutes` (10) — it is
-read-only and bounded; the `box` job deliberately has none so its
-failure-only rollback step still runs after a failure. No tag-triggered job sets
-`continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
+Policy invariants: `live-parity` sets `timeout-minutes` (10) and `box` sets
+`timeout-minutes` (20) — both are read-only and bounded. No tag-triggered job
+sets `continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
 tags, `release.yml` packaging and publishing wait on the `e2e` workflow's
 `gate` job; pushes to `main` (and PRs) build `-dev` packages ungated
 (`test-and-build` whitelists a `skipped` e2e result) while the e2e suite runs
@@ -83,9 +82,9 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
 
 Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
-`KODI_RPC_USER`, `KODI_RPC_PASS`, `E2E_BOX_FULL`, `E2E_BOX_WIDGET_BUDGET_SECS`,
-`JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`, `E2E_VERBOSE`,
-`JF_URL`, `JF_TOKEN`, `JF_USER_ID` — full table in `e2e/README.md`.
+`BOX_SSH_USER` (must be root; default root), `JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`,
+`E2E_VERBOSE`, `JF_URL`, `JF_TOKEN`, `JF_USER_ID`, `E2E_SEGMENT_SCAN_LIMIT`
+— full table in `e2e/README.md`.
 
 ## `test-util` feature
 
@@ -101,62 +100,95 @@ builds; the `jellykodi_rs` lib target exists to support these tests.
 `auth_keys` write scope and tag `tag:ci`; unlike a 90-day auth key its secret
 does not expire — each run mints a short-lived node key), `BOX_SSH_KEY`, `BOX_SSH_HOST`,
 `BOX_SSH_HOST_KEY` (a known_hosts line for the box; the job installs it before
-SSH and fails if it is missing), `KODI_RPC_USER`, `KODI_RPC_PASS` (box tier),
-`JF_URL`, `JF_TOKEN`, `JF_USER_ID` (live parity capture). Never commit their
-values.
+SSH and fails if it is missing), `JF_URL`, `JF_TOKEN`, `JF_USER_ID` (live
+parity capture). These are **repository-level** secrets: the box job no longer
+references the retired `e2e-box` environment (verified: that environment has
+no environment secrets or protection rules), so do not move required values to
+environment-only secrets. The retired live box tier no longer uses
+`KODI_RPC_USER` / `KODI_RPC_PASS`; keep or delete those repo secrets
+independently. Never commit their values.
 
-## Box-tier procedure (backup / deploy / rollback)
+## Box-tier procedure (isolated remote daemon)
 
-Every run is bound to a **fresh** `E2E_DEPLOY_ID` (CI uses
-`<run_id>-<run_attempt>`; `deploy.sh` refuses an id whose group directory
-already exists) and an `E2E_DEPLOY_TOKEN` recorded in `deploying`; rollback
-compares the token when the caller supplies it (manual recovery must too). A
-box-wide lock at `/storage/backup/.jellykodi-e2e.lock` (plus a
-`.jellykodi-e2e.rollback-claim` file while a rollback owns it) serializes
-deploy, smoke and rollback across CI and local runs. Both are created
-atomically with `ln`, and every decision runs under a kernel `flock` on
-`.jellykodi-e2e.mutex`, so claim creation and removal cannot interleave; the
-flock is released automatically if a shell dies. Acquisition uses a bounded
-`flock -n` retry (BusyBox-compatible). The files are never reclaimed by age; a
-crashed rollback claim requires manual removal. `flock` is required on the box.
-A deploy that retains the lock for smoke writes `qualification-pending` into
-its group; smoke or rollback removes it, and a cancelled run leaves it plus the
-held lock for the next operator to reconcile. Qualification is against the live profile:
-rollback discards unrelated library changes made during the trial, and smoke's
-Jellyfin reports cannot be retracted. `E2E_HOLD_LOCK_FOR_SMOKE=1` keeps the lock through
-smoke; smoke releases it on success, rollback takes it over on failure. Remove
-the lock/claim only after confirming that no deploy, smoke or rollback is
-active (a rollback can take over a killed run's lock), and suspend new CI and
-local box operations until removal is complete. The box job also serializes on
-the `e2e-box` concurrency group.
+`e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
+on the CoreELEC box. It SSHes in, creates a fresh root-owned `/tmp/jellykodi-e2e-*`
+dir (`mktemp -d`, mode 0700) while holding the global box-run lock plus an
+exclusive `flock` on that dir during setup, with a `nobody`-owned `run/`
+subtree (mode `0711` so the bridge can traverse to the socket) and a
+`systemd-network`-owned `bridge/` subtree (`0700`), copies the binary plus a
+generated temp `config.json` + empty `MyVideos150.db` into `run/`, and starts
+the binary as a sandboxed transient systemd unit as uid/gid 65534 (`nobody`)
+with
+`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `PrivateTmp=yes`,
+`InaccessiblePaths=/storage/.kodi /storage/backup`,
+`BindPaths=<host-temp>/run:/tmp/run`, `RuntimeMaxSec=300`, and
+`ExecStopPost=+/bin/rm -rf <host-temp>/run`. The private `/tmp` plus per-run
+bind means concurrent runs cannot see or alter each other's fixtures. Every
+daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
+DB, log). During setup a persistent SSH holder holds the global
+`/run/jellykodi-e2e-global.lock` (root:systemd-network, mode 0660) plus an
+exclusive `flock` on the staging dir. Before starting the bridge the holder is
+released; the bridge unit atomically acquires the global lock itself
+(nonblocking with a brief retry) and holds it for its lifetime, failing if
+another run owns it. The daemon unit has `After`/`BindsTo`/`Requisite` on the
+bridge unit, so it cannot start without the bridge and stops if the bridge
+stops. Admissions fail `BUSY` if the global lock is held or if any existing
+staging dir's daemon or bridge unit is still active or its status is
+unavailable. A second
+sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct
+`systemd-network` identity (uid/gid 193, not the candidate's 65534) and listens
+on `bridge/bridge.sock` (mode 0600 inside the `systemd-network`-owned `bridge/`
+dir under the root-only temp tree the candidate cannot reach), forwarding to
+the daemon's `0666` socket at `/tmp/run/jellykodi.sock`; the runner's SSH local
+forward targets only that bridge socket. The distinct bridge UID (plus
+`InaccessiblePaths`) means the candidate cannot replace the SSH-facing endpoint
+via `/proc/<bridge-pid>/root` or follow a candidate-controlled socket symlink
+into live Kodi. Fake Jellyfin runs on the runner with the unauthenticated
+`/__admin` control plane disabled (`enable_admin=False`) and is exposed to the
+box via an SSH reverse tunnel bound to box loopback; the single-run global lock
+prevents overlapping runs from sharing loopback fake listeners. The real shim
+runs on the runner against `e2e.harness.kodi_stubs` (fake `xbmc*` APIs) over
+the forwarded bridge socket.
+Artifact reads (`daemon.log`) run inside the same nobody sandbox via
+`systemd-run --pipe`, and the temp DB is captured as one SQLite-consistent
+backup (`sqlite3.Connection.backup`) inside that sandbox before the runner
+evaluates counts, so candidate-created symlinks cannot reach live or root-only
+files and DB/WAL writes cannot produce a mixed snapshot. Old staging dirs
+(>15 min) are reclaimed only after taking the directory flock (setup holds it;
+active units are skipped by the unit-state checks) and confirming complete,
+recognized `ActiveState`/`LoadState`
+values for both the daemon and bridge units are non-active/not-loaded; status
+queries fail closed. SIGTERM and SIGINT are deferred during cleanup so both
+units stop and both temp subtrees are removed, with each unit stop attempted
+independently. If SSH fails during cleanup, the stop attempts can fail and the
+remote directory may remain; the run reports the cleanup failure, the units
+self-expire via `RuntimeMaxSec`, and a later run may reclaim the old directory
+only after the documented flock/status checks pass.
+The candidate sandbox cannot read or write any live Kodi/profile/DB/socket/addon
+path. The runner takes read-only pre/post snapshots of live Kodi service
+state/PID, the live addon binary checksum, and live DB stat metadata — those
+live paths must be readable, and the run fails if the addon binary or all live
+DB stat evidence is missing. No live path is modified, no `systemctl` Kodi
+stop/start, no `killall`, no `KODI_RPC_*` credentials, and no TV playback.
 
-1. `e2e/box/deploy.sh` records the pre-deploy `VideoLibrary.GetMovies` count,
-   then **stops Kodi and `killall -9 jellykodi-rs` before copying anything**, so
-   the backup is quiescent in a fresh group directory
-   `/storage/backup/jellykodi-e2e-<id>/` (`addon.tar`, `MyVideos150.db`
-   (+`-wal`), `jellykodi_map.db` (+ sidecars; carries the delta checkpoint),
-   `baseline`; `deploying` records the token, `complete` is written last). Then
-   it copies the aarch64 binary + shim files (binary is refused unless ELF
-   aarch64), starts Kodi, and any failure after the group exists runs
-   `rollback.sh` for the same id/token.
-2. `e2e/box/smoke.py` asserts behavior: JSON-RPC alive, sidecar up, on-box
-   `STATUS` with delta-fresh evidence (sane `library_gen`/`widget_gen` — NOT
-   `last_full_sync`-non-null, per the ruled amendment), widget latency within
-   budget, movie count ≥ baseline, no new `[jellykodi]` ERROR lines. A present
-   IPC tool whose STATUS never answers is a FAIL; the daemon-log fallback is
-   only for the explicit no-tool case. The play/stop leg is opt-in via
-   `E2E_BOX_FULL=1` (mutates playback on the TV; CI sets it unconditionally on
-   `v*` tag runs and `run_box` manual dispatches, both of which mutate TV
-   playback); it requires an idle device, correlates the playing file and the
-   `reporting_stopped confirmed` log line to the item it opened, and stops only
-   the player it started.
-3. `e2e/box/rollback.sh` runs on failure (CI `if: failure()`): restores **only
-   that deploy id's** group, and only when both `.complete` and `.deploying`
-   exist — a build failure or an unrelated run never restores a historical
-   backup. It validates the archive before stopping Kodi, restores the Kodi DB
-   and mapping DB together (staging-extract + `mv` swap, stale `-wal`/`-shm`
-   removed first), and restarts Kodi. Idempotent; a successful restore removes
-   `.deploying`; missing group = box untouched, exit 0.
+Assertions: `STATUS` online, full sync completes into the temp DB (fabricated
+movie/series/season/episode/set fixture rows verified after fetching the temp DB
+back), shim widget render and `PLAY` resolution (including the exact resolved
+stream URL) succeed, daemon log read is checked and has no `ERROR` lines (ANSI
+stripped), cleanup normally stops only the recorded transient units and removes
+only the temp dir (reporting failure and leaving the remote dir if SSH fails),
+and validated read-only snapshots prove live Kodi service PID/state + live addon
+binary checksum did not change (live DB stat changes are reported as possible
+user/Kodi activity, not failure). A failed run needs no rollback because the
+live installation was never modified.
+
+The job serializes on the `e2e-box` concurrency group; tag runs execute it
+automatically as the final qualification stage (after every other tier passes),
+and manual `run_box` dispatch is `main` only. The old live-deploy
+`deploy.sh`/`rollback.sh`/`smoke.py` flow is retired; manual release deployment
+to the box remains an explicit operator action outside CI. No GitHub
+`environment:` is referenced by the box job (the previous auto-created
+`e2e-box` environment should be deleted in repo Settings → Environments).
 
 ## Hard rule: no real data in git
 
