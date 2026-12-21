@@ -171,7 +171,7 @@ jobs:
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$BOX_SSH_HOST_KEY" >> "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
-      - uses: webfactory/ssh-agent@dc588b651fe13675774614f8e6a936a468676387 # v0.9.0
+      - uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
         with: { ssh-private-key: "${{ secrets.BOX_SSH_KEY }}" }
       - run: python3 e2e/box/isolated.py --binary target/release/jellykodi-rs
         env:
