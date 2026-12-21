@@ -310,6 +310,15 @@ class UnifiedJellyPlayer(xbmc.Player):
             xbmc.LOGINFO,
         )
 
+    def _cache_played_duration(self) -> None:
+        """Cache the played source's positive duration, overriding metadata."""
+        try:
+            played_duration = self.getTotalTime()
+        except Exception:
+            return
+        if played_duration > 0.0:
+            self.duration = played_duration
+
     def onAVStarted(self) -> None:
         xbmc.log("[jellykodi] onAVStarted", xbmc.LOGINFO)
         if self.isPlayingVideo():
@@ -390,11 +399,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-        try:
-            if self.duration <= 0.0:
-                self.duration = self.getTotalTime()
-        except Exception:
-            pass
+        self._cache_played_duration()
         xbmc.log(
             f"[jellykodi] onPlayBackSeek resolved pos={self.current_pos:.1f}s dur={self.duration:.1f}s",
             xbmc.LOGINFO,
@@ -488,12 +493,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-            try:
-                played_duration = self.getTotalTime()
-                if played_duration > 0.0:
-                    self.duration = played_duration
-            except Exception:
-                pass
+            self._cache_played_duration()
             # If getTime() is gone (playback already stopped) the cached sample
             # is all we have. A natural end and a truncated read are then
             # indistinguishable, and wall time is not playback time (a stalled
@@ -768,8 +768,7 @@ def run_service() -> None:
                         ):
                             player.seekTime(intro_end)
                             player.intro_skipped = True
-                    if player.duration <= 0.0:
-                        player.duration = player.getTotalTime()
+                    player._cache_played_duration()
                     if _tick % 5 == 0 and player.item_id:
                         notify_daemon(
                             {

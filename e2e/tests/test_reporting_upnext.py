@@ -280,9 +280,21 @@ def test_playback_ended_refreshes_stale_position_before_classifying(
         EventName="TimeUpdate", PositionTicks=60 * TICKS,
     )
 
-    # Natural end: stop the loop from resampling (isPlayingVideo false) and only
-    # then move getTime to the true end, so the cached position is still 60s.
+    # Natural end: stop the loop resampling, then deterministically wait until
+    # the loop observes isPlayingVideo() == False before moving getTime to the
+    # true end. The loop is single-threaded, so an iteration that recorded False
+    # has already finished any earlier getTime() call; current_pos therefore
+    # stays at the stale 60s until onPlayBackEnded() refreshes it.
+    seen = len(recorder.player_calls)
     recorder.player_values["isPlayingVideo"] = False
+
+    def loop_observed_stop():
+        return any(
+            call["method"] == "isPlayingVideo" and call["result"] is False
+            for call in recorder.player_calls[seen:]
+        )
+
+    _poll(loop_observed_stop, what="service loop observing isPlayingVideo() == False")
     recorder.player_values["getTime"] = DURATION
     runner.player.onPlayBackEnded()
 

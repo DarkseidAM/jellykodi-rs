@@ -419,6 +419,60 @@ class UpNextServiceTest(KodiTest):
         })
         self.assertEqual(self.properties, {})
 
+    def test_playback_end_uses_cached_source_duration_when_eof_reads_fail(self):
+        # The playback loop caches getTotalTime(), so self.duration is the played
+        # source's length, not item metadata. With both EOF reads failing, 88s of
+        # a cached 90s source completes even though metadata says 100s.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "1080p WEB-DL",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.version_hdr": "",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 88.0
+        player.duration = 90.0  # cached from getTotalTime() while playing
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 90.0,
+            "duration": 90.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_cache_played_duration_overrides_metadata(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0  # item metadata
+        player.getTotalTime = Mock(return_value=90.0)  # played source length
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 90.0)
+
+    def test_cache_played_duration_keeps_metadata_when_unknown(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0
+        player.getTotalTime = Mock(return_value=0.0)
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 100.0)
+
+    def test_cache_played_duration_keeps_duration_when_player_raises(self):
+        player = self.service.UnifiedJellyPlayer()
+        player.duration = 100.0
+        player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
+        player._cache_played_duration()
+        self.assertEqual(player.duration, 100.0)
+
     def test_playback_end_stays_stopped_when_progress_unknown(self):
         # A truncated read can fire onPlayBackEnded() while getTime() is gone and
         # the cached position is stale (a stalled stream can sit on an old
