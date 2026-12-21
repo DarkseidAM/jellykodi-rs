@@ -20,6 +20,10 @@ import xbmcvfs
 ADDON = xbmcaddon.Addon()
 # Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
 COMPLETED_THRESHOLD = 0.90
+# run_service() samples the player position every waitForAbort(2.0) seconds.
+# Bounds how far the cached position can lag the real end when getTime() is
+# unavailable at onPlayBackEnded().
+POSITION_SAMPLE_INTERVAL = 2.0
 xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
@@ -484,8 +488,10 @@ class UnifiedJellyPlayer(xbmc.Player):
             # the service loop samples every 2s, so a natural end (especially of
             # a short item) can otherwise look premature, and a multi-version
             # item's stored length can differ from the source that played.
+            live_pos = False
             try:
                 self.current_pos = self.getTime()
+                live_pos = True
             except RuntimeError:
                 pass
             try:
@@ -494,10 +500,26 @@ class UnifiedJellyPlayer(xbmc.Player):
                     self.duration = played_duration
             except Exception:
                 pass
-            premature = (
-                self.duration > 0.0
-                and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
-            )
+            if live_pos:
+                premature = (
+                    self.duration > 0.0
+                    and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
+                )
+            else:
+                # getTime() is gone once playback stops, so the cached sample can
+                # be up to one poll interval behind the real end. If the end is
+                # within that window, a natural completion and a late sample are
+                # indistinguishable — treat it as completed rather than stranding
+                # a finished title as partially watched.
+                near_end = (
+                    self.duration > 0.0
+                    and (self.duration - self.current_pos) <= POSITION_SAMPLE_INTERVAL
+                )
+                premature = (
+                    self.duration > 0.0
+                    and not near_end
+                    and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
+                )
             if premature:
                 xbmc.log(
                     f"[jellykodi] onPlayBackEnded premature EOF item_id={self.item_id} "

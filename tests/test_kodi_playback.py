@@ -448,6 +448,40 @@ class UpNextServiceTest(KodiTest):
         })
         self.assertEqual(self.properties, {})
 
+    def test_playback_end_treats_near_end_as_completed_when_player_raises(self):
+        # getTime() can raise once playback stops. If the last cached sample is
+        # within one poll interval of the end, a natural end and a late sample
+        # are indistinguishable, so complete the item instead of stranding a
+        # finished short title as partially watched.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "Short",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.version_hdr": "",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 13.2  # last sample, 1.8s short of a 15s item (88%)
+        player.duration = 15.0
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(return_value=15.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "Short", "1080", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 15.0,
+            "duration": 15.0,
+        })
+        self.assertEqual(self.properties, {})
+
     def test_old_session_cleanup_preserves_new_episode_properties(self):
         self.properties.update({
             "jellykodi.item_id": "next",
