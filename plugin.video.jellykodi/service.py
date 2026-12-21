@@ -20,10 +20,6 @@ import xbmcvfs
 ADDON = xbmcaddon.Addon()
 # Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
 COMPLETED_THRESHOLD = 0.90
-# run_service() waits this long between iterations; the actual age of the last
-# position sample is tracked separately (pos_sampled_at) because loop work such
-# as notify_daemon() can block past the wait.
-POSITION_SAMPLE_INTERVAL = 2.0
 xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
@@ -283,17 +279,11 @@ class UnifiedJellyPlayer(xbmc.Player):
     def __init__(self) -> None:
         super().__init__()
         self.current_pos = 0.0
-        self.pos_sampled_at = time.monotonic()
         self.duration = 0.0
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
         self.intro_skipped = False
-
-    def _mark_position(self, pos: float) -> None:
-        """Record a player-provided position and when it was sampled."""
-        self.current_pos = pos
-        self.pos_sampled_at = time.monotonic()
 
     def _capture_ids(self) -> None:
         try:
@@ -326,16 +316,16 @@ class UnifiedJellyPlayer(xbmc.Player):
             self._capture_ids()
             if self.item_id:
                 try:
-                    self._mark_position(self.getTime())
+                    self.current_pos = self.getTime()
                 except RuntimeError:
-                    self._mark_position(0.0)
+                    self.current_pos = 0.0
                 try:
                     win = xbmcgui.Window(10000)
                     req_offset = float(win.getProperty("jellykodi.start_offset") or 0.0)
                     if req_offset > 5.0 and self.current_pos < 3.0:
                         xbmc.log(f"[jellykodi] onAVStarted seeking to start_offset={req_offset}", xbmc.LOGINFO)
                         self.seekTime(req_offset)
-                        self._mark_position(req_offset)
+                        self.current_pos = req_offset
                 except Exception as exc:
                     xbmc.log(f"[jellykodi] seekTime error: {exc}", xbmc.LOGWARNING)
                 notify_daemon(
@@ -394,10 +384,10 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         if time:
-            self._mark_position(float(time) / 1000.0)
+            self.current_pos = float(time) / 1000.0
         else:
             try:
-                self._mark_position(self.getTime())
+                self.current_pos = self.getTime()
             except RuntimeError:
                 pass
         try:
@@ -426,7 +416,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         try:
-            self._mark_position(self.getTime())
+            self.current_pos = self.getTime()
         except RuntimeError:
             pass
         if self.item_id:
@@ -446,7 +436,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         try:
-            self._mark_position(self.getTime())
+            self.current_pos = self.getTime()
         except RuntimeError:
             pass
         if self.item_id:
@@ -494,10 +484,8 @@ class UnifiedJellyPlayer(xbmc.Player):
             # the service loop samples every 2s, so a natural end (especially of
             # a short item) can otherwise look premature, and a multi-version
             # item's stored length can differ from the source that played.
-            live_pos = False
             try:
-                self._mark_position(self.getTime())
-                live_pos = True
+                self.current_pos = self.getTime()
             except RuntimeError:
                 pass
             try:
@@ -506,27 +494,16 @@ class UnifiedJellyPlayer(xbmc.Player):
                     self.duration = played_duration
             except Exception:
                 pass
-            if live_pos:
-                premature = (
-                    self.duration > 0.0
-                    and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
-                )
-            else:
-                # The cached sample's age bounds how far playback could have
-                # advanced since it was taken (loop work such as notify_daemon()
-                # can block past the wait). If the end is within that span, a
-                # natural completion cannot be ruled out, so treat it as ended
-                # rather than stranding a finished title as partially watched.
-                sample_age = max(0.0, time.monotonic() - self.pos_sampled_at)
-                near_end = (
-                    self.duration > 0.0
-                    and (self.duration - self.current_pos) <= sample_age
-                )
-                premature = (
-                    self.duration > 0.0
-                    and not near_end
-                    and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
-                )
+            # If getTime() is gone (playback already stopped) the cached sample
+            # is all we have. A natural end and a truncated read are then
+            # indistinguishable, and wall time is not playback time (a stalled
+            # stream can sit on an old position for a long while), so fall back
+            # to the plain threshold instead of guessing that a low position
+            # reached the end. That keeps the original truncated-stream fix.
+            premature = (
+                self.duration > 0.0
+                and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
+            )
             if premature:
                 xbmc.log(
                     f"[jellykodi] onPlayBackEnded premature EOF item_id={self.item_id} "
@@ -780,7 +757,7 @@ def run_service() -> None:
                 if not player.item_id:
                     player._capture_ids()
                 try:
-                    player._mark_position(player.getTime())
+                    player.current_pos = player.getTime()
                     if _setting_on("intro_skip") and not player.intro_skipped:
                         win = xbmcgui.Window(10000)
                         intro_end = float(win.getProperty("jellykodi.intro_end") or 0)
@@ -870,7 +847,7 @@ def run_service() -> None:
                                 "[jellykodi] widget generation advanced; refreshed container",
                                 xbmc.LOGINFO,
                             )
-            if monitor.waitForAbort(POSITION_SAMPLE_INTERVAL):
+            if monitor.waitForAbort(2.0):
                 break
     finally:
         # Only stop a daemon we spawned. Adopted/external daemons keep running
