@@ -222,6 +222,36 @@ def test_reporting_lifecycle_playing_progress_stopped(service_runner, recorder, 
     assert stopped["PositionTicks"] == 75 * TICKS
 
 
+def test_premature_playback_ended_reports_current_position(service_runner, recorder, fake_jellyfin):
+    """A truncated HTTP stream makes Kodi fire onPlayBackEnded() well short of
+    completion; the shim must report the real position instead of duration."""
+    runner = service_runner
+    _set_session(recorder)
+    recorder.player_values.update({
+        "isPlayingVideo": True,
+        "getPlayingFile": "",
+        "getTotalTime": DURATION,
+        "getTime": 0.0,
+    })
+
+    runner.player.onAVStarted()
+    _wait_report(fake_jellyfin, "/Sessions/Playing", ITEM)
+
+    recorder.player_values["getTime"] = 60.0
+    runner.player.onPlayBackSeek(60_000, 60_000)
+    _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Progress", ITEM,
+        EventName="TimeUpdate", PositionTicks=60 * TICKS,
+    )
+
+    runner.player.onPlayBackEnded()
+    stopped = _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Stopped", ITEM, PositionTicks=60 * TICKS,
+    )
+    assert stopped["ItemId"] == ITEM
+    assert stopped["PositionTicks"] == 60 * TICKS
+
+
 # --------------------------------------------- Step 3: stale-callback session guard
 
 

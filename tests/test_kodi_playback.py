@@ -285,6 +285,68 @@ class UpNextServiceTest(KodiTest):
                         play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
                 self.assertEqual(self.properties, {})
 
+    def test_premature_playback_end_reports_current_pos_and_skips_play_next(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        for pos, duration in ((3331.0, 5499.0), (89.9, 100.0), (0.0, 100.0)):
+            with self.subTest(pos=pos, duration=duration):
+                self.properties.update({
+                    "jellykodi.item_id": "current",
+                    "jellykodi.series_id": "show",
+                    "jellykodi.version_name": "4K Remux",
+                    "jellykodi.version_tier": "2160",
+                    "jellykodi.version_hdr": "dolbyvision",
+                })
+                self.service.notify_daemon.reset_mock()
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                player.current_pos = pos
+                player.duration = duration
+                with patch.object(self.service, "_play_next") as play_next:
+                    player.onPlayBackEnded()
+                    play_next.assert_not_called()
+                self.service.notify_daemon.assert_called_once_with({
+                    "event": "stopped",
+                    "item_id": "current",
+                    "media_source_id": "",
+                    "play_session_id": "",
+                    "pos": pos,
+                    "duration": duration,
+                })
+                self.assertEqual(self.properties, {})
+
+    def test_completed_playback_end_reports_duration_and_autoplays(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        for pos, duration in ((90.0, 100.0), (98.5, 100.0)):
+            with self.subTest(pos=pos, duration=duration):
+                self.properties.update({
+                    "jellykodi.item_id": "current",
+                    "jellykodi.series_id": "show",
+                    "jellykodi.version_name": "4K Remux",
+                    "jellykodi.version_tier": "2160",
+                    "jellykodi.version_hdr": "dolbyvision",
+                })
+                self.service.notify_daemon.reset_mock()
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                player.current_pos = pos
+                player.duration = duration
+                with patch.object(self.service, "_play_next") as play_next:
+                    player.onPlayBackEnded()
+                    play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+                self.service.notify_daemon.assert_called_once_with({
+                    "event": "ended",
+                    "item_id": "current",
+                    "media_source_id": "",
+                    "play_session_id": "",
+                    "pos": duration,
+                    "duration": duration,
+                })
+                self.assertEqual(self.properties, {})
+
     def test_old_session_cleanup_preserves_new_episode_properties(self):
         self.properties.update({
             "jellykodi.item_id": "next",

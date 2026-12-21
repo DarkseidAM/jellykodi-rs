@@ -18,6 +18,8 @@ import xbmcgui
 import xbmcvfs
 
 ADDON = xbmcaddon.Addon()
+# Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
+COMPLETED_THRESHOLD = 0.90
 xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
@@ -476,13 +478,31 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         if self.item_id:
+            # Kodi also fires onPlayBackEnded() when a truncated HTTP read hits
+            # EOF mid-stream; avoid marking unwatched media completed or skipping
+            # ahead to the next episode.
+            premature = (
+                self.duration > 0.0
+                and (self.current_pos / self.duration) < COMPLETED_THRESHOLD
+            )
+            if premature:
+                xbmc.log(
+                    f"[jellykodi] onPlayBackEnded premature EOF item_id={self.item_id} "
+                    f"pos={self.current_pos:.1f}s dur={self.duration:.1f}s; reporting stopped",
+                    xbmc.LOGWARNING,
+                )
+                event = "stopped"
+                report_pos = self.current_pos
+            else:
+                event = "ended"
+                report_pos = self.duration if self.duration > 0.0 else self.current_pos
             notify_daemon(
                 {
-                    "event": "ended",
+                    "event": event,
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
-                    "pos": self.duration if self.duration > 0.0 else self.current_pos,
+                    "pos": report_pos,
                     "duration": self.duration,
                 }
             )
@@ -509,7 +529,13 @@ class UnifiedJellyPlayer(xbmc.Player):
                 upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
             except Exception:
                 pass
-            if item_id and series_id and _setting_on("play_next") and not upnext_installed:
+            if (
+                not premature
+                and item_id
+                and series_id
+                and _setting_on("play_next")
+                and not upnext_installed
+            ):
                 _play_next(item_id, series_id, version_name, version_tier, version_hdr)
 
     def onPlayBackError(self) -> None:
