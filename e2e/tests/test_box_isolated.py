@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import pathlib
 import struct
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -69,6 +74,9 @@ def test_unit_name_for_temp_and_sandbox_command():
     assert "PrivateTmp=yes" in cmd
     assert "InaccessiblePaths=/storage/.kodi /storage/backup" in cmd
     assert f"BindPaths={remote_temp}/run:/tmp/run" in cmd
+    assert "After=jellykodi-e2e-AbC123-bridge.service" in cmd
+    assert "BindsTo=jellykodi-e2e-AbC123-bridge.service" in cmd
+    assert "Requisite=jellykodi-e2e-AbC123-bridge.service" in cmd
     assert "ReadWritePaths=/tmp" not in cmd
     assert "RuntimeMaxSec=300" in cmd
     assert f"ExecStopPost=+/bin/rm -rf {remote_temp}/run" in cmd
@@ -87,6 +95,8 @@ def test_unit_name_for_temp_and_sandbox_command():
     assert f"BindPaths={remote_temp}/bridge:/tmp/bridge {remote_temp}/run:/tmp/run" in bridge
     assert "python3 -c" in bridge and "/tmp/bridge/bridge.sock" in bridge
     assert "/tmp/run/jellykodi.sock" in bridge
+    assert isolated.GLOBAL_LOCK in bridge
+    assert "fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)" in isolated.BRIDGE_PY
     assert f"ExecStopPost=+/bin/rm -rf {remote_temp}/bridge" in bridge
     assert "RuntimeMaxSec=300" in bridge
 
@@ -111,6 +121,8 @@ def test_locked_temp_command_allocates_and_holds_flock():
     assert "/tmp/" not in isolated.GLOBAL_LOCK
     assert isolated.GLOBAL_LOCK in cmd
     assert "exec 9>>" in cmd and "flock -n 9" in cmd and "echo BUSY" in cmd
+    assert f"chown root:{isolated.BRIDGE_GROUP}" in cmd
+    assert "chmod 0660" in cmd
     assert "ActiveState" in cmd and "LoadState" in cmd
     assert "$unit\" \"$unit-bridge\"" in cmd
     assert "active|activating|deactivating|reloading" in cmd
@@ -119,6 +131,43 @@ def test_locked_temp_command_allocates_and_holds_flock():
     assert "exec flock -x \"$d\"" in cmd
     assert "echo locked" in cmd
     assert "HUP TERM INT PIPE" in cmd
+
+
+def test_bridge_atomically_acquires_global_lock(tmp_path):
+    lock = tmp_path / "global.lock"
+    lock.write_text("", encoding="utf-8")
+    listen = tmp_path / "bridge.sock"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", isolated.BRIDGE_PY, str(listen),
+         str(tmp_path / "target.sock"), str(lock)]
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not listen.exists():
+            assert proc.poll() is None, f"bridge exited early: {proc.returncode}"
+            assert time.monotonic() < deadline, "bridge did not bind listener"
+            time.sleep(0.02)
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc2 = subprocess.Popen(
+            [sys.executable, "-c", isolated.BRIDGE_PY, str(tmp_path / "b2.sock"),
+             str(tmp_path / "t2.sock"), str(lock)]
+        )
+        assert proc2.wait(timeout=10) != 0
+        assert not (tmp_path / "b2.sock").exists()
+    finally:
+        os.close(fd)
 
 
 def test_validate_snapshot_requires_numeric_db_stat_evidence():

@@ -18,7 +18,7 @@ All tiers are driven by `scripts/e2e.sh <tier>` from the repo root:
 
 | Command | What it runs | What it proves |
 | --- | --- | --- |
-| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (93 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
+| `scripts/e2e.sh tier0` | `cargo build` + `python3 -m pytest e2e/tests -q` | The **host black-box suite** (94 tests): the real daemon binary and the real addon Python (`default.py`/`service.py`) run headless against the fake Jellyfin. Covers full sync (`MyVideos150.db` correctness: multi-library series merged into one `tvshow`, multi-version rows in `videoversion`/`videoversiontype`, boxset links, `version.idVersion` 150), delta sync (`KodiSyncQueue` played/unplayed, additions, removals, lowercase `/getItems` fallback, 404-deletes-mapping, fast WebSocket reconnect), `EVENT stopped` optimistic Continue Watching, `PLAY` source resolution + Up Next payload, playback reporting with session guards, daemon restart / offline / timeout resilience, widget behaviour, and every documented IPC command over the real Unix socket. |
 | `scripts/e2e.sh parity` | `python3 -m pytest e2e/parity -q` | **Shape-only fake-vs-real parity** (15 tests): the fake Jellyfin must produce every shape entry the real Jellyfin 12 server produced (missing entries fail; extra fake entries only warn). Shapes are `"<json.path>:<type>"` strings — **never values**. |
 | `scripts/e2e.sh kodi` | `bash e2e/kodi_container/run.sh` | **Real-Kodi-in-Docker tier**: builds a tier image, runs the fake Jellyfin and real Kodi as containers on a dedicated bridge network (only Kodi's webserver is published, on host loopback), waits (bounded) for `JSONRPC.Version`, then drives Kodi over JSON-RPC (`drive.py`). Teardown removes only the containers/network this run created; the machine's production Docker stack is untouched. |
 | `scripts/e2e.sh box` | `scripts/e2e.sh box` (set `BINARY=<path>` to pin a binary; see below) | **Isolated CoreELEC box tier**: starts the candidate aarch64 daemon as a sandboxed `nobody` systemd transient unit in a fresh `/tmp` temp directory on the box, against a runner-hosted fake Jellyfin (SSH reverse tunnel) and fake Kodi APIs (existing `xbmc*` stubs), with temp config/socket/DB/staging/map paths. Proves the candidate runs on the real CoreELEC device without modifying or playing on the live Kodi installation. |
@@ -63,7 +63,7 @@ e2e/
   fixtures/
     library.py           # fabricated library (movies, multi-library series, multi-version, boxsets…)
     shapes/              # committed real-server shape snapshots (shape strings only)
-  tests/                 # Tier 0 host suite (93 tests)
+  tests/                 # Tier 0 host suite (94 tests)
   parity/                # capture_shapes.py (live capture) + test_parity.py (offline comparison)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker tier
   box/                   # isolated.py — isolated remote-daemon CoreELEC box tier
@@ -168,7 +168,9 @@ live Kodi install:
    its systemd status is unavailable, so a dropped holder cannot allow overlap)
    and an exclusive
    `flock` on the fresh
-   directory through a persistent SSH holder for the entire run, then copies the
+   directory through a persistent SSH holder during setup (released before the
+   bridge starts; the bridge unit then atomically acquires the global lock for
+   its lifetime), then copies the
    aarch64 binary, a generated `config.json`, and an empty generated
    `MyVideos150.db` into its `run/` subtree (`run/` is mode `0711` owned by
    nobody so the distinct bridge identity can traverse to the socket) and starts
@@ -187,11 +189,15 @@ live Kodi install:
    `systemd-network` (`User=systemd-network`/`Group=systemd-network`, uid 193;
    not the candidate's uid 65534). Its Unix socket lives in a `0700` `bridge/`
    dir owned by `systemd-network` under the root-only temp tree the candidate
-   cannot reach; the bridge connects to the daemon's `0666` socket through the
-   `0711` run dir and forwards the runner's SSH local socket to it. The
-   distinct UID, `InaccessiblePaths`, and single-run global lock mean a
-   candidate cannot replace the SSH-facing endpoint (including via
-   `/proc/<bridge-pid>/root`) or overlap another run's loopback fake Jellyfin.
+   cannot reach; the listener socket is mode `0600`. The bridge connects to the
+   daemon's `0666` socket through the `0711` run dir, forwards the runner's SSH
+   local socket to it, and atomically acquires the global run lock for its own
+   lifetime (exiting if another run owns it). The daemon unit is
+   bound with `After`/`BindsTo`/`Requisite` to the bridge unit so it cannot
+   outlive or start without the bridge. The distinct UID, `InaccessiblePaths`,
+   and atomic global lock mean a candidate cannot replace the SSH-facing
+   endpoint (including via `/proc/<bridge-pid>/root`) or overlap another run's
+   loopback fake Jellyfin.
    It then runs the candidate binary under its unit and waits for `STATUS` plus
    full-sync completion via the forwarded socket.
 4. Imitates Kodi's Python APIs on the runner with `e2e.harness.kodi_stubs` and
@@ -211,17 +217,17 @@ live Kodi install:
    references live paths.
 6. Normally stops only this run's daemon and bridge transient units (each stop
    attempted independently and fail-closed, even if the other errors), removes
-   only the host temp dir, releases the directory flock, closes the SSH
-   tunnels, stops fake Jellyfin, and removes the local temp dir. If SSH fails
-   during cleanup, the stop attempts can fail and the remote directory is left
-   in place: the run reports the `cleanup.*` failure, the units self-expire via
-   `RuntimeMaxSec`, and a later run may reclaim the old directory only after
-   acquiring its flock (active runs hold it) and confirming both the daemon and
-   bridge units report recognized non-active, non-loaded
-   `ActiveState`/`LoadState` values; failed or unavailable status queries leave
-   the dir in place. SIGTERM/SIGINT are deferred during cleanup so a signal does
-   not skip the stop attempts. Releasing the holder also releases the global
-   box-run lock.
+   only the host temp dir, closes the SSH tunnels, stops fake Jellyfin, and
+   removes the local temp dir. If SSH fails during cleanup, the stop attempts
+   can fail and the remote directory is left in place: the run reports the
+   `cleanup.*` failure, the units self-expire via `RuntimeMaxSec`, and a later
+   run may reclaim the old directory only after acquiring its flock (setup
+   holds it) and confirming both the daemon and bridge units report recognized
+   non-active, non-loaded `ActiveState`/`LoadState` values; failed or
+   unavailable status queries leave the dir in place. SIGTERM/SIGINT are
+   deferred during cleanup so a signal does not skip the stop attempts. The
+   setup holder is released before launch; stopping the bridge releases the
+   global box-run lock.
 
 There is **no playback leg**, no `KODI_RPC_*` credential use, no Kodi
 stop/start, no addon copy into `/storage/.kodi/addons`, and no backup/rollback step — a failed run

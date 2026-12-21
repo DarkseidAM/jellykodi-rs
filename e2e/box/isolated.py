@@ -76,8 +76,22 @@ ADDON_SHA_RE = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
 ACTIVE_UNIT_STATES = ("active", "activating", "deactivating", "reloading")
 REQUIRED_SNAPSHOT_FIELDS = ("kodi_active", "kodi_pid", "addon_sha")
 _HELPER_UNITS = itertools.count(1)
-BRIDGE_PY = """import os, socket, sys, threading
-listen_path = sys.argv[1]; target = sys.argv[2]
+BRIDGE_PY = """import fcntl, os, socket, sys, threading, time
+listen_path = sys.argv[1]; target = sys.argv[2]; lock_path = sys.argv[3]
+lock_fd = os.open(lock_path, os.O_RDWR)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    deadline = time.monotonic() + 3.0
+    while True:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            pass
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     os.unlink(listen_path)
@@ -199,7 +213,11 @@ with open("/tmp/e2e-snapshot.db", "rb") as f:
 LOCKED_TEMP_SCRIPT = (
     "set -eu\n"
     "umask 077\n"
-    f"exec 9>>{GLOBAL_LOCK}\n"
+    f"f={GLOBAL_LOCK}\n"
+    "{ [ -e \"$f\" ] || : > \"$f\"; }\n"
+    f"chown root:{BRIDGE_GROUP} \"$f\"\n"
+    "chmod 0660 \"$f\"\n"
+    "exec 9>>\"$f\"\n"
     "if ! flock -n 9; then echo BUSY; exit 75; fi\n"
     "for d in /tmp/jellykodi-e2e-*; do\n"
     "  [ -d \"$d\" ] || continue\n"
@@ -403,6 +421,9 @@ def systemd_run_command(unit: str, remote_temp: str) -> str:
         "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
         f"BindPaths={run_dir}:{SERVICE_TEMP}",
+        f"After={unit}-bridge.service",
+        f"BindsTo={unit}-bridge.service",
+        f"Requisite={unit}-bridge.service",
         "RuntimeMaxSec=300",
         "TimeoutStopSec=10",
         f"ExecStopPost=+/bin/rm -rf {run_dir}",
@@ -444,7 +465,7 @@ def bridge_run_command(unit: str, remote_temp: str) -> str:
     args.extend([
         "/bin/sh", "-c",
         f"exec python3 -c {shlex.quote(BRIDGE_PY)} /tmp/bridge/bridge.sock "
-        f"{SERVICE_TEMP}/jellykodi.sock",
+        f"{SERVICE_TEMP}/jellykodi.sock {shlex.quote(GLOBAL_LOCK)}",
     ])
     return " ".join(shlex.quote(arg) for arg in args)
 
@@ -690,6 +711,17 @@ def ensure_lock_holder(proc: subprocess.Popen | None) -> None:
         raise RuntimeError("staging lock holder is no longer running; aborting setup")
 
 
+def release_lock_holder(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def require_root_ssh(uid_output: str) -> None:
     uid = uid_output.strip()
     if uid != "0":
@@ -802,9 +834,10 @@ def main() -> int:
             f"chown -R {SANDBOX_UID}:{SANDBOX_UID} {shlex.quote(run_host)}"
         )
         ensure_lock_holder(lock_proc)
+        release_lock_holder(lock_proc)
+        lock_proc = None
 
         box.run(bridge_run_command(unit, remote_temp), timeout=30)
-        ensure_lock_holder(lock_proc)
         bridge_sock = f"{bridge_host}/bridge.sock"
         deadline = time.monotonic() + 15
         while box.run(
@@ -942,12 +975,8 @@ def main() -> int:
                         tunnel.kill()
             except Exception as exc:  # noqa: BLE001
                 check("cleanup.remote", False, str(exc))
-        if lock_proc is not None and lock_proc.poll() is None:
-            lock_proc.terminate()
-            try:
-                lock_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                lock_proc.kill()
+        if lock_proc is not None:
+            release_lock_holder(lock_proc)
         try:
             box.close()
         except Exception:  # noqa: BLE001

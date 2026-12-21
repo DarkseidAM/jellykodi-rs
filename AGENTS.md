@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (93 tests)
+  tests/                 # Tier 0 host suite (94 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -113,7 +113,7 @@ independently. Never commit their values.
 `e2e/box/isolated.py` is a non-mutating check of the candidate aarch64 binary
 on the CoreELEC box. It SSHes in, creates a fresh root-owned `/tmp/jellykodi-e2e-*`
 dir (`mktemp -d`, mode 0700) while holding the global box-run lock plus an
-exclusive `flock` on that dir for the whole run, with a `nobody`-owned `run/`
+exclusive `flock` on that dir during setup, with a `nobody`-owned `run/`
 subtree (mode `0711` so the bridge can traverse to the socket) and a
 `systemd-network`-owned `bridge/` subtree (`0700`), copies the binary plus a
 generated temp `config.json` + empty `MyVideos150.db` into `run/`, and starts
@@ -125,14 +125,16 @@ with
 `ExecStopPost=+/bin/rm -rf <host-temp>/run`. The private `/tmp` plus per-run
 bind means concurrent runs cannot see or alter each other's fixtures. Every
 daemon path lives inside `/tmp/run` (socket, `kodi_db_dir`, `staging_dir`, map
-DB, log). Each run holds the global `/run/jellykodi-e2e-global.lock` (root-only
-`/run`, mode 0600) plus an exclusive `flock` on its staging dir from `mktemp`
-through cleanup; a second
-concurrent box run fails `BUSY` (no overlap), and admissions also fail `BUSY`
-if any existing staging dir's daemon or bridge unit is still active or its
-status is unavailable (covering holder-SSH loss while detached units remain
-alive). Setup aborts if the lock-holder SSH session dies before the
-bridge/daemon units take ownership. A second
+DB, log). During setup a persistent SSH holder holds the global
+`/run/jellykodi-e2e-global.lock` (root:systemd-network, mode 0660) plus an
+exclusive `flock` on the staging dir. Before starting the bridge the holder is
+released; the bridge unit atomically acquires the global lock itself
+(nonblocking with a brief retry) and holds it for its lifetime, failing if
+another run owns it. The daemon unit has `After`/`BindsTo`/`Requisite` on the
+bridge unit, so it cannot start without the bridge and stops if the bridge
+stops. Admissions fail `BUSY` if the global lock is held or if any existing
+staging dir's daemon or bridge unit is still active or its status is
+unavailable. A second
 sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct
 `systemd-network` identity (uid/gid 193, not the candidate's 65534) and listens
 on `bridge/bridge.sock` (mode 0600 inside the `systemd-network`-owned `bridge/`
@@ -152,8 +154,9 @@ Artifact reads (`daemon.log`) run inside the same nobody sandbox via
 backup (`sqlite3.Connection.backup`) inside that sandbox before the runner
 evaluates counts, so candidate-created symlinks cannot reach live or root-only
 files and DB/WAL writes cannot produce a mixed snapshot. Old staging dirs
-(>15 min) are reclaimed only after taking the directory flock (so active runs
-are skipped) and confirming complete, recognized `ActiveState`/`LoadState`
+(>15 min) are reclaimed only after taking the directory flock (setup holds it;
+active units are skipped by the unit-state checks) and confirming complete,
+recognized `ActiveState`/`LoadState`
 values for both the daemon and bridge units are non-active/not-loaded; status
 queries fail closed. SIGTERM and SIGINT are deferred during cleanup so both
 units stop and both temp subtrees are removed, with each unit stop attempted
