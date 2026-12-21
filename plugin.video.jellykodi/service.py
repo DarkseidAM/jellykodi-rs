@@ -480,7 +480,20 @@ class UnifiedJellyPlayer(xbmc.Player):
         if self.item_id:
             # Kodi also fires onPlayBackEnded() when a truncated HTTP read hits
             # EOF mid-stream; avoid marking unwatched media completed or skipping
-            # ahead to the next episode.
+            # ahead to the next episode. Re-read the live position/length first:
+            # the service loop samples every 2s, so a natural end (especially of
+            # a short item) can otherwise look premature, and a multi-version
+            # item's stored length can differ from the source that played.
+            try:
+                self.current_pos = self.getTime()
+            except RuntimeError:
+                pass
+            try:
+                played_duration = self.getTotalTime()
+                if played_duration > 0.0:
+                    self.duration = played_duration
+            except Exception:
+                pass
             premature = (
                 self.duration > 0.0
                 and (self.current_pos / self.duration) < COMPLETED_THRESHOLD

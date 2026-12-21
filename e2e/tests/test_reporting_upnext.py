@@ -252,6 +252,48 @@ def test_premature_playback_ended_reports_current_position(service_runner, recor
     assert stopped["PositionTicks"] == 60 * TICKS
 
 
+def test_playback_ended_refreshes_stale_position_before_classifying(
+    service_runner, recorder, fake_jellyfin
+):
+    """A natural end can land after the loop's last 2s sample, leaving the cached
+    position below the completion threshold. With playback no longer flagged as
+    playing the loop stops resampling, so the cached position stays at the seek
+    point; the callback must still read the live getTime() (the true end) and
+    report completion at duration instead of a premature stop."""
+    runner = service_runner
+    _set_session(recorder)
+    recorder.player_values.update({
+        "isPlayingVideo": True,
+        "getPlayingFile": "",
+        "getTotalTime": DURATION,
+        "getTime": 0.0,
+    })
+
+    runner.player.onAVStarted()
+    _wait_report(fake_jellyfin, "/Sessions/Playing", ITEM)
+
+    # Seek to 60s so the cached position lags a later natural end.
+    recorder.player_values["getTime"] = 60.0
+    runner.player.onPlayBackSeek(60_000, 60_000)
+    _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Progress", ITEM,
+        EventName="TimeUpdate", PositionTicks=60 * TICKS,
+    )
+
+    # Natural end: stop the loop from resampling (isPlayingVideo false) and only
+    # then move getTime to the true end, so the cached position is still 60s.
+    recorder.player_values["isPlayingVideo"] = False
+    recorder.player_values["getTime"] = DURATION
+    runner.player.onPlayBackEnded()
+
+    stopped = _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Stopped", ITEM,
+        PositionTicks=int(DURATION) * TICKS,
+    )
+    assert stopped["ItemId"] == ITEM
+    assert stopped["PositionTicks"] == int(DURATION) * TICKS
+
+
 # --------------------------------------------- Step 3: stale-callback session guard
 
 
