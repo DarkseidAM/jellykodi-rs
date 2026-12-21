@@ -199,6 +199,24 @@ def test_fake_next_up_stays_within_the_in_progress_series():
     asyncio.run(run())
 
 
+def test_fake_next_up_emits_last_played_date_string():
+    async def run():
+        library = build_library()
+        fake = await start_fake(library)
+        try:
+            # Real JF 12 serializes UserData.LastPlayedDate (a string) on NextUp
+            # items with play history; the fake must model that leaf too or the
+            # live-parity shape check fails on Items[].UserData.LastPlayedDate:str.
+            items = _get(fake.base_url + "/Shows/NextUp")["Items"]
+            assert items, "expected at least one NextUp item"
+            for item in items:
+                value = item["UserData"].get("LastPlayedDate")
+                assert isinstance(value, str) and value, item["Id"]
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
 def test_fake_next_up_enable_resumable_has_observable_effect():
     async def run():
         library = build_library()
