@@ -96,6 +96,7 @@ def test_unit_name_for_temp_and_sandbox_command():
     assert "python3 -c" in bridge and "/tmp/bridge/bridge.sock" in bridge
     assert "/tmp/run/jellykodi.sock" in bridge
     assert isolated.GLOBAL_LOCK in bridge
+    assert f"ReadWritePaths={isolated.GLOBAL_LOCK}" in bridge
     assert "fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)" in isolated.BRIDGE_PY
     assert f"ExecStopPost=+/bin/rm -rf {remote_temp}/bridge" in bridge
     assert "RuntimeMaxSec=300" in bridge
@@ -168,6 +169,62 @@ def test_bridge_atomically_acquires_global_lock(tmp_path):
         assert not (tmp_path / "b2.sock").exists()
     finally:
         os.close(fd)
+
+
+def _spawn_local_lock_holder(path: pathlib.Path) -> subprocess.Popen:
+    code = (
+        "import fcntl, os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    assert proc.stdout.readline().strip() == "locked"
+    return proc
+
+
+def test_holder_disconnect_second_admission_blocks_old_bridge_launch(tmp_path):
+    lock = tmp_path / "global.lock"
+    lock.write_text("", encoding="utf-8")
+    listen = tmp_path / "bridge.sock"
+
+    # First run's setup holder owns the global lock, then disconnects.
+    holder = _spawn_local_lock_holder(lock)
+    isolated.release_lock_holder(holder)
+    assert holder.poll() is not None
+
+    # Second admission wins the released global lock.
+    second = _spawn_local_lock_holder(lock)
+    try:
+        # First run now tries to launch its bridge; it must not bind.
+        bridge = subprocess.Popen(
+            [sys.executable, "-c", isolated.BRIDGE_PY, str(listen),
+             str(tmp_path / "target.sock"), str(lock)]
+        )
+        assert bridge.wait(timeout=10) != 0
+        assert not listen.exists()
+    finally:
+        isolated.release_lock_holder(second)
+
+    # Once the second run releases the lock, a bridge can launch normally.
+    ok_listen = tmp_path / "bridge-ok.sock"
+    bridge_ok = subprocess.Popen(
+        [sys.executable, "-c", isolated.BRIDGE_PY, str(ok_listen),
+         str(tmp_path / "target.sock"), str(lock)]
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not ok_listen.exists():
+            assert bridge_ok.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+    finally:
+        bridge_ok.terminate()
+        bridge_ok.wait(timeout=5)
 
 
 def test_validate_snapshot_requires_numeric_db_stat_evidence():

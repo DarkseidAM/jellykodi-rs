@@ -456,6 +456,7 @@ def bridge_run_command(unit: str, remote_temp: str) -> str:
         "ProtectControlGroups=yes",
         "InaccessiblePaths=/storage/.kodi /storage/backup",
         f"BindPaths={bridge_dir}:/tmp/bridge {run_dir}:{SERVICE_TEMP}",
+        f"ReadWritePaths={GLOBAL_LOCK}",
         "RuntimeMaxSec=300",
         "TimeoutStopSec=10",
         f"ExecStopPost=+/bin/rm -rf {bridge_dir}",
