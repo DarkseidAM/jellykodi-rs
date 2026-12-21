@@ -5,6 +5,7 @@ import importlib.util
 import json
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -466,6 +467,42 @@ class UpNextServiceTest(KodiTest):
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
         player.current_pos = 13.2  # last sample, 1.8s short of a 15s item (88%)
+        player.pos_sampled_at = time.monotonic() - 2.0  # sample is 2s old
+        player.duration = 15.0
+        player.getTime = Mock(side_effect=RuntimeError("not playing"))
+        player.getTotalTime = Mock(return_value=15.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "Short", "1080", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "pos": 15.0,
+            "duration": 15.0,
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_playback_end_completes_when_sample_delay_exceeds_poll_interval(self):
+        # Loop work can block past the 2s wait, so the last sample can be older
+        # than one interval. Bound the uncertainty by the actual sample age: a
+        # 15s item whose cached 12s sample is 3.5s old could have reached its
+        # natural end, so it must complete rather than be stranded.
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.version_name": "Short",
+            "jellykodi.version_tier": "1080",
+            "jellykodi.version_hdr": "",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 12.0  # last sample, 3s short of a 15s item (80%)
+        player.pos_sampled_at = time.monotonic() - 3.5  # blocked past the wait
         player.duration = 15.0
         player.getTime = Mock(side_effect=RuntimeError("not playing"))
         player.getTotalTime = Mock(return_value=15.0)
