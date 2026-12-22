@@ -259,6 +259,9 @@ def collect_responses(base: str, token: str, ctx: dict, for_fake: bool, prime_ho
         if probe.prime_fake and prime_hook is not None:
             prime_hook()
         target = probe.for_fake() if for_fake else probe
+        if not for_fake and probe.file == KODI_DELTA_FILE:
+            responses.append((probe.file, kodi_delta(base, token, probe)))
+            continue
         responses.append((probe.file, request(base, token, target)))
     return responses
 
@@ -354,9 +357,24 @@ PLAYBACK_PROBE_BODY = {
     "AutoOpenLiveStream": False,
 }
 
-#: Fixed, fabricated watermark for the KodiSyncQueue delta probe (a value from
-#: this script, not from the server).
-KODI_LAST_UPDATE = "2020-01-01T00:00:00.0000000Z"
+#: KodiSyncQueue delta probe.  The plugin scans its activity log from
+#: ``LastUpdateDT``, so a fixed ancient watermark makes every capture scan the
+#: whole library history and eventually exceed the request timeout. Fabricated
+#: windows are tried most-recent first and widened only while the delta is
+#: empty, which keeps the per-entry shape (an all-empty delta only carries the
+#: group arrays).
+KODI_DELTA_FILE = "Jellyfin.Plugin.KodiSyncQueue-uid-GetItems"
+KODI_DELTA_WINDOWS_DAYS = (30, 365)
+KODI_DELTA_GROUPS = ("ItemsAdded", "ItemsUpdated", "UserDataChanged", "ItemsRemoved")
+
+
+def kodi_delta_windows() -> list:
+    """ISO watermarks for the delta probe, most recent first."""
+    now = _dt.datetime.now(_dt.timezone.utc)
+    return [
+        (now - _dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.0000000Z")
+        for days in KODI_DELTA_WINDOWS_DAYS
+    ]
 
 
 def build_probes(ctx) -> list:
@@ -445,9 +463,9 @@ def build_probes(ctx) -> list:
     ))
 
     probes.append(Probe(
-        "Jellyfin.Plugin.KodiSyncQueue-uid-GetItems", "GET",
+        KODI_DELTA_FILE, "GET",
         f"/Jellyfin.Plugin.KodiSyncQueue/{uid}/GetItems",
-        [("LastUpdateDT", KODI_LAST_UPDATE)],
+        [("LastUpdateDT", kodi_delta_windows()[0])],
         prime_fake=True,
     ))
     return probes
@@ -516,6 +534,38 @@ def request(base: str, token: str, probe: Probe):
         raise CaptureError(f"{probe.file}: HTTP {exc.code}") from None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise CaptureError(f"{probe.file}: {type(exc).__name__}") from None
+
+
+def kodi_delta(base: str, token: str, probe: Probe):
+    """The KodiSyncQueue delta from the narrowest window that has entries.
+
+    Widening only while the delta is empty keeps the common capture fast while
+    preserving the per-entry shape. A window whose request fails is skipped, so
+    one slow or flaky response cannot abort the capture. If no window yields
+    entries, the capture fails: an all-empty delta would silently drop the
+    entry fields from the parity check.
+    """
+    windows = kodi_delta_windows()
+    last_error = None
+    failures = 0
+    for window in windows:
+        candidate = Probe(probe.file, probe.method, probe.path, [("LastUpdateDT", window)])
+        try:
+            response = request(base, token, candidate)
+        except CaptureError as exc:
+            last_error = exc
+            failures += 1
+            continue
+        if isinstance(response, dict) and any(
+            response.get(group) for group in KODI_DELTA_GROUPS
+        ):
+            return response
+    if failures == len(windows) and last_error is not None:
+        raise last_error from None
+    raise CaptureError(
+        f"{probe.file}: empty delta for every window "
+        f"({len(windows)} tried); capture cannot check the entry shape"
+    )
 
 
 def discover(base: str, token: str, user_id: str | None = None) -> dict:

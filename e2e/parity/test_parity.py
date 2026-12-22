@@ -20,6 +20,7 @@ machinery (fabricated data only), so the guard cannot rot silently offline.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 import pathlib
@@ -41,6 +42,7 @@ from e2e.parity.capture_shapes import (  # noqa: E402
     collect_strings,
     diffable,
     discover,
+    kodi_delta_windows,
     named,
     shape,
 )
@@ -109,6 +111,82 @@ def test_fake_matches_real_shapes(fake_shapes):
     for name in sorted(set(fake_shapes) - set(real)):
         warnings.warn(f"{name}: fake produces a shape the real capture did not")
     assert not failures, "fake is missing real fields:\n" + "\n".join(failures)
+
+
+def test_kodi_delta_windows_probe_recent_first():
+    # A fixed 2020 watermark made the plugin scan six years of history and
+    # eventually exceed the request timeout (live-parity, 2026-12-22).
+    windows = kodi_delta_windows()
+    assert len(windows) > 1
+    assert len(set(windows)) == len(windows)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    first = datetime.datetime.strptime(windows[0][:19], "%Y-%m-%dT%H:%M:%S")
+    assert abs((now - first) - datetime.timedelta(days=30)) <= datetime.timedelta(days=1)
+    assert windows[0] > windows[1], "narrowest window is probed first"
+
+
+def _delta_probe():
+    from e2e.parity.capture_shapes import Probe
+
+    return Probe("probe", "GET", "/delta", [("LastUpdateDT", "fabricated")])
+
+
+def test_kodi_delta_stops_at_the_first_non_empty_window(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        return {"ItemsAdded": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsAdded"]
+    assert calls == [capture_shapes.kodi_delta_windows()[0]], "only the narrowest window is probed"
+
+
+def test_kodi_delta_widens_until_a_window_has_entries(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        return {"ItemsAdded": []} if len(calls) == 1 else {"ItemsUpdated": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsUpdated"]
+    assert calls == capture_shapes.kodi_delta_windows()
+
+
+def test_kodi_delta_skips_a_failed_window(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        if len(calls) == 1:
+            raise capture_shapes.CaptureError("probe: TimeoutError")
+        return {"ItemsAdded": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsAdded"]
+    assert calls == capture_shapes.kodi_delta_windows()
+
+
+def test_kodi_delta_fails_when_no_window_has_entries(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    monkeypatch.setattr(capture_shapes, "request", lambda *args: {"ItemsAdded": []})
+    with pytest.raises(capture_shapes.CaptureError, match="empty delta for every window"):
+        capture_shapes.kodi_delta("http://unused", "", _delta_probe())
 
 
 def test_fake_next_up_carries_the_real_userdata_last_played_type(fake_shapes):
