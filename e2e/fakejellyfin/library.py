@@ -218,7 +218,21 @@ class Library:
                     break
         if not _truthy(q.get("EnableResumable", "true")):
             picked = [i for i in picked if not self._in_progress(i)]
-        return self._page(picked, q)
+        return self._page([self._with_last_played(i) for i in picked], q)
+
+    def _with_last_played(self, item: dict) -> dict:
+        """Copy of a NextUp item whose UserData carries a LastPlayedDate string.
+
+        Real JF 12 serializes ``UserData.LastPlayedDate`` on NextUp items that
+        have play history (and omits it otherwise), so the real parity capture
+        can gain that leaf. The fake always models it as a fabricated ISO
+        string on the returned copy; stored state is left untouched.
+        """
+        copy_ = copy.deepcopy(item)
+        data = copy_.setdefault("UserData", {})
+        if not data.get("LastPlayedDate"):
+            data["LastPlayedDate"] = _iso(_BASE_TS)
+        return copy_
 
     def latest_items(self, query: dict) -> list[dict]:
         """``GET /Users/{uid}/Items/Latest``: bare array, newest first."""
