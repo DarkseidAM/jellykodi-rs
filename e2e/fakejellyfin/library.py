@@ -7,6 +7,9 @@ synthetic fixture set.
 Query contracts the sidecar relies on:
 
 * ``Fields=`` never changes the response shape — always the full item.
+* ``UserData`` serializes ``LastPlayedDate`` whenever the item has play history.
+  A NextUp episode can carry it while ``Played`` is false (a re-queued episode),
+  which is why the live capture sees that leaf as a string (issue #24).
 * Query envelopes always carry ``Items`` + ``StartIndex`` + ``TotalRecordCount``
   (Jellyfin 12 serializes both regardless of ``EnableTotalRecordCount``).
 * ``Person,Studio,Genre,LiveTvChannel`` never appear in ``/Users/{uid}/Items``
@@ -178,6 +181,10 @@ class Library:
         A resumable candidate (``PlaybackPositionTicks > 0``) is included by
         default (``EnableResumable`` absent or true) and excluded when
         ``EnableResumable=false``.
+
+        Items are returned as stored, so the response ``UserData`` — including
+        ``LastPlayedDate`` for a re-queued episode — comes from the fixture
+        (issue #24).
         """
         q = _norm_query(query)
         # NextUp is per-series: partition the episodes so a same-numbered slot

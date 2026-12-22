@@ -593,7 +593,13 @@ def build_library() -> Library:
     #    ``jf-ep-sib-alt -> jf-ep-sib`` (schema.rs::item_sibling_pairs maps
     #    MediaSources[].Id -> item.id) and lets a sibling-keyed played state
     #    reach the primary's file via resolve_file_id's lookup_sibling fallback.
-    sib = episode("jf-ep-sib", "JF Ep Sib", "jf-s1", 1, 3, _user_data())
+    # Issue #24: a re-queued episode (marked unplayed after a play) keeps its
+    # LastPlayedDate while Played=false — the only state in which the real
+    # /Shows/NextUp serializes Items[].UserData.LastPlayedDate:str. play_count
+    # stays 0 so files.playCount stays NULL (the sync derives playCount from
+    # `played` only; e2e/tests/test_sync_delta.py pins that).
+    sib = episode("jf-ep-sib", "JF Ep Sib", "jf-s1", 1, 3,
+                  _user_data(last_played="2025-01-09T20:00:00.000Z"))
     sib["MediaSources"].append(
         _source(
             "jf-ep-sib-alt",

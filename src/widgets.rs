@@ -7,6 +7,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
@@ -196,12 +197,18 @@ pub async fn refresh_stop_critical(
         }
     };
     let nextup_items = to_widgets(client, nextup.items.clone());
+    let server_resume = resume_positions(&resume.items);
     let cw = merge_continue_watching(client, resume.items, nextup.items);
     let mut published_generic = false;
     {
         let mut map = state.widgets.write().await;
         if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
-            let cw_value = serde_json::to_value(&cw)?;
+            let mut cw_value = serde_json::to_value(&cw)?;
+            // A stop-time value stays authoritative until the server's resume
+            // list reflects it (a rebuild may have fetched before the stop).
+            if state.has_cw_optimistic() {
+                state.apply_cw_optimistic(&mut cw_value, &server_resume);
+            }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
             let nextup_value = serde_json::to_value(&nextup_items)?;
@@ -487,6 +494,7 @@ async fn refresh_widgets_inner(
     // A primary failure returns immediately and aborts the other groups.
     let (resume, nextup, movies, episodes, fav_movies, fav_shows, fav_collections) = primary?;
 
+    let server_resume = resume_positions(&resume.items);
     let cw = merge_continue_watching(client, resume.items, nextup.items.clone());
     let nextup_items = to_widgets(client, nextup.items);
 
@@ -504,7 +512,12 @@ async fn refresh_widgets_inner(
     {
         let mut map = state.widgets.write().await;
         if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
-            let cw_value = serde_json::to_value(&cw)?;
+            let mut cw_value = serde_json::to_value(&cw)?;
+            // A stop-time value stays authoritative until the server's resume
+            // list reflects it (a rebuild may have fetched before the stop).
+            if state.has_cw_optimistic() {
+                state.apply_cw_optimistic(&mut cw_value, &server_resume);
+            }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
             let nextup_value = serde_json::to_value(&nextup_items)?;
@@ -780,6 +793,24 @@ fn typed_widgets(
             let mut w = to_widget(client, &it);
             w.media_type = media_type.into();
             w
+        })
+        .collect()
+}
+
+/// Positions the server still reports for in-progress items, keyed by item id.
+/// This is the authoritative input for resolving a stop-time overlay value; the
+/// merged widget list drops items through per-series dedupe and its 20-item cap.
+fn resume_positions(items: &[JellyfinItem]) -> HashMap<String, i64> {
+    items
+        .iter()
+        .map(|item| {
+            let pos = item
+                .user_data
+                .as_ref()
+                .and_then(|data| data.position_ticks)
+                .unwrap_or(0)
+                / 10_000_000;
+            (item.id.clone(), pos)
         })
         .collect()
 }
@@ -1769,6 +1800,39 @@ mod tests {
                 .await
                 .contains_key("in_progress_episodes")
         );
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_cannot_revert_the_optimistic_resume_pos() {
+        // Delay NextUp so the pass publishes a resume list it fetched before the
+        // stop: the optimistic value must win until the server agrees.
+        let mock = spawn_mock_with(None, Some(("/Shows/NextUp", 400)));
+        let (client, state) = client_and_state(&mock);
+        state.widgets.write().await.insert(
+            "continue_watching".into(),
+            json!([{
+                "title": "Progress",
+                "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=ep-progress",
+                "resume_pos": 100
+            }]),
+        );
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let refresh =
+            tokio::spawn(async move { refresh_widgets_now(&c, &s, WidgetScope::Full).await });
+        for _ in 0..500 {
+            if mock.saw("/UserItems/Resume") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(mock.saw("/UserItems/Resume"), "refresh fetched resume");
+
+        state.optimistic_update_cw("ep-progress", 300.0, 2000.0).await;
+        refresh.await.unwrap().unwrap();
+
+        assert_eq!(state.get_cw_resume_pos("ep-progress").await, Some(300));
     }
 
     #[tokio::test]
