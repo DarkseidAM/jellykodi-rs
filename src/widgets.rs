@@ -7,6 +7,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
@@ -196,6 +197,7 @@ pub async fn refresh_stop_critical(
         }
     };
     let nextup_items = to_widgets(client, nextup.items.clone());
+    let server_resume = resume_positions(&resume.items);
     let cw = merge_continue_watching(client, resume.items, nextup.items);
     let mut published_generic = false;
     {
@@ -205,7 +207,7 @@ pub async fn refresh_stop_critical(
             // A stop-time value stays authoritative until the server's resume
             // list reflects it (a rebuild may have fetched before the stop).
             if state.has_cw_optimistic() {
-                state.apply_cw_optimistic(&mut cw_value);
+                state.apply_cw_optimistic(&mut cw_value, &server_resume);
             }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
@@ -492,6 +494,7 @@ async fn refresh_widgets_inner(
     // A primary failure returns immediately and aborts the other groups.
     let (resume, nextup, movies, episodes, fav_movies, fav_shows, fav_collections) = primary?;
 
+    let server_resume = resume_positions(&resume.items);
     let cw = merge_continue_watching(client, resume.items, nextup.items.clone());
     let nextup_items = to_widgets(client, nextup.items);
 
@@ -513,7 +516,7 @@ async fn refresh_widgets_inner(
             // A stop-time value stays authoritative until the server's resume
             // list reflects it (a rebuild may have fetched before the stop).
             if state.has_cw_optimistic() {
-                state.apply_cw_optimistic(&mut cw_value);
+                state.apply_cw_optimistic(&mut cw_value, &server_resume);
             }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
@@ -790,6 +793,24 @@ fn typed_widgets(
             let mut w = to_widget(client, &it);
             w.media_type = media_type.into();
             w
+        })
+        .collect()
+}
+
+/// Positions the server still reports for in-progress items, keyed by item id.
+/// This is the authoritative input for resolving a stop-time overlay value; the
+/// merged widget list drops items through per-series dedupe and its 20-item cap.
+fn resume_positions(items: &[JellyfinItem]) -> HashMap<String, i64> {
+    items
+        .iter()
+        .map(|item| {
+            let pos = item
+                .user_data
+                .as_ref()
+                .and_then(|data| data.position_ticks)
+                .unwrap_or(0)
+                / 10_000_000;
+            (item.id.clone(), pos)
         })
         .collect()
 }

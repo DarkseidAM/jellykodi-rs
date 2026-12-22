@@ -545,30 +545,31 @@ impl AppState {
         } else {
             OptimisticCw::Remove
         };
-        let present = {
-            let mut map = self.widgets.write().await;
-            let mut present = false;
-            for key in &["continue_watching", "resume"] {
-                if let Some(cw_val) = map.get_mut(*key)
-                    && let Some(arr) = cw_val.as_array_mut()
-                {
-                    present |= patch_cw_value(arr, item_id, value, true);
-                }
+        // Patch the cached widgets and register the pending value under the same
+        // widget write lock: a publisher takes the widget lock before checking
+        // the marker, so it can never observe one without the other. Publishers
+        // use the same widget-then-marker order.
+        let mut map = self.widgets.write().await;
+        for key in &["continue_watching", "resume"] {
+            if let Some(cw_val) = map.get_mut(*key)
+                && let Some(arr) = cw_val.as_array_mut()
+            {
+                patch_cw_value(arr, item_id, value, true);
             }
-            present
-        };
-        if present {
-            self.cw_optimistic
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    item_id.to_string(),
-                    CwOptimisticEntry {
-                        value,
-                        set_at: Instant::now(),
-                    },
-                );
         }
+        // Record even when the item is not cached yet (widgets not primed, or a
+        // limited list omitted it): a later refresh including it must still
+        // carry the stop-time value.
+        self.cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                item_id.to_string(),
+                CwOptimisticEntry {
+                    value,
+                    set_at: Instant::now(),
+                },
+            );
     }
 
     /// True while a stop-time Continue Watching value is pending.
@@ -581,10 +582,11 @@ impl AppState {
     }
 
     /// Overlay pending stop-time values on a freshly fetched Continue Watching
-    /// array. An entry is resolved once the fetched list reflects it — the same
-    /// position, or the item is gone — and applied otherwise, so a rebuild that
-    /// started (and fetched) before the stop cannot revert the widget.
-    pub fn apply_cw_optimistic(&self, cw: &mut Value) {
+    /// array. `server_resume` maps the ids the server still reports as in
+    /// progress to their positions; a value resolves only once that data
+    /// reflects it. The merged widget list is not evidence — it drops items
+    /// through per-series deduplication and its 20-item cap.
+    pub fn apply_cw_optimistic(&self, cw: &mut Value, server_resume: &HashMap<String, i64>) {
         let Some(arr) = cw.as_array_mut() else {
             return;
         };
@@ -595,24 +597,23 @@ impl AppState {
         entries.retain(|_, entry| entry.set_at.elapsed() < CW_OPTIMISTIC_TTL);
         let mut resolved = Vec::new();
         for (item_id, entry) in entries.iter() {
-            let fetched = arr.iter().find(|it| cw_item_matches(it, item_id));
-            let caught_up = match (entry.value, fetched) {
-                (_, None) => true,
-                (OptimisticCw::Set { pos }, Some(it)) => it
-                    .get("resume_pos")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|fetched_pos| {
-                        (fetched_pos - pos).abs() <= CW_OPTIMISTIC_MATCH_SECS
-                    }),
-                // A removal is reflected only once the server drops the item.
-                (OptimisticCw::Remove, Some(_)) => false,
-            };
-            if caught_up {
-                resolved.push(item_id.clone());
-            } else {
-                // Keep the published order: `sort_ts` is server data, so
-                // promoting here would break the list's sort contract.
-                patch_cw_value(arr, item_id, entry.value, false);
+            match entry.value {
+                OptimisticCw::Set { pos } => {
+                    if server_resume.get(item_id).is_some_and(|server_pos| {
+                        (server_pos - pos).abs() <= CW_OPTIMISTIC_MATCH_SECS
+                    }) {
+                        resolved.push(item_id.clone());
+                    } else {
+                        // Keep the published order: `sort_ts` is server data, so
+                        // promoting here would break the list's sort contract.
+                        patch_cw_value(arr, item_id, entry.value, false);
+                    }
+                }
+                // A removal is confirmed by expiry or a playback start, never by
+                // absence from a limited resume list.
+                OptimisticCw::Remove => {
+                    patch_cw_value(arr, item_id, entry.value, false);
+                }
             }
         }
         for item_id in resolved {
@@ -808,7 +809,16 @@ impl AppState {
 fn cw_item_matches(item: &Value, item_id: &str) -> bool {
     item.get("plugin_url")
         .and_then(Value::as_str)
-        .is_some_and(|url| url.contains(item_id))
+        .and_then(plugin_item_id)
+        .is_some_and(|id| id == item_id)
+}
+
+/// The `id` query parameter of a widget's plugin URL — the item identity.
+fn plugin_item_id(url: &str) -> Option<&str> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("id="))
 }
 
 /// Apply one stop-time value to a Continue Watching array. `promote` moves the
@@ -929,6 +939,10 @@ mod tests {
         ])
     }
 
+    fn server_resume(pairs: &[(&str, i64)]) -> HashMap<String, i64> {
+        pairs.iter().map(|(id, pos)| (id.to_string(), *pos)).collect()
+    }
+
     async fn state_after_stop(item_id: &str, pos: f64, duration: f64) -> Arc<AppState> {
         let state = AppState::new();
         state
@@ -946,7 +960,10 @@ mod tests {
 
         // A rebuild that fetched before the stop publishes the stale 1234.
         let mut fetched = cw_payload();
-        state.apply_cw_optimistic(&mut fetched);
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id2", 50)]),
+        );
 
         let arr = fetched.as_array().unwrap();
         assert_eq!(arr[0]["title"], "Show A");
@@ -961,13 +978,16 @@ mod tests {
         let mut caught_up = serde_json::json!([
             { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 31 }
         ]);
-        state.apply_cw_optimistic(&mut caught_up);
+        state.apply_cw_optimistic(
+            &mut caught_up,
+            &server_resume(&[("id1", 31), ("id2", 50)]),
+        );
         assert!(!state.has_cw_optimistic());
         assert_eq!(caught_up[0]["resume_pos"].as_i64(), Some(31));
 
         // With the overlay resolved, stale server data wins again.
         let mut stale = cw_payload();
-        state.apply_cw_optimistic(&mut stale);
+        state.apply_cw_optimistic(&mut stale, &server_resume(&[("id1", 1234)]));
         assert_eq!(stale[0]["resume_pos"].as_i64(), Some(1234));
     }
 
@@ -988,7 +1008,10 @@ mod tests {
             { "title": "Show B", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id2", "resume_pos": 50 },
             { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 }
         ]);
-        state.apply_cw_optimistic(&mut fetched);
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id2", 50)]),
+        );
 
         let arr = fetched.as_array().unwrap();
         assert_eq!(arr[0]["title"], "Show B");
@@ -997,12 +1020,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optimistic_cw_overlay_resolves_when_the_item_is_gone() {
+    async fn optimistic_cw_overlay_survives_an_omitted_item() {
         let state = state_after_stop("id1", 30.0, 100.0).await;
 
-        let mut empty = serde_json::json!([]);
-        state.apply_cw_optimistic(&mut empty);
-        assert!(!state.has_cw_optimistic());
+        // The merged widget list drops items through per-series dedupe and its
+        // 20-item cap, so absence there is not confirmation the server dropped it.
+        let mut omitted = serde_json::json!([]);
+        state.apply_cw_optimistic(&mut omitted, &HashMap::new());
+        assert!(state.has_cw_optimistic());
+
+        // The item re-enters a later stale list and still carries the stop value.
+        let mut stale = cw_payload();
+        state.apply_cw_optimistic(&mut stale, &server_resume(&[("id1", 1234)]));
+        assert_eq!(stale[0]["resume_pos"].as_i64(), Some(30));
     }
 
     #[tokio::test]
@@ -1010,7 +1040,10 @@ mod tests {
         let state = state_after_stop("id1", 95.0, 100.0).await;
 
         let mut fetched = cw_payload();
-        state.apply_cw_optimistic(&mut fetched);
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id2", 50)]),
+        );
 
         let titles: Vec<_> = fetched
             .as_array()
@@ -1020,6 +1053,75 @@ mod tests {
             .collect();
         assert_eq!(titles, vec!["Show B".to_string()]);
         assert!(state.has_cw_optimistic());
+
+        // Absence from the resume list does not confirm the removal; the marker
+        // stays until expiry or a playback start.
+        let mut empty = serde_json::json!([]);
+        state.apply_cw_optimistic(&mut empty, &HashMap::new());
+        assert!(state.has_cw_optimistic());
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_matches_the_exact_item_id() {
+        let items = serde_json::json!([
+            { "title": "One", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 },
+            { "title": "Ten", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id10", "resume_pos": 500 }
+        ]);
+        let state = AppState::new();
+        state
+            .widgets
+            .write()
+            .await
+            .insert("continue_watching".into(), items.clone());
+        state.optimistic_update_cw("id1", 30.0, 100.0).await;
+
+        let mut fetched = items.clone();
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id10", 500)]),
+        );
+        let arr = fetched.as_array().unwrap();
+        let one = arr.iter().find(|it| it["title"] == "One").unwrap();
+        let ten = arr.iter().find(|it| it["title"] == "Ten").unwrap();
+        assert_eq!(one["resume_pos"].as_i64(), Some(30));
+        assert_eq!(
+            ten["resume_pos"].as_i64(),
+            Some(500),
+            "id10 must not match a stop for id1"
+        );
+
+        // Removal must be exact too.
+        state.optimistic_update_cw("id1", 95.0, 100.0).await;
+        let mut fetched = items;
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id10", 500)]),
+        );
+        let titles: Vec<_> = fetched
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["title"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(titles, vec!["Ten".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_is_recorded_before_the_item_is_cached() {
+        let state = AppState::new();
+
+        state.optimistic_update_cw("id1", 30.0, 100.0).await;
+        assert!(
+            state.has_cw_optimistic(),
+            "an unprimed stop still records the value"
+        );
+
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 1234), ("id2", 50)]),
+        );
+        assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(30));
     }
 
     #[tokio::test]
@@ -1029,7 +1131,7 @@ mod tests {
         state.clear_cw_optimistic("id1");
 
         let mut fetched = cw_payload();
-        state.apply_cw_optimistic(&mut fetched);
+        state.apply_cw_optimistic(&mut fetched, &server_resume(&[("id1", 1234)]));
         assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(1234));
         assert!(!state.has_cw_optimistic());
     }
@@ -1041,7 +1143,7 @@ mod tests {
         state.backdate_cw_optimistic("id1", CW_OPTIMISTIC_TTL);
 
         let mut fetched = cw_payload();
-        state.apply_cw_optimistic(&mut fetched);
+        state.apply_cw_optimistic(&mut fetched, &server_resume(&[("id1", 1234)]));
         assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(1234));
         assert!(!state.has_cw_optimistic());
     }
