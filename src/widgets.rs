@@ -201,7 +201,12 @@ pub async fn refresh_stop_critical(
     {
         let mut map = state.widgets.write().await;
         if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
-            let cw_value = serde_json::to_value(&cw)?;
+            let mut cw_value = serde_json::to_value(&cw)?;
+            // A stop-time value stays authoritative until the server's resume
+            // list reflects it (a rebuild may have fetched before the stop).
+            if state.has_cw_optimistic() {
+                state.apply_cw_optimistic(&mut cw_value);
+            }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
             let nextup_value = serde_json::to_value(&nextup_items)?;
@@ -504,7 +509,12 @@ async fn refresh_widgets_inner(
     {
         let mut map = state.widgets.write().await;
         if state.publish_stop_snapshot(stop_seq, StopWidgetGroup::Generic) {
-            let cw_value = serde_json::to_value(&cw)?;
+            let mut cw_value = serde_json::to_value(&cw)?;
+            // A stop-time value stays authoritative until the server's resume
+            // list reflects it (a rebuild may have fetched before the stop).
+            if state.has_cw_optimistic() {
+                state.apply_cw_optimistic(&mut cw_value);
+            }
             map.insert("continue_watching".into(), cw_value.clone());
             map.insert("resume".into(), cw_value);
             let nextup_value = serde_json::to_value(&nextup_items)?;
@@ -1769,6 +1779,39 @@ mod tests {
                 .await
                 .contains_key("in_progress_episodes")
         );
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_cannot_revert_the_optimistic_resume_pos() {
+        // Delay NextUp so the pass publishes a resume list it fetched before the
+        // stop: the optimistic value must win until the server agrees.
+        let mock = spawn_mock_with(None, Some(("/Shows/NextUp", 400)));
+        let (client, state) = client_and_state(&mock);
+        state.widgets.write().await.insert(
+            "continue_watching".into(),
+            json!([{
+                "title": "Progress",
+                "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=ep-progress",
+                "resume_pos": 100
+            }]),
+        );
+
+        let c = client.clone();
+        let s = Arc::clone(&state);
+        let refresh =
+            tokio::spawn(async move { refresh_widgets_now(&c, &s, WidgetScope::Full).await });
+        for _ in 0..500 {
+            if mock.saw("/UserItems/Resume") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(mock.saw("/UserItems/Resume"), "refresh fetched resume");
+
+        state.optimistic_update_cw("ep-progress", 300.0, 2000.0).await;
+        refresh.await.unwrap().unwrap();
+
+        assert_eq!(state.get_cw_resume_pos("ep-progress").await, Some(300));
     }
 
     #[tokio::test]

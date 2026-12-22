@@ -164,6 +164,26 @@ impl Drop for StopRefreshGuard {
     }
 }
 
+/// A stop-time Continue Watching value kept authoritative over server rebuilds
+/// until the server's own resume list reflects it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimisticCw {
+    /// Show this resume position for the item.
+    Set { pos: i64 },
+    /// Drop the item from Continue Watching (played out or barely started).
+    Remove,
+}
+
+struct CwOptimisticEntry {
+    value: OptimisticCw,
+    set_at: Instant,
+}
+
+/// How long a stop-time value stays authoritative when the server never agrees.
+const CW_OPTIMISTIC_TTL: Duration = Duration::from_secs(600);
+/// A fetched position this close to the optimistic one means the server caught up.
+const CW_OPTIMISTIC_MATCH_SECS: i64 = 2;
+
 #[derive(Debug, Default, Clone)]
 pub struct StatusSnapshot {
     pub online: bool,
@@ -188,6 +208,9 @@ pub struct AppState {
     pub library_items: RwLock<u64>,
     /// Pre-serialized JSON arrays keyed by widget name.
     pub widgets: RwLock<HashMap<String, Value>>,
+    /// Stop-time Continue Watching values that outrank server rebuilds until the
+    /// server's resume list reflects them.
+    cw_optimistic: StdMutex<HashMap<String, CwOptimisticEntry>>,
     pub delta_notify: Notify,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
@@ -262,6 +285,7 @@ impl AppState {
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
             widgets: RwLock::new(HashMap::new()),
+            cw_optimistic: StdMutex::new(HashMap::new()),
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
@@ -507,30 +531,114 @@ impl AppState {
 
     /// Optimistic in-memory update for continue_watching & resume widgets on playback stop.
     /// Eliminates network delay so home widgets are already refreshed when the user returns.
+    /// The value is remembered until the server's resume list reflects it, so a
+    /// rebuild that fetched before the stop cannot revert the widget.
     pub async fn optimistic_update_cw(&self, item_id: &str, pos_secs: f64, duration_secs: f64) {
         if item_id.is_empty() {
             return;
         }
-        let mut map = self.widgets.write().await;
-        for key in &["continue_watching", "resume"] {
-            if let Some(cw_val) = map.get_mut(*key)
-                && let Some(arr) = cw_val.as_array_mut()
-                && let Some(idx) = arr.iter().position(|it| {
-                    it.get("plugin_url")
-                        .and_then(|u| u.as_str())
-                        .map(|u| u.contains(item_id))
-                        .unwrap_or(false)
-                })
-            {
-                let mut item = arr.remove(idx);
-                let played = duration_secs > 0.0 && (pos_secs / duration_secs) >= 0.90;
-                if !played && pos_secs > 10.0 {
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("resume_pos".into(), serde_json::json!(pos_secs as i64));
-                    }
-                    arr.insert(0, item);
+        let played = duration_secs > 0.0 && (pos_secs / duration_secs) >= 0.90;
+        let value = if !played && pos_secs > 10.0 {
+            OptimisticCw::Set {
+                pos: pos_secs as i64,
+            }
+        } else {
+            OptimisticCw::Remove
+        };
+        let present = {
+            let mut map = self.widgets.write().await;
+            let mut present = false;
+            for key in &["continue_watching", "resume"] {
+                if let Some(cw_val) = map.get_mut(*key)
+                    && let Some(arr) = cw_val.as_array_mut()
+                {
+                    present |= patch_cw_value(arr, item_id, value, true);
                 }
             }
+            present
+        };
+        if present {
+            self.cw_optimistic
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    item_id.to_string(),
+                    CwOptimisticEntry {
+                        value,
+                        set_at: Instant::now(),
+                    },
+                );
+        }
+    }
+
+    /// True while a stop-time Continue Watching value is pending.
+    pub fn has_cw_optimistic(&self) -> bool {
+        !self
+            .cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Overlay pending stop-time values on a freshly fetched Continue Watching
+    /// array. An entry is resolved once the fetched list reflects it — the same
+    /// position, or the item is gone — and applied otherwise, so a rebuild that
+    /// started (and fetched) before the stop cannot revert the widget.
+    pub fn apply_cw_optimistic(&self, cw: &mut Value) {
+        let Some(arr) = cw.as_array_mut() else {
+            return;
+        };
+        let mut entries = self
+            .cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, entry| entry.set_at.elapsed() < CW_OPTIMISTIC_TTL);
+        let mut resolved = Vec::new();
+        for (item_id, entry) in entries.iter() {
+            let fetched = arr.iter().find(|it| cw_item_matches(it, item_id));
+            let caught_up = match (entry.value, fetched) {
+                (_, None) => true,
+                (OptimisticCw::Set { pos }, Some(it)) => it
+                    .get("resume_pos")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|fetched_pos| {
+                        (fetched_pos - pos).abs() <= CW_OPTIMISTIC_MATCH_SECS
+                    }),
+                // A removal is reflected only once the server drops the item.
+                (OptimisticCw::Remove, Some(_)) => false,
+            };
+            if caught_up {
+                resolved.push(item_id.clone());
+            } else {
+                // Keep the published order: `sort_ts` is server data, so
+                // promoting here would break the list's sort contract.
+                patch_cw_value(arr, item_id, entry.value, false);
+            }
+        }
+        for item_id in resolved {
+            entries.remove(&item_id);
+        }
+    }
+
+    /// Hand authority for an item back to server reports (playback restarted).
+    pub fn clear_cw_optimistic(&self, item_id: &str) {
+        self.cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(item_id);
+    }
+
+    /// Age a pending entry so the TTL rule is testable without sleeping.
+    #[cfg(test)]
+    pub fn backdate_cw_optimistic(&self, item_id: &str, age: Duration) {
+        let mut entries = self
+            .cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(item_id)
+            && let Some(set_at) = Instant::now().checked_sub(age)
+        {
+            entry.set_at = set_at;
         }
     }
 
@@ -697,6 +805,41 @@ impl AppState {
     }
 }
 
+fn cw_item_matches(item: &Value, item_id: &str) -> bool {
+    item.get("plugin_url")
+        .and_then(Value::as_str)
+        .is_some_and(|url| url.contains(item_id))
+}
+
+/// Apply one stop-time value to a Continue Watching array. `promote` moves the
+/// item to the front (the immediate in-memory update treats it as most recent).
+/// Returns whether the item was there to update.
+fn patch_cw_value(
+    arr: &mut Vec<Value>,
+    item_id: &str,
+    value: OptimisticCw,
+    promote: bool,
+) -> bool {
+    let Some(idx) = arr.iter().position(|it| cw_item_matches(it, item_id)) else {
+        return false;
+    };
+    let mut item = arr.remove(idx);
+    match value {
+        OptimisticCw::Set { pos } => {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("resume_pos".into(), serde_json::json!(pos));
+            }
+            if promote {
+                arr.insert(0, item);
+            } else {
+                arr.insert(idx, item);
+            }
+        }
+        OptimisticCw::Remove => {}
+    }
+    true
+}
+
 /// RAII guard: clears `syncing` when dropped, including during a panic unwind.
 pub struct SyncingGuard<'a>(&'a AppState);
 
@@ -777,6 +920,130 @@ mod tests {
         let map = state.widgets.read().await;
         let cw = map.get("continue_watching").unwrap().as_array().unwrap();
         assert_eq!(cw.len(), 0);
+    }
+
+    fn cw_payload() -> Value {
+        serde_json::json!([
+            { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 },
+            { "title": "Show B", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id2", "resume_pos": 50 }
+        ])
+    }
+
+    async fn state_after_stop(item_id: &str, pos: f64, duration: f64) -> Arc<AppState> {
+        let state = AppState::new();
+        state
+            .widgets
+            .write()
+            .await
+            .insert("continue_watching".into(), cw_payload());
+        state.optimistic_update_cw(item_id, pos, duration).await;
+        state
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_survives_a_stale_publish() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        // A rebuild that fetched before the stop publishes the stale 1234.
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(&mut fetched);
+
+        let arr = fetched.as_array().unwrap();
+        assert_eq!(arr[0]["title"], "Show A");
+        assert_eq!(arr[0]["resume_pos"].as_i64(), Some(30));
+        assert!(state.has_cw_optimistic(), "server has not caught up yet");
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_resolves_once_the_server_catches_up() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        let mut caught_up = serde_json::json!([
+            { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 31 }
+        ]);
+        state.apply_cw_optimistic(&mut caught_up);
+        assert!(!state.has_cw_optimistic());
+        assert_eq!(caught_up[0]["resume_pos"].as_i64(), Some(31));
+
+        // With the overlay resolved, stale server data wins again.
+        let mut stale = cw_payload();
+        state.apply_cw_optimistic(&mut stale);
+        assert_eq!(stale[0]["resume_pos"].as_i64(), Some(1234));
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_keeps_the_published_order() {
+        let state = AppState::new();
+        state.widgets.write().await.insert(
+            "continue_watching".into(),
+            serde_json::json!([
+                { "title": "Show B", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id2", "resume_pos": 50 },
+                { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 }
+            ]),
+        );
+        state.optimistic_update_cw("id1", 30.0, 100.0).await;
+
+        // The immediate update promotes, but a publish keeps its own sorting.
+        let mut fetched = serde_json::json!([
+            { "title": "Show B", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id2", "resume_pos": 50 },
+            { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 }
+        ]);
+        state.apply_cw_optimistic(&mut fetched);
+
+        let arr = fetched.as_array().unwrap();
+        assert_eq!(arr[0]["title"], "Show B");
+        assert_eq!(arr[1]["title"], "Show A");
+        assert_eq!(arr[1]["resume_pos"].as_i64(), Some(30));
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_resolves_when_the_item_is_gone() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        let mut empty = serde_json::json!([]);
+        state.apply_cw_optimistic(&mut empty);
+        assert!(!state.has_cw_optimistic());
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_removal_survives_a_stale_publish() {
+        let state = state_after_stop("id1", 95.0, 100.0).await;
+
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(&mut fetched);
+
+        let titles: Vec<_> = fetched
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["title"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(titles, vec!["Show B".to_string()]);
+        assert!(state.has_cw_optimistic());
+    }
+
+    #[tokio::test]
+    async fn clearing_the_optimistic_cw_returns_authority_to_the_server() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        state.clear_cw_optimistic("id1");
+
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(&mut fetched);
+        assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(1234));
+        assert!(!state.has_cw_optimistic());
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_overlay_expires_after_the_ttl() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        state.backdate_cw_optimistic("id1", CW_OPTIMISTIC_TTL);
+
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(&mut fetched);
+        assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(1234));
+        assert!(!state.has_cw_optimistic());
     }
 
     #[test]

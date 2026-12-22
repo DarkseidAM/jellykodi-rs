@@ -187,6 +187,8 @@ pub async fn handle_event(
         "started" => {
             state.set_playing(true);
             if !item_id.is_empty() {
+                // Playback restarted: server reports become authoritative again.
+                state.clear_cw_optimistic(&item_id);
                 let _ = client
                     .reporting_started(&item_id, &media_source_id, &play_session_id, position_ticks)
                     .await;

@@ -13,6 +13,7 @@ MyVideos150.db writes are all asynchronous after the EVENT reply).
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
@@ -42,8 +43,22 @@ class FakeAdmin:
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read() or b"null")
 
-    def fault(self, path_needle: str, status: int | None = None, delay_ms: int | None = None):
-        return self._json("/__admin/fault", {"path_needle": path_needle, "status": status, "delay_ms": delay_ms})
+    def fault(
+        self,
+        path_needle: str,
+        status: int | None = None,
+        delay_ms: int | None = None,
+        gate: bool = False,
+    ):
+        return self._json(
+            "/__admin/fault",
+            {
+                "path_needle": path_needle,
+                "status": status,
+                "delay_ms": delay_ms,
+                "gate": gate,
+            },
+        )
 
     def clear_faults(self):
         return self._json("/__admin/faults/clear", {})
@@ -140,14 +155,11 @@ def test_optimistic_continue_watching_on_stop(fake_admin, ipc):
     assert _cw_item(primed, "jf-movie-1080") is not None, "in-progress movie must start in Continue Watching"
 
     # --- optimistic fast path, no HTTP round-trip required -------------------
-    # Disclosure (see task-7-report.md C-Stop): a stop-shared WIDGET read waits
-    # for the async fast-path publish (the known 20 s window), and the fake's
-    # /Sessions/Playing/Stopped does not echo PositionTicks into UserData the
-    # way real Jellyfin does — so a healthy publish replaces the optimistic
-    # resume_pos with the stale pre-stop server value.  Faulting the three
-    # stop paths suppresses that publish, which is exactly the "no HTTP
-    # round-trip required" condition: the payload below is served purely from
-    # the optimistic in-memory mutation.
+    # Faulting the three stop paths suppresses every stop publish, which is
+    # exactly the "no HTTP round-trip required" condition: the payload below is
+    # served purely from the optimistic in-memory mutation.  A publish that does
+    # land is covered by the stale-refresh regression test below, which asserts
+    # the optimistic value survives it too.
     for path in STOP_PATHS:
         fake_admin.fault(path, status=503)
     seen = len(fake_admin.requests())
@@ -185,6 +197,63 @@ def test_optimistic_continue_watching_on_stop(fake_admin, ipc):
         timeout=10.0,
     )
     assert after["widget_gen"] > gen_before
+
+
+# ---------------- Issue #23: a stale in-flight refresh must not win
+
+
+def test_stop_shared_read_keeps_optimistic_resume_pos_over_a_stale_refresh(
+    fake_admin, ipc
+):
+    """A pass that fetched before the stop must not revert the optimistic value.
+
+    Regression for #23: the stop-shared read returned the stale server
+    resume_pos when a pre-stop widget rebuild published after the optimistic
+    in-memory update.
+    """
+    ipc("PRIME_WIDGETS", timeout=90)
+    baseline = _cw_item(ipc("WIDGET continue_watching"), "jf-movie-1080")
+    assert baseline is not None and baseline["resume_pos"] == 1234, baseline
+
+    # Park a full pass after its resume/NextUp fetches, and disable the stop
+    # fast path so only that pre-stop pass can republish Continue Watching.
+    # The request log is written before faults are applied, so polling it is a
+    # race-free synchronisation point.
+    fake_admin.fault("/Shows/NextUp", gate=True)
+    fake_admin.fault("/Sessions/Playing/Stopped", status=503)
+    seen = len(fake_admin.requests())
+    reply = {}
+
+    def refresh():
+        reply["widgets"] = ipc("REFRESH_WIDGETS", timeout=30)
+
+    worker = threading.Thread(target=refresh, name="stale-refresh", daemon=True)
+    try:
+        worker.start()
+        _poll(
+            lambda: {r["path"] for r in fake_admin.requests()[seen:]}
+            >= {"/UserItems/Resume", "/Shows/NextUp"},
+            timeout=10.0,
+        )
+
+        ipc(_stop_event("jf-movie-1080", 30.0, 100.0))
+        item = _cw_item(ipc("WIDGET continue_watching"), "jf-movie-1080")
+        assert item is not None, "the item must still be present"
+        assert item["resume_pos"] == 30, item
+
+        # Release the parked pre-stop pass: its stale 1234 body is published now.
+        gen_before = ipc("STATUS")["widget_gen"]
+        fake_admin.clear_faults()
+        worker.join(timeout=30)
+        assert not worker.is_alive(), reply
+        _poll(lambda: ipc("STATUS")["widget_gen"] > gen_before, timeout=10.0)
+
+        item = _cw_item(ipc("WIDGET continue_watching"), "jf-movie-1080")
+        assert item is not None, "the stale publish must not drop the item"
+        assert item["resume_pos"] == 30, item
+    finally:
+        fake_admin.clear_faults()
+        worker.join(timeout=5)
 
 
 # ------------------------------- Step 6: stop gate ordering
