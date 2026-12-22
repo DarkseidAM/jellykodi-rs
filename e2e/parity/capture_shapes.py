@@ -541,11 +541,12 @@ def kodi_delta(base: str, token: str, probe: Probe):
 
     The response groups are independent — a recent window can carry added items
     without any user-data change — and the parity check needs every group's
-    entry shape, so each window's populated groups are merged and probing stops
-    once all four are covered. A window whose request fails is skipped, so one
-    slow or flaky response cannot abort the capture. If no window yields any
-    entries, the capture fails: an all-empty delta would silently drop the entry
-    fields from the parity check.
+    entry shape, so each window's groups are merged (empty arrays kept for their
+    shape markers) and probing stops once all four have entries. A failed window
+    is skipped, but incomplete coverage after a failure is an error: the missing
+    groups cannot be certified, and returning a partial merge would silently drop
+    them from the parity check. If no window yields any entries, the capture
+    fails for the same reason.
     """
     windows = kodi_delta_windows()
     merged = {}
@@ -563,13 +564,13 @@ def kodi_delta(base: str, token: str, probe: Probe):
             continue
         for key, value in response.items():
             if key in KODI_DELTA_GROUPS:
-                if isinstance(value, list) and value:
+                if isinstance(value, list):
                     merged.setdefault(key, []).extend(value)
             else:
                 merged.setdefault(key, value)
         if all(merged.get(group) for group in KODI_DELTA_GROUPS):
             return merged
-    if failures == len(windows) and last_error is not None:
+    if failures > 0:
         raise last_error from None
     if not any(merged.get(group) for group in KODI_DELTA_GROUPS):
         raise CaptureError(
