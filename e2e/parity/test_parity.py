@@ -131,36 +131,50 @@ def _delta_probe():
     return Probe("probe", "GET", "/delta", [("LastUpdateDT", "fabricated")])
 
 
-def test_kodi_delta_stops_at_the_first_non_empty_window(monkeypatch):
+def _all_delta_groups():
+    from e2e.parity.capture_shapes import KODI_DELTA_GROUPS
+
+    return {group: ["fabricated"] for group in KODI_DELTA_GROUPS}
+
+
+def test_kodi_delta_stops_once_every_group_has_entries(monkeypatch):
     from e2e.parity import capture_shapes
 
     calls = []
 
     def fake_request(base, token, probe):
         calls.append(dict(probe.query)["LastUpdateDT"])
-        return {"ItemsAdded": ["fabricated"]}
+        return _all_delta_groups()
 
     monkeypatch.setattr(capture_shapes, "request", fake_request)
     response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
 
-    assert response["ItemsAdded"]
+    assert response == _all_delta_groups()
     assert calls == [capture_shapes.kodi_delta_windows()[0]], "only the narrowest window is probed"
 
 
-def test_kodi_delta_widens_until_a_window_has_entries(monkeypatch):
+def test_kodi_delta_merges_groups_across_windows(monkeypatch):
     from e2e.parity import capture_shapes
 
     calls = []
 
     def fake_request(base, token, probe):
         calls.append(dict(probe.query)["LastUpdateDT"])
-        return {"ItemsAdded": []} if len(calls) == 1 else {"ItemsUpdated": ["fabricated"]}
+        if len(calls) == 1:
+            # A recent window can carry additions without any user-data change.
+            return {"ItemsAdded": ["added"]}
+        return {
+            "ItemsUpdated": ["updated"],
+            "UserDataChanged": ["changed"],
+            "ItemsRemoved": ["removed"],
+        }
 
     monkeypatch.setattr(capture_shapes, "request", fake_request)
     response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
 
-    assert response["ItemsUpdated"]
     assert calls == capture_shapes.kodi_delta_windows()
+    assert response["ItemsAdded"] == ["added"]
+    assert response["UserDataChanged"] == ["changed"]
 
 
 def test_kodi_delta_skips_a_failed_window(monkeypatch):
@@ -172,12 +186,12 @@ def test_kodi_delta_skips_a_failed_window(monkeypatch):
         calls.append(dict(probe.query)["LastUpdateDT"])
         if len(calls) == 1:
             raise capture_shapes.CaptureError("probe: TimeoutError")
-        return {"ItemsAdded": ["fabricated"]}
+        return _all_delta_groups()
 
     monkeypatch.setattr(capture_shapes, "request", fake_request)
     response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
 
-    assert response["ItemsAdded"]
+    assert response == _all_delta_groups()
     assert calls == capture_shapes.kodi_delta_windows()
 
 

@@ -360,9 +360,9 @@ PLAYBACK_PROBE_BODY = {
 #: KodiSyncQueue delta probe.  The plugin scans its activity log from
 #: ``LastUpdateDT``, so a fixed ancient watermark makes every capture scan the
 #: whole library history and eventually exceed the request timeout. Fabricated
-#: windows are tried most-recent first and widened only while the delta is
-#: empty, which keeps the per-entry shape (an all-empty delta only carries the
-#: group arrays).
+#: windows are tried most-recent first and merged per group until each group has
+#: entries, which keeps the per-entry shape for every group (an all-empty delta
+#: only carries the group arrays).
 KODI_DELTA_FILE = "Jellyfin.Plugin.KodiSyncQueue-uid-GetItems"
 KODI_DELTA_WINDOWS_DAYS = (30, 365)
 KODI_DELTA_GROUPS = ("ItemsAdded", "ItemsUpdated", "UserDataChanged", "ItemsRemoved")
@@ -537,15 +537,18 @@ def request(base: str, token: str, probe: Probe):
 
 
 def kodi_delta(base: str, token: str, probe: Probe):
-    """The KodiSyncQueue delta from the narrowest window that has entries.
+    """The KodiSyncQueue delta, merged from the narrowest windows that cover it.
 
-    Widening only while the delta is empty keeps the common capture fast while
-    preserving the per-entry shape. A window whose request fails is skipped, so
-    one slow or flaky response cannot abort the capture. If no window yields
-    entries, the capture fails: an all-empty delta would silently drop the
-    entry fields from the parity check.
+    The response groups are independent — a recent window can carry added items
+    without any user-data change — and the parity check needs every group's
+    entry shape, so each window's populated groups are merged and probing stops
+    once all four are covered. A window whose request fails is skipped, so one
+    slow or flaky response cannot abort the capture. If no window yields any
+    entries, the capture fails: an all-empty delta would silently drop the entry
+    fields from the parity check.
     """
     windows = kodi_delta_windows()
+    merged = {}
     last_error = None
     failures = 0
     for window in windows:
@@ -556,16 +559,24 @@ def kodi_delta(base: str, token: str, probe: Probe):
             last_error = exc
             failures += 1
             continue
-        if isinstance(response, dict) and any(
-            response.get(group) for group in KODI_DELTA_GROUPS
-        ):
-            return response
+        if not isinstance(response, dict):
+            continue
+        for key, value in response.items():
+            if key in KODI_DELTA_GROUPS:
+                if isinstance(value, list) and value:
+                    merged.setdefault(key, []).extend(value)
+            else:
+                merged.setdefault(key, value)
+        if all(merged.get(group) for group in KODI_DELTA_GROUPS):
+            return merged
     if failures == len(windows) and last_error is not None:
         raise last_error from None
-    raise CaptureError(
-        f"{probe.file}: empty delta for every window "
-        f"({len(windows)} tried); capture cannot check the entry shape"
-    )
+    if not any(merged.get(group) for group in KODI_DELTA_GROUPS):
+        raise CaptureError(
+            f"{probe.file}: empty delta for every window "
+            f"({len(windows)} tried); capture cannot check the entry shape"
+        )
+    return merged
 
 
 def discover(base: str, token: str, user_id: str | None = None) -> dict:
