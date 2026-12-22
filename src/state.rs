@@ -176,13 +176,20 @@ pub enum OptimisticCw {
 
 struct CwOptimisticEntry {
     value: OptimisticCw,
+    /// Server position seen when the stop was recorded. A later refresh that
+    /// reports a different position carries newer progress (this device or
+    /// another one) and wins over the stop-time value.
+    server_pos: Option<i64>,
     set_at: Instant,
 }
 
 /// How long a stop-time value stays authoritative when the server never agrees.
-const CW_OPTIMISTIC_TTL: Duration = Duration::from_secs(600);
+const CW_OPTIMISTIC_TTL: Duration = Duration::from_secs(120);
 /// A fetched position this close to the optimistic one means the server caught up.
 const CW_OPTIMISTIC_MATCH_SECS: i64 = 2;
+/// Upper bound on pending stop-time values (idents from the local socket are
+/// not otherwise rate-limited).
+const CW_OPTIMISTIC_MAX_ENTRIES: usize = 32;
 
 #[derive(Debug, Default, Clone)]
 pub struct StatusSnapshot {
@@ -211,6 +218,9 @@ pub struct AppState {
     /// Stop-time Continue Watching values that outrank server rebuilds until the
     /// server's resume list reflects them.
     cw_optimistic: StdMutex<HashMap<String, CwOptimisticEntry>>,
+    /// Item and playback session from the latest `started` event. A stop from a
+    /// superseded session must not take over the widget cache.
+    active_playback: StdMutex<Option<(String, String)>>,
     pub delta_notify: Notify,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
@@ -286,6 +296,7 @@ impl AppState {
             library_items: RwLock::new(0),
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
+            active_playback: StdMutex::new(None),
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
@@ -514,11 +525,7 @@ impl AppState {
                 && let Some(arr) = cw_val.as_array()
             {
                 for it in arr {
-                    if it
-                        .get("plugin_url")
-                        .and_then(|u| u.as_str())
-                        .map(|u| u.contains(item_id))
-                        .unwrap_or(false)
+                    if cw_item_matches(it, item_id)
                         && let Some(pos) = it.get("resume_pos").and_then(|p| p.as_i64())
                     {
                         return Some(pos);
@@ -550,26 +557,51 @@ impl AppState {
         // the marker, so it can never observe one without the other. Publishers
         // use the same widget-then-marker order.
         let mut map = self.widgets.write().await;
+        let mut cached_pos = None;
         for key in &["continue_watching", "resume"] {
             if let Some(cw_val) = map.get_mut(*key)
                 && let Some(arr) = cw_val.as_array_mut()
             {
+                if cached_pos.is_none() {
+                    cached_pos = arr
+                        .iter()
+                        .find(|it| cw_item_matches(it, item_id))
+                        .and_then(|it| it.get("resume_pos"))
+                        .and_then(Value::as_i64);
+                }
                 patch_cw_value(arr, item_id, value, true);
             }
         }
         // Record even when the item is not cached yet (widgets not primed, or a
         // limited list omitted it): a later refresh including it must still
         // carry the stop-time value.
-        self.cw_optimistic
+        let mut entries = self
+            .cw_optimistic
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                item_id.to_string(),
-                CwOptimisticEntry {
-                    value,
-                    set_at: Instant::now(),
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        // A repeated stop for the same item keeps the first server baseline: the
+        // cached value may already be the optimistic one.
+        let server_pos = entries
+            .get(item_id)
+            .and_then(|entry| entry.server_pos)
+            .or(cached_pos);
+        if entries.len() >= CW_OPTIMISTIC_MAX_ENTRIES && !entries.contains_key(item_id) {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.set_at)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                entries.remove(&id);
+            }
+        }
+        entries.insert(
+            item_id.to_string(),
+            CwOptimisticEntry {
+                value,
+                server_pos,
+                set_at: Instant::now(),
+            },
+        );
     }
 
     /// True while a stop-time Continue Watching value is pending.
@@ -583,9 +615,9 @@ impl AppState {
 
     /// Overlay pending stop-time values on a freshly fetched Continue Watching
     /// array. `server_resume` maps the ids the server still reports as in
-    /// progress to their positions; a value resolves only once that data
-    /// reflects it. The merged widget list is not evidence — it drops items
-    /// through per-series deduplication and its 20-item cap.
+    /// progress to their positions; a value resolves once that data shows newer
+    /// progress than the stop did. The merged widget list is not evidence — it
+    /// drops items through per-series deduplication and its 20-item cap.
     pub fn apply_cw_optimistic(&self, cw: &mut Value, server_resume: &HashMap<String, i64>) {
         let Some(arr) = cw.as_array_mut() else {
             return;
@@ -597,23 +629,28 @@ impl AppState {
         entries.retain(|_, entry| entry.set_at.elapsed() < CW_OPTIMISTIC_TTL);
         let mut resolved = Vec::new();
         for (item_id, entry) in entries.iter() {
-            match entry.value {
-                OptimisticCw::Set { pos } => {
-                    if server_resume.get(item_id).is_some_and(|server_pos| {
-                        (server_pos - pos).abs() <= CW_OPTIMISTIC_MATCH_SECS
-                    }) {
-                        resolved.push(item_id.clone());
-                    } else {
-                        // Keep the published order: `sort_ts` is server data, so
-                        // promoting here would break the list's sort contract.
-                        patch_cw_value(arr, item_id, entry.value, false);
+            let server_moved = match (entry.server_pos, server_resume.get(item_id)) {
+                // The server reports a different position: newer progress (from
+                // this device or another one) is authoritative.
+                (Some(before), Some(now)) => (*now - before).abs() > CW_OPTIMISTIC_MATCH_SECS,
+                // Without a baseline (the stop hit an uncached item) only an
+                // exact match proves the server already has the stop position.
+                (None, Some(now)) => match entry.value {
+                    OptimisticCw::Set { pos } => {
+                        (*now - pos).abs() <= CW_OPTIMISTIC_MATCH_SECS
                     }
-                }
-                // A removal is confirmed by expiry or a playback start, never by
-                // absence from a limited resume list.
-                OptimisticCw::Remove => {
-                    patch_cw_value(arr, item_id, entry.value, false);
-                }
+                    OptimisticCw::Remove => false,
+                },
+                // Absent from the resume list is not confirmation: that list is
+                // limited, and a later page may still carry the old position.
+                (_, None) => false,
+            };
+            if server_moved {
+                resolved.push(item_id.clone());
+            } else {
+                // Keep the published order: `sort_ts` is server data, so
+                // promoting here would break the list's sort contract.
+                patch_cw_value(arr, item_id, entry.value, false);
             }
         }
         for item_id in resolved {
@@ -627,6 +664,49 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(item_id);
+    }
+
+    /// Remember the session a `started` event announced and drop any stop-time
+    /// authority left over from the previous session.
+    pub fn begin_playback(&self, item_id: &str, session_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        self.clear_cw_optimistic(item_id);
+        *self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((item_id.to_string(), session_id.to_string()));
+    }
+
+    /// False when a newer playback session for this item has already started, so
+    /// a late stop from the superseded session cannot take over the widgets.
+    /// Stops without a session id (older shims) are always accepted.
+    pub fn stop_is_current(&self, item_id: &str, session_id: &str) -> bool {
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some((active_item, active_session))
+                if active_item == item_id
+                    && !active_session.is_empty()
+                    && !session_id.is_empty() =>
+            {
+                active_session == session_id
+            }
+            _ => true,
+        }
+    }
+
+    /// Number of pending stop-time values (bounded by the admission cap).
+    #[cfg(test)]
+    pub fn cw_optimistic_len(&self) -> usize {
+        self.cw_optimistic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Age a pending entry so the TTL rule is testable without sleeping.
@@ -1063,9 +1143,10 @@ mod tests {
 
     #[tokio::test]
     async fn optimistic_cw_overlay_matches_the_exact_item_id() {
+        // `id10` first: substring matching would select it for a stop on `id1`.
         let items = serde_json::json!([
-            { "title": "One", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 },
-            { "title": "Ten", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id10", "resume_pos": 500 }
+            { "title": "Ten", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id10", "resume_pos": 500 },
+            { "title": "One", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 1234 }
         ]);
         let state = AppState::new();
         state
@@ -1104,6 +1185,92 @@ mod tests {
             .map(|it| it["title"].as_str().unwrap_or_default().to_string())
             .collect();
         assert_eq!(titles, vec!["Ten".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_yields_to_newer_server_progress() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+
+        // Another device resumed and advanced the server position: that is newer
+        // progress and wins over the stop-time value.
+        let mut fetched = serde_json::json!([
+            { "title": "Show A", "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=id1", "resume_pos": 600 }
+        ]);
+        state.apply_cw_optimistic(&mut fetched, &server_resume(&[("id1", 600)]));
+
+        assert!(!state.has_cw_optimistic());
+        assert_eq!(fetched[0]["resume_pos"].as_i64(), Some(600));
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_removal_yields_to_newer_server_progress() {
+        let state = state_after_stop("id1", 95.0, 100.0).await;
+
+        // The completed item reappears as in progress on another device.
+        let mut fetched = cw_payload();
+        state.apply_cw_optimistic(
+            &mut fetched,
+            &server_resume(&[("id1", 600), ("id2", 50)]),
+        );
+
+        assert!(!state.has_cw_optimistic());
+        assert!(
+            fetched
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|it| it["title"] == "Show A")
+        );
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_resolves_when_an_uncached_stop_reaches_the_server() {
+        let state = AppState::new();
+        state.optimistic_update_cw("id1", 30.0, 100.0).await;
+
+        let mut fetched = serde_json::json!([]);
+        state.apply_cw_optimistic(&mut fetched, &server_resume(&[("id1", 30)]));
+        assert!(!state.has_cw_optimistic());
+    }
+
+    #[tokio::test]
+    async fn optimistic_cw_entries_are_bounded() {
+        let state = AppState::new();
+        for i in 0..(CW_OPTIMISTIC_MAX_ENTRIES + 8) {
+            state
+                .optimistic_update_cw(&format!("id-{i}"), 30.0, 100.0)
+                .await;
+        }
+        assert_eq!(state.cw_optimistic_len(), CW_OPTIMISTIC_MAX_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn playback_start_clears_the_stop_time_value() {
+        let state = state_after_stop("id1", 30.0, 100.0).await;
+        assert!(state.has_cw_optimistic());
+
+        state.begin_playback("id1", "session-2");
+
+        assert!(!state.has_cw_optimistic());
+        assert!(state.stop_is_current("id1", "session-2"));
+        assert!(!state.stop_is_current("id1", "session-1"));
+    }
+
+    #[test]
+    fn stop_from_a_superseded_session_is_not_current() {
+        let state = AppState::new();
+        assert!(
+            state.stop_is_current("id1", "session-1"),
+            "no playback registered yet"
+        );
+
+        state.begin_playback("id1", "session-1");
+        assert!(state.stop_is_current("id1", "session-1"));
+        assert!(state.stop_is_current("id2", "session-2"), "other items are independent");
+        assert!(state.stop_is_current("id1", ""), "older shims omit the session");
+
+        state.begin_playback("id1", "session-2");
+        assert!(!state.stop_is_current("id1", "session-1"));
     }
 
     #[tokio::test]

@@ -187,8 +187,9 @@ pub async fn handle_event(
         "started" => {
             state.set_playing(true);
             if !item_id.is_empty() {
-                // Playback restarted: server reports become authoritative again.
-                state.clear_cw_optimistic(&item_id);
+                // Playback restarted: server reports become authoritative again
+                // and a stop from the previous session is no longer current.
+                state.begin_playback(&item_id, &play_session_id);
                 let _ = client
                     .reporting_started(&item_id, &media_source_id, &play_session_id, position_ticks)
                     .await;
@@ -212,8 +213,12 @@ pub async fn handle_event(
         "stopped" | "ended" => {
             state.set_playing(false);
             if !item_id.is_empty() {
-                // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture
-                state.optimistic_update_cw(&item_id, pos, duration).await;
+                // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
+                // A stop from a session that a newer `started` superseded must not
+                // take over the widget cache.
+                if state.stop_is_current(&item_id, &play_session_id) {
+                    state.optimistic_update_cw(&item_id, pos, duration).await;
+                }
 
                 // 2. Background authoritative reporting and widget refresh
                 let c = client.clone();
