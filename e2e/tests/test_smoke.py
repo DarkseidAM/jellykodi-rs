@@ -214,6 +214,24 @@ def test_fake_next_up_enable_resumable_has_observable_effect():
             await fake.close()
     asyncio.run(run())
 
+
+def test_fake_next_up_userdata_serializes_last_played_date():
+    async def run():
+        fake = await start_fake(build_library())
+        try:
+            # Issue #24: a NextUp item with play history carries a string stamp
+            # on the real server; a null/missing value would surface as
+            # Items[].UserData.LastPlayedDate:NoneType and fail live parity.
+            items = _get(fake.base_url + "/Shows/NextUp?EnableResumable=false")["Items"]
+            assert items, "expected at least one NextUp item"
+            for item in items:
+                value = item["UserData"].get("LastPlayedDate")
+                assert isinstance(value, str) and value, item["Id"]
+        finally:
+            await fake.close()
+    asyncio.run(run())
+
+
 def test_sidecar_starts_and_reports_status(sidecar, ipc):
     st = ipc("STATUS")
     assert st["online"] is True

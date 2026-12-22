@@ -103,6 +103,7 @@
  "Items[].UserData.IsFavorite:bool",
  "Items[].UserData.ItemId:str",
  "Items[].UserData.Key:str",
+ "Items[].UserData.LastPlayedDate:str",
  "Items[].UserData.PlayCount:int",
  "Items[].UserData.PlaybackPositionTicks:int",
  "Items[].UserData.Played:bool",

@@ -111,6 +111,16 @@ def test_fake_matches_real_shapes(fake_shapes):
     assert not failures, "fake is missing real fields:\n" + "\n".join(failures)
 
 
+def test_fake_next_up_carries_the_real_userdata_last_played_type(fake_shapes):
+    # Issue #24: a real /Shows/NextUp serializes
+    # Items[].UserData.LastPlayedDate:str for items with play history. A null
+    # stamp surfaces as :NoneType, which diffable() does not collapse into :str.
+    assert (
+        "Items[].UserData.LastPlayedDate:str"
+        in diffable(fake_shapes["Shows-NextUp"])
+    )
+
+
 def test_committed_shapes_have_schema_grammar():
     """Every committed line must be ``<schema path>:<type>`` — values impossible."""
     real = _load_real_shapes()
