@@ -20,6 +20,7 @@ machinery (fabricated data only), so the guard cannot rot silently offline.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import os
 import pathlib
@@ -41,6 +42,7 @@ from e2e.parity.capture_shapes import (  # noqa: E402
     collect_strings,
     diffable,
     discover,
+    kodi_delta_windows,
     named,
     shape,
 )
@@ -109,6 +111,42 @@ def test_fake_matches_real_shapes(fake_shapes):
     for name in sorted(set(fake_shapes) - set(real)):
         warnings.warn(f"{name}: fake produces a shape the real capture did not")
     assert not failures, "fake is missing real fields:\n" + "\n".join(failures)
+
+
+def test_kodi_delta_windows_probe_recent_first():
+    # A fixed 2020 watermark made the plugin scan six years of history and
+    # eventually exceed the request timeout (live-parity, 2026-12-22).
+    windows = kodi_delta_windows()
+    assert len(windows) > 1
+    assert len(set(windows)) == len(windows)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    first = datetime.datetime.strptime(windows[0][:19], "%Y-%m-%dT%H:%M:%S")
+    assert abs((now - first) - datetime.timedelta(days=30)) <= datetime.timedelta(days=1)
+    assert windows[0] > windows[1], "narrowest window is probed first"
+
+
+def test_kodi_delta_stops_at_the_first_non_empty_window():
+    from e2e.fakejellyfin.app import start_fake
+    from e2e.fixtures.library import build_library
+    from e2e.parity.capture_shapes import KODI_DELTA_GROUPS, Probe, kodi_delta
+
+    fake = asyncio.run(start_fake(build_library()))
+    try:
+        _prime_fake(fake)
+        response = kodi_delta(
+            fake.base_url,
+            "",
+            Probe(
+                "probe",
+                "GET",
+                "/Jellyfin.Plugin.KodiSyncQueue/u/GetItems",
+                [("LastUpdateDT", "fabricated")],
+            ),
+        )
+        assert isinstance(response, dict), response
+        assert any(response.get(group) for group in KODI_DELTA_GROUPS), response
+    finally:
+        asyncio.run(fake.close())
 
 
 def test_fake_next_up_carries_the_real_userdata_last_played_type(fake_shapes):
