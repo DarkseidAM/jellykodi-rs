@@ -125,28 +125,68 @@ def test_kodi_delta_windows_probe_recent_first():
     assert windows[0] > windows[1], "narrowest window is probed first"
 
 
-def test_kodi_delta_stops_at_the_first_non_empty_window():
-    from e2e.fakejellyfin.app import start_fake
-    from e2e.fixtures.library import build_library
-    from e2e.parity.capture_shapes import KODI_DELTA_GROUPS, Probe, kodi_delta
+def _delta_probe():
+    from e2e.parity.capture_shapes import Probe
 
-    fake = asyncio.run(start_fake(build_library()))
-    try:
-        _prime_fake(fake)
-        response = kodi_delta(
-            fake.base_url,
-            "",
-            Probe(
-                "probe",
-                "GET",
-                "/Jellyfin.Plugin.KodiSyncQueue/u/GetItems",
-                [("LastUpdateDT", "fabricated")],
-            ),
-        )
-        assert isinstance(response, dict), response
-        assert any(response.get(group) for group in KODI_DELTA_GROUPS), response
-    finally:
-        asyncio.run(fake.close())
+    return Probe("probe", "GET", "/delta", [("LastUpdateDT", "fabricated")])
+
+
+def test_kodi_delta_stops_at_the_first_non_empty_window(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        return {"ItemsAdded": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsAdded"]
+    assert calls == [capture_shapes.kodi_delta_windows()[0]], "only the narrowest window is probed"
+
+
+def test_kodi_delta_widens_until_a_window_has_entries(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        return {"ItemsAdded": []} if len(calls) == 1 else {"ItemsUpdated": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsUpdated"]
+    assert calls == capture_shapes.kodi_delta_windows()
+
+
+def test_kodi_delta_skips_a_failed_window(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    calls = []
+
+    def fake_request(base, token, probe):
+        calls.append(dict(probe.query)["LastUpdateDT"])
+        if len(calls) == 1:
+            raise capture_shapes.CaptureError("probe: TimeoutError")
+        return {"ItemsAdded": ["fabricated"]}
+
+    monkeypatch.setattr(capture_shapes, "request", fake_request)
+    response = capture_shapes.kodi_delta("http://unused", "", _delta_probe())
+
+    assert response["ItemsAdded"]
+    assert calls == capture_shapes.kodi_delta_windows()
+
+
+def test_kodi_delta_fails_when_no_window_has_entries(monkeypatch):
+    from e2e.parity import capture_shapes
+
+    monkeypatch.setattr(capture_shapes, "request", lambda *args: {"ItemsAdded": []})
+    with pytest.raises(capture_shapes.CaptureError, match="empty delta for every window"):
+        capture_shapes.kodi_delta("http://unused", "", _delta_probe())
 
 
 def test_fake_next_up_carries_the_real_userdata_last_played_type(fake_shapes):

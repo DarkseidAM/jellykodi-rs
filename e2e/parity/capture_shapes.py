@@ -540,21 +540,32 @@ def kodi_delta(base: str, token: str, probe: Probe):
     """The KodiSyncQueue delta from the narrowest window that has entries.
 
     Widening only while the delta is empty keeps the common capture fast while
-    preserving the per-entry shape.
+    preserving the per-entry shape. A window whose request fails is skipped, so
+    one slow or flaky response cannot abort the capture. If no window yields
+    entries, the capture fails: an all-empty delta would silently drop the
+    entry fields from the parity check.
     """
-    response = {}
-    for window in kodi_delta_windows():
+    windows = kodi_delta_windows()
+    last_error = None
+    failures = 0
+    for window in windows:
         candidate = Probe(probe.file, probe.method, probe.path, [("LastUpdateDT", window)])
-        response = request(base, token, candidate)
+        try:
+            response = request(base, token, candidate)
+        except CaptureError as exc:
+            last_error = exc
+            failures += 1
+            continue
         if isinstance(response, dict) and any(
             response.get(group) for group in KODI_DELTA_GROUPS
         ):
             return response
-    print(
-        "note: KodiSyncQueue delta is empty for every window tried",
-        file=sys.stderr,
+    if failures == len(windows) and last_error is not None:
+        raise last_error from None
+    raise CaptureError(
+        f"{probe.file}: empty delta for every window "
+        f"({len(windows)} tried); capture cannot check the entry shape"
     )
-    return response
 
 
 def discover(base: str, token: str, user_id: str | None = None) -> dict:
