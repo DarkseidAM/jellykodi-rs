@@ -12,6 +12,7 @@ on:
     inputs:
       run_box: { type: boolean, default: false }
       run_live_parity: { type: boolean, default: false }
+      strict_kodi: { type: boolean, default: false }
     secrets:
       TS_OAUTH_CLIENT_ID: { required: false }
       TS_OAUTH_SECRET: { required: false }
@@ -51,6 +52,7 @@ jobs:
       - run: python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
       - run: python3 tests/test_version_match.py
       - run: python3 tests/test_kodi_playback.py
+      - run: python3 tests/test_release_scripts.py
 
   host:
     needs: [rust]
@@ -83,8 +85,8 @@ jobs:
   kodi-container:
     needs: [host]
     runs-on: ubuntu-latest
-    # Runs on every MR but is non-blocking until proven stable; strictly blocking on tags.
-    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+    # Runs on every MR but is non-blocking until proven stable; strictly blocking on tags or release gates.
+    continue-on-error: ${{ !(startsWith(github.ref, 'refs/tags/v') || inputs.strict_kodi) }}
     # continue-on-error masks failures in needs.*.result; expose the job's real
     # status from a final always() step (setup-step failures skip `run`).
     outputs:
@@ -184,7 +186,7 @@ jobs:
     steps:
       - name: Enforce suite results
         env:
-          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.strict_kodi }}
           R_RUST: ${{ needs.rust.result }}
           R_PYTHON: ${{ needs.python.result }}
           R_HOST: ${{ needs.host.result }}
