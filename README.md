@@ -1,84 +1,149 @@
 # jellykodi-rs
 
-Hybrid **Jellyfin 12** client for **CoreELEC** (aarch64): a Rust sidecar syncs a native Kodi `MyVideos` library and pre-warms home widgets; a thin Python add-on (`plugin.video.jellykodi`) renders instantly over a Unix socket.
+[![E2E](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/e2e.yml/badge.svg)](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/e2e.yml)
+[![Release](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/release.yml/badge.svg)](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/DarkseidAM/jellykodi-rs)](https://github.com/DarkseidAM/jellykodi-rs/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 
-> Not a fork of [jellyfin-kodi](https://github.com/jellyfin/jellyfin-kodi) or [JellyCon](https://github.com/jellyfin/jellycon). Separate add-on id.
+Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemon (`jellykodi-rs`) syncs a native Kodi `MyVideos` library and pre-warms home widgets in RAM, while a thin Python add-on (`plugin.video.jellykodi`) serves instant `ListItem`s and handles playback over a Unix socket.
+
+> [!NOTE]
+> Not a fork of [jellyfin-kodi](https://github.com/jellyfin/jellyfin-kodi) or [JellyCon](https://github.com/jellyfin/jellycon). Uses its own add-on ID (`plugin.video.jellykodi`) and does not touch legacy add-on data.
+
+## Highlights
+
+- **Native Kodi Library Sync** — Stages and atomically swaps `MyVideos149` / `MyVideos150` databases (movies, multi-library series merge, boxsets, multi-version `videoversion` rows) tracked via `jellykodi_map.db`, with incremental `KodiSyncQueue` + WebSocket delta updates.
+- **Instant RAM-Cached Widgets** — Startup widget priming (`PRIME_WIDGETS`) + background refresh keep home rows responsive, with optimistic stop-time updates to **Continue Watching** before the server poll catches up.
+- **Modern Playback Experience** — Resolves `PlaybackInfo` streams, filters out bitmap subtitles from `setSubtitles` to avoid Kodi curl stalls, integrates with **Up Next** (`service.upnext`) plus a built-in next-episode fallback, skips intros, and preserves sticky version selection across episodes.
+- **Premature-EOF Protection** — Guards `onPlayBackEnded` against truncated HTTP streams so failed reads do not falsely mark unwatched media complete or skip to the next episode.
 
 ## Requirements
 
-- Jellyfin **12.x** server (tested against **12.4.0**)
-- CoreELEC / Kodi 21+ on aarch64 (e.g. Homatics R 4K Plus)
-- Modern auth only: `Authorization: MediaBrowser …` (legacy `X-Emby-Token` / `api_key` are **not** used)
+- **Jellyfin 12.x** server (tested against **12.4.0**)
+- **CoreELEC** on `aarch64` with **Kodi 21+** (Omega) or **Kodi 22** (Piers; `MyVideos149`–`MyVideos150`, Python 3.14-safe) — e.g. Homatics Box R 4K Plus
+- **Modern auth only** — `Authorization: MediaBrowser …` (legacy `X-Emby-Token` and `api_key` query auth are **not** used)
 
 ## Install (CoreELEC)
 
-**Recommended (auto-updates):**
+### Recommended (auto-updates via repository)
 
-1. Download [`repository.jellykodi-1.0.0.zip`](https://github.com/DarkseidAM/jellykodi-rs/releases/latest) from the latest Release (or from [GitHub Pages](https://darkseidam.github.io/jellykodi-rs/)).
-2. In Kodi: **Add-ons → Install from zip** → install the repository zip once.
-3. **Add-ons → Install from repository → JellyKodi Repository → Video add-ons → JellyKodi Hybrid**.
-4. Open add-on settings: set **Server URL**, **User ID**, **Access token** (reuse from JellyCon `auth.json` if migrating).
-5. Restart Kodi (service starts `bin/jellykodi-rs`).
+1. Download [`repository.jellykodi-1.0.0.zip`](https://github.com/DarkseidAM/jellykodi-rs/releases/latest) from the latest GitHub Release (or from the [GitHub Pages feed](https://darkseidam.github.io/jellykodi-rs/)).
+2. In Kodi: **Add-ons → Install from zip file** → install `repository.jellykodi-1.0.0.zip` once.
+3. **Add-ons → Install from repository → JellyKodi Repository → Video add-ons → jellykodi**.
+4. Open **jellykodi** settings:
+   - **Jellyfin**: set **Server URL** (e.g. `https://jellyfin.example`, no `/emby` prefix), **User ID**, **Access token** (can be copied from JellyCon `auth.json` if migrating), and optional **Device ID** (defaults to `jellykodi-coreelec`).
+   - Select **Save and restart service** to write `config.json` and restart `jellykodi-rs` immediately (no full Kodi reboot required; `service.py` also manages the daemon on boot).
+5. Optional **Playback** toggles in settings: **Skip intros**, **Play next episode**, **Ask before resuming**, and **Ask to select version**.
 
-Kodi will pick up newer `plugin.video.jellykodi` versions from  
-`https://darkseidam.github.io/jellykodi-rs/` on the next add-on update check.
+Kodi automatically pulls newer `plugin.video.jellykodi` releases from `https://darkseidam.github.io/jellykodi-rs/` on update checks.
 
-**One-shot zip (no auto-update):** install `plugin.video.jellykodi-*.zip` from [Releases](https://github.com/DarkseidAM/jellykodi-rs/releases) instead of step 3.
+### One-shot zip (no auto-update)
 
-Point Arctic / skinshortcuts widget paths at:
+Install `plugin.video.jellykodi-<version>.zip` directly from [Releases](https://github.com/DarkseidAM/jellykodi-rs/releases) instead of steps 1–3.
+
+## Widgets, Actions & Context Menu
+
+Point Arctic / `skinshortcuts` widget paths at `plugin://plugin.video.jellykodi/?mode=widget&type=<name>`:
 
 ```text
 plugin://plugin.video.jellykodi/?mode=widget&type=continue_watching
+plugin://plugin.video.jellykodi/?mode=widget&type=next_up
 plugin://plugin.video.jellykodi/?mode=widget&type=recently_added_movies
 plugin://plugin.video.jellykodi/?mode=widget&type=recently_added_episodes
 ```
 
-Snapshot your skinshortcuts JSON before editing so you can roll back.
+> [!TIP]
+> Snapshot your `skinshortcuts` JSON before editing widget paths so you can roll back easily.
 
-### Manual full resync
+<details>
+<summary>All supported widget types, plugin routes, and context actions</summary>
 
-```text
-plugin://plugin.video.jellykodi/?mode=resync
+| Widget `type=` | Description / Aliases |
+| --- | --- |
+| `continue_watching` | Merged resume + next up (`resume`) |
+| `next_up` | TV Next Up (`tv_next_up`) |
+| `in_progress_movies` | In-progress movies (`movies_in_progress`) |
+| `in_progress_episodes` | In-progress episodes (`tv_in_progress`) |
+| `recently_added_movies` | Recently added movies (`recent_movies`) |
+| `recently_added_episodes` | Recently added episodes (`recent_episodes`) |
+| `recent_all` | Combined recent items |
+| `favorites_movies`, `favorites_shows` | Favorite movies / TV shows |
+| `favorites_all`, `favorite_collections` | All favorites (`favorites`) / favorite collections |
+| `random_movies`, `random_tvshows`, `random_all` | Random picks (`movie_recommendations` aliases `random_movies`) |
+| `unplayed_movies` | Unplayed movies |
+| `collections`, `cast` | Boxsets / cast recommendations |
+
+| Plugin URL | Action |
+| --- | --- |
+| `plugin://plugin.video.jellykodi/?mode=resync` | Queue a full `MyVideos` library resync |
+| `plugin://plugin.video.jellykodi/?mode=refresh_widgets` | Rebuild cached widgets immediately |
+| `plugin://plugin.video.jellykodi/?mode=search` | Search Jellyfin items (`&q=` optional) |
+| `plugin://plugin.video.jellykodi/?mode=browse&id=<id>` | Browse a Jellyfin folder / series / season |
+| `plugin://plugin.video.jellykodi/?mode=status` | Display daemon `STATUS` JSON dialog |
+| `plugin://plugin.video.jellykodi/?mode=reload_skin` | Trigger Kodi `ReloadSkin()` |
+
+Right-clicking a `plugin.video.jellykodi` item opens **JellyKodi actions** ([`context.py`](plugin.video.jellykodi/context.py)): **Play version...**, **Mark watched**, and **Add favorite**.
+
+</details>
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Kodi["Kodi UI / Skin"] -->|"plugin:// calls"| Default["default.py / context.py"]
+    Service["service.py (supervises daemon + xbmc.Player)"] <-->|"Unix socket (jellykodi.sock)"| Daemon["jellykodi-rs (Tokio)"]
+    Default <-->|"Unix socket (WIDGET, PLAY, BROWSE...)"| Daemon
+    Daemon <-->|"HTTP/2 + WebSocket + KodiSyncQueue"| JF["Jellyfin 12 Server"]
+    Daemon -->|"Atomic stage & swap"| DB["MyVideos149/150.db + jellykodi_map.db"]
 ```
 
-## Architecture (short)
+| Component | Role |
+| --- | --- |
+| `jellykodi-rs` (`src/`) | Rust sidecar: HTTP/2 + WebSocket (`MediaBrowser` auth + KeepAlive), `KodiSyncQueue` delta poll, RAM widget cache, staging `MyVideos` builder, `PlaybackInfo` resolver, session progress reporting. |
+| `plugin.video.jellykodi` (`default.py`, `service.py`, `context.py`, `version_match.py`) | Thin Python shim: renders `ListItem`s, supervises `jellykodi-rs`, owns the single `xbmc.Player` + `UpNextMonitor`, handles intro skip and sticky multi-version playback. |
+| [`systemd/jellykodi-rs.service`](systemd/jellykodi-rs.service) | Optional systemd unit to pre-start the daemon before `kodi.service` (by default `service.py` launches and supervises the binary). |
 
-- **Daemon** `jellykodi-rs`: HTTP/2 + WebSocket (`ApiKey` + KeepAlive) + KodiSyncQueue poll, widget RAM cache, staging MyVideos swap, PlaybackInfo resolve, session progress POSTs.
-- **Shim** `default.py` / `service.py`: warm invoker ListItems; sole `xbmc.Player` owner.
+Daemon paths and optional tuning knobs (`widget_now_timeout_secs`, `widget_prime_timeout_secs`, `ws_reconnect_initial_ms`, `ws_reconnect_max_ms`, `kodisync_publish_delay_secs`) live in `config.json` inside the add-on profile directory (`/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/config.json`) — see [`src/config.rs`](src/config.rs) and [`e2e/README.md`](e2e/README.md#config-knobs-all-optional-backward-compatible).
 
-Server path example: `https://jellyfin.example` (no `/emby` prefix).
+## Development & Testing
 
-## Testing
-
-End-to-end verification lives in `e2e/` — a three-tier simulation harness plus
-a shape-parity check. See [`e2e/README.md`](e2e/README.md) for details
-(fixtures, config knobs, how to add a test, the no-real-data rule).
+[`rust-toolchain.toml`](rust-toolchain.toml) automatically pins Rust **1.100.0** (edition 2024) with `clippy`, `rustfmt`, `aarch64-unknown-linux-gnu`, and `x86_64-unknown-linux-gnu`:
 
 ```bash
-scripts/e2e.sh tier0    # host black-box suite: real daemon + real addon Python vs the fake Jellyfin
-scripts/e2e.sh parity   # shape-only fake-vs-real Jellyfin parity (no values, no secrets)
-scripts/e2e.sh kodi     # real-Kodi-in-Docker JSON-RPC tier
-scripts/e2e.sh box      # isolated temp-process CoreELEC box check (fake Kodi/Jellyfin; no live Kodi/TV)
+# Build native or CoreELEC aarch64 release binary
+cargo build --release
+cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+### Unit & E2E verification
+
+End-to-end verification lives in `e2e/` — a simulation harness plus shape-only Jellyfin parity checks. See [`e2e/README.md`](e2e/README.md) for fixture layout, config knobs, and the **no-real-data** rule.
+
+```bash
+# Unit & lint gate
+cargo test
+cargo test --all-features          # includes test-util-gated IPC integration tests
+cargo clippy --all-targets --all-features -- -D warnings
+python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py \
+  plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+python3 tests/test_version_match.py
+python3 tests/test_kodi_playback.py
+
+# End-to-end suites (requires: pip install -r e2e/requirements.txt)
+scripts/e2e.sh tier0    # host black-box suite: real daemon + real addon Python vs fake Jellyfin
+scripts/e2e.sh parity   # offline shape-only fake-vs-real Jellyfin parity (no values, no secrets)
+scripts/e2e.sh kodi     # real Kodi in Docker JSON-RPC tier
+scripts/e2e.sh box      # isolated temp-process CoreELEC box check (no live Kodi/TV mutation)
 scripts/e2e.sh all      # tier0 + parity
 ```
 
-Unit checks: `cargo test`, `cargo test --all-features` (the latter also runs
-the `test-util`-gated IPC integration tests), `cargo clippy --all-targets
---all-features -- -D warnings`, `python3 tests/test_version_match.py`,
-`python3 tests/test_kodi_playback.py`.
+### CI & Release Policy
 
-**CI policy:** every MR and every push to `main` runs the full suite — Rust
-tests + clippy on x86_64 and aarch64, Python unit, host E2E on both
-architectures, offline parity, and the Kodi-container tier (non-blocking
-outside tags). Every `v*` tag runs literally everything — including live
-parity re-capture and the isolated CoreELEC box check — all blocking; on those
-tag runs release packaging/publishing waits on the e2e workflow's `gate` job.
-Pushes to `main` build `-dev` packages ungated (the e2e suite runs in its own
-workflow); publishing is tag-only.
-
-Develop: `rustup default 1.100.0`; `cargo build --release --target
-aarch64-unknown-linux-gnu` (GitHub Actions builds the aarch64 add-on zip on
-every push/tag).
+| Trigger | Checks Run | Packaging / Release |
+| --- | --- | --- |
+| **PR / push to `main`** | Rust + clippy (`x86_64` & `aarch64`), Python unit, host E2E (`x86_64` & `aarch64`), offline parity, `kodi-container` (warning-only outside tags) | Builds `-dev` add-on & repository artifacts (`release.yml`) |
+| **`v*` tag** | All of the above **blocking** + `live-parity` (re-captures real-server shapes) + `box` (isolated CoreELEC check) via `e2e.yml`'s `gate` job | Publishes GitHub Release + deploys repository feed to GitHub Pages |
+| **Weekly schedule / `workflow_dispatch`** | `live-parity` (weekly & `main` dispatch); `box` (`main` dispatch with `run_box=true`) | Optional GitHub Pages publish via `publish_pages=true` |
 
 ## License
 
