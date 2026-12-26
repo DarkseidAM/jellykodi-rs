@@ -142,6 +142,7 @@ class ReleaseScriptsTest(unittest.TestCase):
             backfill.CommitRecord("bc21a36000000", "fix: avoid marking truncated EOF playback as completed", ""),
             backfill.CommitRecord("1e2795c000000", "docs(e2e): update the parity test count (#28)", ""),
             backfill.CommitRecord("95cf86d000000", "chore(deps): bump dependencies", ""),
+            backfill.CommitRecord("deadbeef00000", "chore!: drop legacy config key", ""),
         ]
         sec = backfill.build_release_section("v0.7.3", "2026-12-22", "v0.7.1", commits)
         rendered = backfill.render_section_markdown(sec)
@@ -153,6 +154,8 @@ class ReleaseScriptsTest(unittest.TestCase):
         self.assertNotIn("v0.7.2", rendered)
         self.assertIn("avoid marking truncated EOF playback as completed", rendered)
         self.assertIn("### Documentation", rendered)
+        self.assertIn("### ⚠ BREAKING CHANGES", rendered)
+        self.assertIn("drop legacy config key", rendered)
         self.assertNotIn("bump dependencies", rendered)
 
     def test_apply_github_dry_run_makes_no_writes(self):

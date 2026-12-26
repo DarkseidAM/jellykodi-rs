@@ -151,13 +151,13 @@ def build_release_section(
         breaking = bool(m.group("breaking"))
         desc = m.group("desc")
 
-        if ctype in HIDDEN_TYPES:
-            continue
-
         if breaking or "BREAKING CHANGE:" in c.body or "BREAKING-CHANGE:" in c.body:
             sec.groups.setdefault("breaking", []).append(
                 format_commit_line(desc, c.sha, scope, repo_slug)
             )
+
+        if ctype in HIDDEN_TYPES:
+            continue
 
         if any(k == ctype for k, _ in SECTION_ORDER):
             sec.groups.setdefault(ctype, []).append(
