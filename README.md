@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="plugin.video.jellykodi/resources/icon.png" width="140" alt="jellykodi-rs logo" />
+</p>
+
 # jellykodi-rs
 
 [![E2E](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/e2e.yml/badge.svg)](https://github.com/DarkseidAM/jellykodi-rs/actions/workflows/e2e.yml)
