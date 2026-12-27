@@ -105,9 +105,18 @@ pub struct JellyfinClient {
     playback_timeout: Duration,
 }
 
+fn is_two_factor_challenge(body: &str) -> bool {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+        && v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true)
+    {
+        return true;
+    }
+    body.contains("twoFactorRequired")
+}
+
 fn map_status(status: reqwest::StatusCode, url: &str, body: String) -> JellyError {
     let code = status.as_u16();
-    if code == 401 || code == 403 {
+    if code == 401 || (code == 403 && is_two_factor_challenge(&body)) {
         JellyError::Unauthorized { status: code, body }
     } else {
         JellyError::Api(format!("{status} {url}: {body}"))
@@ -910,12 +919,23 @@ mod tests {
     }
 
     #[test]
-    fn map_status_maps_401_and_403_to_unauthorized() {
+    fn map_status_maps_401_and_403_challenge_to_unauthorized() {
         let e401 = map_status(reqwest::StatusCode::UNAUTHORIZED, "http://jf/x", "no".into());
         assert!(matches!(e401, JellyError::Unauthorized { status: 401, .. }));
 
-        let e403 = map_status(reqwest::StatusCode::FORBIDDEN, "http://jf/x", "2fa".into());
-        assert!(matches!(e403, JellyError::Unauthorized { status: 403, .. }));
+        let e403_2fa = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"twoFactorRequired":true}"#.into(),
+        );
+        assert!(matches!(e403_2fa, JellyError::Unauthorized { status: 403, .. }));
+
+        let e403_perm = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"Error":"Forbidden"}"#.into(),
+        );
+        assert!(matches!(e403_perm, JellyError::Api(_)));
 
         let e500 = map_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "http://jf/x", "err".into());
         assert!(matches!(e500, JellyError::Api(_)));

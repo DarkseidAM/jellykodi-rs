@@ -292,7 +292,9 @@ def test_apply_settings_rewrites_config_and_creates_restart_flag(
 
     run_plugin({"mode": "apply_settings"})
 
-    cfg = json.loads((kodi_home.profile / "config.json").read_text(encoding="utf-8"))
+    cfg_path = kodi_home.profile / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert os.stat(cfg_path).st_mode & 0o777 == 0o600
     assert cfg["server_url"] == "https://jf-new.invalid"
     assert cfg["user_id"] == "jf-user-new"
     assert cfg["username"] == "jf-alice"

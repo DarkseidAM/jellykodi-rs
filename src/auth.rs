@@ -8,14 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use url::form_urlencoded;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -237,7 +234,7 @@ impl TokenStore {
         if parsed.access_token.is_empty() {
             return Err(JellyError::Api("AuthenticateByName returned empty AccessToken".into()));
         }
-        if parsed.user.id != self.user_id {
+        if normalize_user_id(&parsed.user.id) != normalize_user_id(&self.user_id) {
             return Err(JellyError::Config(format!(
                 "authenticated user_id {} does not match configured user_id {}",
                 parsed.user.id, self.user_id
@@ -245,6 +242,13 @@ impl TokenStore {
         }
         Ok(parsed.access_token)
     }
+}
+
+fn normalize_user_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| *c != '-' && *c != '{' && *c != '}')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 pub fn backoff_delay(initial: Duration, max: Duration, failures: u32) -> Duration {
@@ -291,29 +295,38 @@ fn write_token_cache(path: &Path, token: &str) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("token_cache.json");
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{}", std::process::id(), seq));
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
     let payload = serde_json::to_vec(&TokenCache {
         token: token.to_string(),
     })?;
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut fh = opts.open(&tmp)?;
-    fh.write_all(&payload)?;
-    fh.sync_all()?;
+    let write_res = (|| -> Result<()> {
+        fh.write_all(&payload)?;
+        fh.sync_all()?;
+        Ok(())
+    })();
     drop(fh);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
 
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -396,5 +409,13 @@ mod tests {
         assert_eq!(backoff_delay(init, max, 3), Duration::from_millis(800));
         assert_eq!(backoff_delay(init, max, 4), Duration::from_millis(1000));
         assert_eq!(backoff_delay(init, max, 20), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn normalize_user_id_ignores_dashes_braces_and_case() {
+        assert_eq!(
+            normalize_user_id("{A1B2C3D4-E5F6-1111-2222-333344445555}"),
+            normalize_user_id("a1b2c3d4e5f611112222333344445555")
+        );
     }
 }
