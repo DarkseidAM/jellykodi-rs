@@ -50,7 +50,7 @@ def ensure_config() -> str:
     if os.path.exists(path):
         return path
 
-    server = ADDON.getSetting("server_url") or "https://jellyfin.darkseid.in"
+    server = ADDON.getSetting("server_url") or "https://jellyfin.example.com"
     user_id = ADDON.getSetting("user_id") or ""
     token = ADDON.getSetting("access_token") or ""
     device_id = ADDON.getSetting("device_id") or "jellykodi-coreelec"

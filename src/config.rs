@@ -68,7 +68,7 @@ impl Default for Config {
     fn default() -> Self {
         let addon_data = PathBuf::from("/storage/.kodi/userdata/addon_data/plugin.video.jellykodi");
         Self {
-            server_url: "https://jellyfin.darkseid.in".into(),
+            server_url: "https://jellyfin.example.com".into(),
             user_id: String::new(),
             access_token: String::new(),
             device_id: uuid::Uuid::new_v4().to_string(),

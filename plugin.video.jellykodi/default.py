@@ -675,7 +675,7 @@ def _apply_server_settings() -> None:
         except Exception:
             cfg = {}
     addon = xbmcaddon.Addon()
-    server = addon.getSetting("server_url") or "https://jellyfin.darkseid.in"
+    server = addon.getSetting("server_url") or "https://jellyfin.example.com"
     cfg["server_url"] = server.rstrip("/")
     cfg["user_id"] = addon.getSetting("user_id") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
