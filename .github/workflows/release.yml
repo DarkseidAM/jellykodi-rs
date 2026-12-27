@@ -20,21 +20,45 @@ permissions:
   contents: read
 
 jobs:
+  release-please:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      body: ${{ steps.release.outputs.body }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   e2e:
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-please]
+    if: ${{ !cancelled() && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') && (startsWith(github.ref, 'refs/tags/v') || (needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.sha == github.sha)) }}
     uses: ./.github/workflows/e2e.yml
     with:
       run_box: true
       run_live_parity: true
+      strict_kodi: true
     secrets: inherit
 
   # Native aarch64 — CoreELEC target. Avoids cross-compile + linker setup.
   test-and-build:
-    needs: [e2e]
-    if: ${{ !cancelled() && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
+    needs: [release-please, e2e]
+    if: ${{ !cancelled() && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') && (needs.e2e.result == 'success' || needs.e2e.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      release_tag: ${{ steps.package.outputs.release_tag }}
+      zip: ${{ steps.package.outputs.zip }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -62,9 +86,29 @@ jobs:
           file target/release/jellykodi-rs
 
       - name: Package Kodi add-on + repository tree
+        id: package
+        env:
+          RP_RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
+          RP_TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+          RP_VERSION: ${{ needs.release-please.outputs.version }}
+          RP_BODY: ${{ needs.release-please.outputs.body }}
+          RP_SHA: ${{ needs.release-please.outputs.sha }}
         run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          set -euo pipefail
+          IS_RELEASE="false"
+          RELEASE_TAG=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_RELEASE="true"
+            RELEASE_TAG="${GITHUB_REF_NAME}"
             VERSION="${GITHUB_REF_NAME#v}"
+          elif [ "${RP_RELEASE_CREATED:-false}" = "true" ]; then
+            if [ "${RP_SHA:-}" != "${GITHUB_SHA}" ]; then
+              echo "::error::release-please created release for ${RP_SHA:-unknown}, but workflow checked out ${GITHUB_SHA}; re-run on the release tag."
+              exit 1
+            fi
+            IS_RELEASE="true"
+            RELEASE_TAG="${RP_TAG_NAME}"
+            VERSION="${RP_VERSION}"
           else
             VERSION="$(sed -n 's/.*<addon [^>]*version="\([^"]*\)".*/\1/p' plugin.video.jellykodi/addon.xml | head -1)-dev"
           fi
@@ -89,15 +133,70 @@ jobs:
           fi
           cp target/release/jellykodi-rs "$ADDON/bin/"
           chmod 755 "$ADDON/bin/jellykodi-rs"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+          if [ "$IS_RELEASE" = "true" ]; then
             python3 scripts/set-addon-root-version.py "$ADDON/addon.xml" "$VERSION"
+            if [ "${RP_RELEASE_CREATED:-false}" = "true" ]; then
+              python3 scripts/set-addon-news.py inject \
+                --addon-xml "$ADDON/addon.xml" \
+                --changelog CHANGELOG.md \
+                --version "$VERSION"
+            else
+              python3 scripts/set-addon-news.py inject \
+                --addon-xml "$ADDON/addon.xml" \
+                --changelog CHANGELOG.md \
+                --version "$VERSION" \
+                --allow-missing
+            fi
           fi
           ZIP="plugin.video.jellykodi-${VERSION}.zip"
           (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/${ZIP}" plugin.video.jellykodi)
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
           echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+          echo "is_release=${IS_RELEASE}" >> "$GITHUB_OUTPUT"
           python3 scripts/build-kodi-repo.py --plugin-zip "$ZIP" --out repo-dist
           python3 scripts/verify-addon-zip.py "$ZIP"
+
+          if [ "$IS_RELEASE" = "true" ]; then
+            VERSION="$VERSION" python3 - <<'PY'
+          import os
+          import subprocess
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          notes = os.environ.get("RP_BODY", "").strip()
+          if not notes and Path("CHANGELOG.md").is_file():
+              notes = subprocess.check_output(
+                  [
+                      "python3",
+                      "scripts/set-addon-news.py",
+                      "extract",
+                      "--changelog",
+                      "CHANGELOG.md",
+                      "--version",
+                      ver,
+                      "--format",
+                      "markdown",
+                      "--allow-missing",
+                  ],
+                  text=True,
+              ).strip()
+
+          footer = (
+              f"JellyKodi Hybrid **{ver}** (native aarch64).\n\n"
+              "**Auto-updates:** install `repository.jellykodi-1.0.0.zip` once\n"
+              "(Add-ons → Install from zip), then install/update `plugin.video.jellykodi`\n"
+              "from **JellyKodi Repository**. Feed:\n"
+              "https://darkseidam.github.io/jellykodi-rs/\n\n"
+              f"Or install `plugin.video.jellykodi-{ver}.zip` directly from this release.\n"
+          )
+          body = f"{notes}\n\n---\n\n{footer}" if notes else footer
+          Path("release-body.md").write_text(body, encoding="utf-8")
+          PY
+          fi
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -107,32 +206,88 @@ jobs:
             ${{ env.ZIP }}
             repo-dist/
 
+      - name: Upload release metadata
+        if: steps.package.outputs.is_release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-meta
+          path: release-body.md
+
+  publish-release:
+    if: ${{ !cancelled() && needs.test-and-build.result == 'success' && needs.e2e.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true') }}
+    needs: [release-please, e2e, test-and-build]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: jellykodi-dist
+      - name: Download release metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-meta
+      - name: Check if release is newest semver
+        id: latest_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_VERSION: ${{ needs.test-and-build.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          def semver(v: str):
+              m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+          cand = semver(os.environ["CANDIDATE_VERSION"])
+          raw = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
+                  "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+              ],
+              text=True,
+          )
+          published = [
+              semver(tag)
+              for tag in raw.splitlines()
+              if re.match(r"^v\d+\.\d+\.\d+$", tag.strip())
+          ]
+          is_latest = not published or cand >= max(published)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"make_latest={'true' if is_latest else 'false'}\n")
+          PY
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
+          tag_name: ${{ needs.test-and-build.outputs.release_tag }}
+          name: ${{ needs.test-and-build.outputs.release_tag }}
+          draft: false
+          make_latest: ${{ steps.latest_check.outputs.make_latest }}
+          body_path: release-body.md
           files: |
-            ${{ env.ZIP }}
+            ${{ needs.test-and-build.outputs.zip }}
             repo-dist/repository.jellykodi-*.zip
           fail_on_unmatched_files: true
-          make_latest: true
-          body: |
-            JellyKodi Hybrid **${{ env.VERSION }}** (native aarch64).
-
-            **Auto-updates:** install `repository.jellykodi-1.0.0.zip` once
-            (Add-ons → Install from zip), then install/update `plugin.video.jellykodi`
-            from **JellyKodi Repository**. Feed:
-            https://darkseidam.github.io/jellykodi-rs/
-
-            Or install `plugin.video.jellykodi-${{ env.VERSION }}.zip` directly from this release.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   deploy-pages:
-    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_pages
-    needs: test-and-build
+    if: ${{ !cancelled() && needs.test-and-build.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') && ((needs.e2e.result == 'success' && needs.publish-release.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')) || inputs.publish_pages) }}
+    needs: [release-please, e2e, test-and-build, publish-release]
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages-deploy
+      cancel-in-progress: false
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -143,10 +298,57 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: jellykodi-dist
+      - name: Check feed version against highest published release
+        id: feed_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          IS_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, xml.etree.ElementTree as ET
+
+          root = ET.parse("repo-dist/addons.xml").getroot()
+          cand = next(
+              el.attrib["version"]
+              for el in root.findall("addon")
+              if el.attrib.get("id") == "plugin.video.jellykodi"
+          )
+
+          def semver(v: str):
+              m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+          allow = True
+          if os.environ.get("IS_DISPATCH") != "true":
+              raw = subprocess.check_output(
+                  [
+                      "gh", "api", "--paginate",
+                      f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
+                      "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+                  ],
+                  text=True,
+              )
+              published = [
+                  (semver(tag.strip()), tag.strip())
+                  for tag in raw.splitlines()
+                  if re.match(r"^v\d+\.\d+\.\d+$", tag.strip())
+              ]
+              if published:
+                  max_ver, max_tag = max(published, key=lambda x: x[0])
+                  if semver(cand) < max_ver:
+                      print(f"::notice::Skipping Pages deploy for {cand}; newer release {max_tag} already exists.")
+                      allow = False
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"allow={'true' if allow else 'false'}\n")
+          PY
       - name: Upload Pages artifact
+        if: steps.feed_check.outputs.allow == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
         with:
           path: repo-dist
       - name: Deploy GitHub Pages
+        if: steps.feed_check.outputs.allow == 'true'
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

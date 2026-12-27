@@ -41,6 +41,7 @@ python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/s
   plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
 python3 tests/test_version_match.py
 python3 tests/test_kodi_playback.py
+python3 tests/test_release_scripts.py
 python3 -m pytest e2e/tests -q
 python3 -m pytest e2e/parity -q
 ```
@@ -48,26 +49,28 @@ python3 -m pytest e2e/parity -q
 ## CI policy and jobs matrix
 
 Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
-(packaging; calls `e2e.yml` on tags and gates on its `gate` job).
+(packaging + `release-please`; calls `e2e.yml` on `v*` tags or merged Release PRs and gates on its `gate` job).
 
-| Job | MR / push to main | `v*` tag | Notes |
+| Job | MR / push to main | `v*` tag / Release PR merge | Notes |
 | --- | --- | --- | --- |
 | `rust` | ✅ blocking | ✅ blocking | `cargo test`, `cargo test --all-features`, clippy `-D warnings`, `cargo build` — on `ubuntu-latest` (x86_64) **and** `ubuntu-24.04-arm` (aarch64). |
-| `python` | ✅ blocking | ✅ blocking | `py_compile` of the four shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py`. |
+| `python` | ✅ blocking | ✅ blocking | `py_compile` of the four shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py` + `tests/test_release_scripts.py`. |
 | `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; on failure, failing tests' `daemon.log` (plus any `*.log` shim/service log in the temp profile) is stashed into `e2e-artifacts/` and uploaded. |
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
-| `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
+| `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags / `strict_kodi`; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
 | `live-parity` | ❌ skipped | ✅ blocking | Re-captures shapes from the real server (`JF_*` secrets) into `E2E_SHAPES_DIR` and re-runs the parity suite. Also on the weekly schedule / manual dispatch (manual dispatch only from `main`, job behind the `live-parity` environment). Bounded by a 10-minute job timeout. |
 | `box` | ❌ skipped | ✅ blocking | Isolated temp-process check on the CoreELEC box (`fake Jellyfin` via SSH reverse tunnel + `xbmc*` fake Kodi APIs; the candidate sandbox cannot access the live addon, profile, DBs, socket, Kodi service, or TV; the runner takes read-only pre/post snapshots of live Kodi state/PID, addon checksum, and DB stat metadata, requiring read access and failing if the addon binary or all DB metadata is missing). Final qualification stage: runs only after every other tier passes. Also on manual dispatch with `run_box` from `main` only. |
-| `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags `release.yml`'s build/package/publish is `needs: [e2e]` on this gate — no green gate, no release. |
+| `gate` | ✅ | ✅ | `if: always()`; enforces all of the above. On `v*` tags and `release-please` merges `release.yml`'s build/package/publish is `needs: [release-please, e2e]` on this gate — no green gate, no release. |
 
 Policy invariants: `live-parity` sets `timeout-minutes` (10) and `box` sets
-`timeout-minutes` (20) — both are read-only and bounded. No tag-triggered job
-sets `continue-on-error`. Release gating is scoped to release-tag runs: on `v*`
-tags, `release.yml` packaging and publishing wait on the `e2e` workflow's
-`gate` job; pushes to `main` (and PRs) build `-dev` packages ungated
-(`test-and-build` whitelists a `skipped` e2e result) while the e2e suite runs
-in its own workflow — publishing itself is tag-only.
+`timeout-minutes` (20) — both are read-only and bounded. No tag-triggered or
+`strict_kodi` release job sets `continue-on-error`. Release gating is scoped to
+releases: `release-please` opens Release PRs on `main` (`release-please-config.json`,
+`.release-please-manifest.json`), creates tags + **draft** releases on merge, and
+`release.yml` waits on `e2e` (`strict_kodi: true`) before injecting `<news>`,
+publishing the draft release, and deploying GitHub Pages; normal pushes to `main`
+(and PRs) build `-dev` packages ungated (`test-and-build` whitelists a `skipped`
+e2e result) while the e2e suite runs in its own workflow.
 
 ## Config knobs (optional `config.json` fields, `src/config.rs`)
 
