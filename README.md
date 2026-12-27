@@ -35,6 +35,9 @@ Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemo
    - Select **Save and restart service** to write `config.json` and restart `jellykodi-rs` immediately (no full Kodi reboot required; `service.py` also manages the daemon on boot).
 5. Optional **Playback** toggles in settings: **Skip intros**, **Play next episode**, **Ask before resuming**, and **Ask to select version**.
 
+> [!IMPORTANT]
+> On a fresh install, **Server URL** defaults to the placeholder `https://jellyfin.example.com`. You **must** configure your actual Jellyfin **Server URL**, **User ID**, and **Access token** and select **Save and restart service** before sync or playback will work—leaving it unconfigured will fail with connection errors against the placeholder host.
+
 Kodi automatically pulls newer `plugin.video.jellykodi` releases from `https://darkseidam.github.io/jellykodi-rs/` on update checks.
 
 ### One-shot zip (no auto-update)
