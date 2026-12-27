@@ -89,19 +89,25 @@ pub async fn request_widget_refresh(
     client: &JellyfinClient,
     state: &Arc<AppState>,
     scope: WidgetScope,
-) {
+) -> bool {
     let Some(mut leader) = state.begin_widget_refresh(scope).await else {
-        return;
+        return false;
     };
+    let mut last_ok;
     loop {
         let current = leader.scope();
-        if let Err(e) = refresh_widgets(client, state, current).await {
-            tracing::warn!("widget refresh ({current:?}) failed: {e}");
+        match refresh_widgets(client, state, current).await {
+            Ok(()) => last_ok = true,
+            Err(e) => {
+                tracing::warn!("widget refresh ({current:?}) failed: {e}");
+                last_ok = false;
+            }
         }
         if leader.complete().is_none() {
             break;
         }
     }
+    last_ok
 }
 
 /// Upper bound for a manual refresh. Kodi's REFRESH_WIDGETS socket timeout is

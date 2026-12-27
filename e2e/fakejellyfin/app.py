@@ -440,6 +440,17 @@ async def playback_info(request: web.Request) -> web.Response:
 
     sources = [copy.deepcopy(s) for s in item.get("MediaSources") or []]
     sources.append(_transcode_source(item, sources, play_session_id))
+    if fake.auth_enforced:
+        token = _extract_token(request) or ""
+        if token:
+            from urllib.parse import quote
+            q = f"ApiKey={quote(token, safe='')}"
+            for src in sources:
+                for key in ("DirectStreamUrl", "TranscodingUrl"):
+                    url = src.get(key)
+                    if isinstance(url, str) and url and "ApiKey=" not in url:
+                        sep = "&" if "?" in url else "?"
+                        src[key] = f"{url}{sep}{q}"
     return web.json_response({"MediaSources": sources, "PlaySessionId": play_session_id})
 
 

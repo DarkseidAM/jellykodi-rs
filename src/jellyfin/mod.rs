@@ -204,6 +204,32 @@ impl JellyfinClient {
             .await;
     }
 
+    pub(crate) async fn is_token_auth_challenge(&self, token: &str) -> bool {
+        let Ok(headers) = self.headers_with_token(token) else {
+            return false;
+        };
+        let url = format!("{}/Users/{}/Items?Limit=0", self.base, self.user_id);
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let code = resp.status().as_u16();
+        if code == 401 {
+            return true;
+        }
+        if code == 403 {
+            let body = resp.text().await.unwrap_or_default();
+            return is_two_factor_challenge(&body);
+        }
+        false
+    }
+
     pub async fn ensure_token(&self) -> Result<()> {
         if self.token().is_empty() && self.auth.can_reauth() {
             let dev = self.device_info();

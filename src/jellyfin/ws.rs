@@ -38,15 +38,24 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
     }
 }
 
-fn is_ws_auth_challenge(resp: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>) -> bool {
+async fn is_ws_auth_challenge(
+    client: &JellyfinClient,
+    token_used: &str,
+    resp: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+) -> bool {
     let status = resp.status().as_u16();
-    status == 401
-        || (status == 403
-            && resp
-                .body()
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .is_some_and(super::is_two_factor_challenge))
+    if status == 401 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    if let Some(body) = resp.body().as_deref().and_then(|b| std::str::from_utf8(b).ok())
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+    {
+        return v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true);
+    }
+    client.is_token_auth_challenge(token_used).await
 }
 
 async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Result<()> {
@@ -55,8 +64,14 @@ async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Re
     info!("connecting websocket {}", url.split('?').next().unwrap_or(&url));
     let (ws, _) = match connect_async(&url).await {
         Ok(res) => res,
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if is_ws_auth_challenge(&resp) => {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let status = resp.status().as_u16();
+            if !is_ws_auth_challenge(client, &token_used, &resp).await {
+                return Err(crate::error::JellyError::Api(format!(
+                    "ws connect http {}",
+                    resp.status()
+                )));
+            }
             if !client.can_reauth() {
                 return Err(crate::error::JellyError::Unauthorized {
                     status,
@@ -70,17 +85,21 @@ async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Re
                     let retry_url = client.websocket_url_with_token(&retry_token);
                     match connect_async(&retry_url).await {
                         Ok(res) => res,
-                        Err(tokio_tungstenite::tungstenite::Error::Http(retry_resp))
-                            if is_ws_auth_challenge(&retry_resp) =>
-                        {
+                        Err(tokio_tungstenite::tungstenite::Error::Http(retry_resp)) => {
                             let retry_status = retry_resp.status().as_u16();
-                            client
-                                .note_rejected_after_refresh(&retry_token, retry_status)
-                                .await;
-                            return Err(crate::error::JellyError::Unauthorized {
-                                status: retry_status,
-                                body: "websocket handshake rejected after refresh".into(),
-                            });
+                            if is_ws_auth_challenge(client, &retry_token, &retry_resp).await {
+                                client
+                                    .note_rejected_after_refresh(&retry_token, retry_status)
+                                    .await;
+                                return Err(crate::error::JellyError::Unauthorized {
+                                    status: retry_status,
+                                    body: "websocket handshake rejected after refresh".into(),
+                                });
+                            }
+                            return Err(crate::error::JellyError::Api(format!(
+                                "ws connect retry http {}",
+                                retry_resp.status()
+                            )));
                         }
                         Err(e) => {
                             return Err(crate::error::JellyError::Other(format!(
@@ -103,12 +122,6 @@ async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Re
                     });
                 }
             }
-        }
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-            return Err(crate::error::JellyError::Api(format!(
-                "ws connect http {}",
-                resp.status()
-            )));
         }
         Err(e) => {
             return Err(crate::error::JellyError::Other(format!("ws connect: {e}")));

@@ -103,7 +103,10 @@ def test_403_reauth_recovery_and_cache_write(repo_root, kodi_home, fake_jellyfin
 
         assert sc.send("REFRESH_WIDGETS") == {"ok": True}
         play = sc.send("PLAY jf-movie-1080")
-        assert play["stream_url"].endswith("/Videos/jf-movie-1080/stream")
+        assert "ApiKey=e2e-minted-" in play["stream_url"]
+        with urllib.request.urlopen(play["stream_url"], timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"jf-video"
         pb_reqs = [
             r for r in admin.requests()
             if r["path"] == "/Items/jf-movie-1080/PlaybackInfo"
@@ -145,7 +148,10 @@ def test_token_cache_reused_across_restart(repo_root, kodi_home, fake_jellyfin):
             what="token_cache.json written",
         )
         play1 = sc.send("PLAY jf-movie-1080")
-        assert play1["stream_url"].endswith("/Videos/jf-movie-1080/stream")
+        assert "ApiKey=e2e-minted-" in play1["stream_url"]
+        with urllib.request.urlopen(play1["stream_url"], timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"jf-video"
     finally:
         sc.stop()
 
@@ -165,7 +171,10 @@ def test_token_cache_reused_across_restart(repo_root, kodi_home, fake_jellyfin):
     try:
         sc2.wait_ready()
         play2 = sc2.send("PLAY jf-movie-1080")
-        assert play2["stream_url"].endswith("/Videos/jf-movie-1080/stream")
+        assert "ApiKey=e2e-minted-" in play2["stream_url"]
+        with urllib.request.urlopen(play2["stream_url"], timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.read() == b"jf-video"
         assert len(_auth_requests(admin)) == auth_count_before
     finally:
         sc2.stop()
