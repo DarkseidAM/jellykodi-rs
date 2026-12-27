@@ -106,12 +106,10 @@ pub struct JellyfinClient {
 }
 
 fn is_two_factor_challenge(body: &str) -> bool {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
-        && v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true)
-    {
-        return true;
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true),
+        Err(_) => body.contains("twoFactorRequired"),
     }
-    body.contains("twoFactorRequired")
 }
 
 fn map_status(status: reqwest::StatusCode, url: &str, body: String) -> JellyError {
@@ -936,6 +934,13 @@ mod tests {
             r#"{"Error":"Forbidden"}"#.into(),
         );
         assert!(matches!(e403_perm, JellyError::Api(_)));
+
+        let e403_false = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"twoFactorRequired":false}"#.into(),
+        );
+        assert!(matches!(e403_false, JellyError::Api(_)));
 
         let e500 = map_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "http://jf/x", "err".into());
         assert!(matches!(e500, JellyError::Api(_)));
