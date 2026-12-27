@@ -147,6 +147,24 @@ pub async fn refresh_widgets_prime(
     }
 }
 
+/// Background strict rebuild with the longer `widget_prime_timeout` budget.
+/// Used for post-sync retries so auxiliary failures still surface as errors.
+pub async fn refresh_widgets_background(
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+    scope: WidgetScope,
+) -> Result<()> {
+    match tokio::time::timeout(
+        state.tuning().widget_prime_timeout,
+        refresh_widgets(client, state, scope),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(JellyError::Other("widget background refresh timed out".into())),
+    }
+}
+
 /// Stop fast path. `resume` + `next_up` are enough to show the next episode, and
 /// the typed resume list keeps the matching in-progress widget current. Nothing
 /// library-derived is touched; the caller queues a coalesced `UserData` rebuild
@@ -1556,6 +1574,26 @@ mod tests {
         let map = state.widgets.read().await;
         assert!(map.contains_key("next_up"));
         assert!(!map.contains_key("cast"));
+    }
+
+    #[tokio::test]
+    async fn background_refresh_fails_when_an_auxiliary_group_fails() {
+        let mock = spawn_mock_failing(Some("/Persons"));
+        let (client, state) = client_and_state(&mock);
+        let err_gen = state.set_last_error("initial refresh failed".into()).await;
+
+        let res = refresh_widgets_background(&client, &state, WidgetScope::Full).await;
+        assert!(
+            res.is_err(),
+            "strict background refresh must fail when an auxiliary group fails"
+        );
+        if res.is_ok() {
+            state.clear_last_error_if_gen(err_gen).await;
+        }
+        assert_eq!(
+            state.last_error.read().await.as_deref(),
+            Some("initial refresh failed")
+        );
     }
 
     #[tokio::test]

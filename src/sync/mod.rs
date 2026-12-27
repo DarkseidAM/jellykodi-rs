@@ -399,7 +399,7 @@ async fn full_sync_inner(
         let client = client.clone();
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            match widgets::refresh_widgets_prime(&client, &state, WidgetScope::Full).await {
+            match widgets::refresh_widgets_background(&client, &state, WidgetScope::Full).await {
                 Ok(()) => state.clear_last_error_if_gen(err_gen).await,
                 Err(e) => warn!("post-sync widget retry failed: {e}"),
             }
