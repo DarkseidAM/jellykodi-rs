@@ -682,10 +682,23 @@ def _apply_server_settings() -> None:
     cfg["app_password"] = addon.getSetting("app_password") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
-    os.chmod(path, 0o600)
+    tmp = os.path.join(addon_data_path(), f".config.json.tmp.{os.getpid()}")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     cache_path = os.path.join(addon_data_path(), "token_cache.json")
     try:
         os.remove(cache_path)

@@ -97,6 +97,7 @@ pub fn sibling_version_ids(
 #[derive(Clone)]
 pub struct JellyfinClient {
     http: Client,
+    auth_http: Client,
     base: String,
     user_id: String,
     auth: Arc<TokenStore>,
@@ -105,7 +106,7 @@ pub struct JellyfinClient {
     playback_timeout: Duration,
 }
 
-fn is_two_factor_challenge(body: &str) -> bool {
+pub(crate) fn is_two_factor_challenge(body: &str) -> bool {
     match serde_json::from_str::<serde_json::Value>(body) {
         Ok(v) => v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true),
         Err(_) => body.contains("twoFactorRequired"),
@@ -130,8 +131,15 @@ impl JellyfinClient {
             .http1_only()
             .use_rustls_tls()
             .build()?;
+        let auth_http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .use_rustls_tls()
+            .build()?;
         Ok(Self {
             http,
+            auth_http,
             base: cfg.base_url().to_string(),
             user_id: cfg.user_id.clone(),
             auth: Arc::new(TokenStore::new(cfg)),
@@ -182,11 +190,21 @@ impl JellyfinClient {
         self.auth.status()
     }
 
+    pub(crate) fn can_reauth(&self) -> bool {
+        self.auth.can_reauth()
+    }
+
+    pub(crate) async fn note_rejected_after_refresh(&self, rejected_token: &str, status_code: u16) {
+        self.auth
+            .note_rejected_after_refresh(rejected_token, status_code)
+            .await;
+    }
+
     pub async fn ensure_token(&self) -> Result<()> {
         if self.token().is_empty() && self.auth.can_reauth() {
             let dev = self.device_info();
             self.auth
-                .reauthenticate("", &self.http, &self.base, &dev)
+                .reauthenticate("", &self.auth_http, &self.base, &dev)
                 .await?;
         }
         Ok(())
@@ -195,7 +213,7 @@ impl JellyfinClient {
     pub async fn reauth_after_unauthorized(&self, failed_token: &str) -> Result<bool> {
         let dev = self.device_info();
         self.auth
-            .reauthenticate(failed_token, &self.http, &self.base, &dev)
+            .reauthenticate(failed_token, &self.auth_http, &self.base, &dev)
             .await
     }
 
@@ -228,9 +246,10 @@ impl JellyfinClient {
                 if !self.reauth_after_unauthorized(&token_used).await? {
                     return Err(JellyError::Unauthorized { status, body });
                 }
+                let retry_token = self.token();
                 match self.get_json_once(path_and_query).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
-                        self.auth.note_rejected_after_refresh(status).await;
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
                     }
                     other => other,
@@ -277,9 +296,10 @@ impl JellyfinClient {
                         body: err_body,
                     });
                 }
+                let retry_token = self.token();
                 match self.post_json_once(path, body, timeout).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
-                        self.auth.note_rejected_after_refresh(status).await;
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
                     }
                     other => other,
@@ -316,9 +336,10 @@ impl JellyfinClient {
                         body: err_body,
                     });
                 }
+                let retry_token = self.token();
                 match self.post_empty_once(path, body).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
-                        self.auth.note_rejected_after_refresh(status).await;
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
                     }
                     other => other,

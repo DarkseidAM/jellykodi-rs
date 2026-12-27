@@ -38,24 +38,77 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
     }
 }
 
+fn is_ws_auth_challenge(resp: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>) -> bool {
+    let status = resp.status().as_u16();
+    status == 401
+        || (status == 403
+            && resp
+                .body()
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .is_some_and(super::is_two_factor_challenge))
+}
+
 async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Result<()> {
     let token_used = client.token();
     let url = client.websocket_url_with_token(&token_used);
     info!("connecting websocket {}", url.split('?').next().unwrap_or(&url));
     let (ws, _) = match connect_async(&url).await {
         Ok(res) => res,
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp))
-            if matches!(resp.status().as_u16(), 401 | 403) =>
-        {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) if is_ws_auth_challenge(&resp) => {
             let status = resp.status().as_u16();
-            warn!("websocket auth rejected ({status}) — re-authenticating");
-            if let Err(err) = client.reauth_after_unauthorized(&token_used).await {
-                warn!("websocket re-authentication failed: {err}");
+            if !client.can_reauth() {
+                return Err(crate::error::JellyError::Unauthorized {
+                    status,
+                    body: "websocket handshake rejected".into(),
+                });
             }
-            return Err(crate::error::JellyError::Unauthorized {
-                status,
-                body: "websocket handshake rejected".into(),
-            });
+            warn!("websocket auth rejected ({status}) — re-authenticating");
+            match client.reauth_after_unauthorized(&token_used).await {
+                Ok(true) => {
+                    let retry_token = client.token();
+                    let retry_url = client.websocket_url_with_token(&retry_token);
+                    match connect_async(&retry_url).await {
+                        Ok(res) => res,
+                        Err(tokio_tungstenite::tungstenite::Error::Http(retry_resp))
+                            if is_ws_auth_challenge(&retry_resp) =>
+                        {
+                            let retry_status = retry_resp.status().as_u16();
+                            client
+                                .note_rejected_after_refresh(&retry_token, retry_status)
+                                .await;
+                            return Err(crate::error::JellyError::Unauthorized {
+                                status: retry_status,
+                                body: "websocket handshake rejected after refresh".into(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(crate::error::JellyError::Other(format!(
+                                "ws connect retry: {e}"
+                            )));
+                        }
+                    }
+                }
+                Ok(false) => {
+                    return Err(crate::error::JellyError::Unauthorized {
+                        status,
+                        body: "websocket handshake rejected".into(),
+                    });
+                }
+                Err(err) => {
+                    warn!("websocket re-authentication failed: {err}");
+                    return Err(crate::error::JellyError::Unauthorized {
+                        status,
+                        body: "websocket handshake rejected".into(),
+                    });
+                }
+            }
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            return Err(crate::error::JellyError::Api(format!(
+                "ws connect http {}",
+                resp.status()
+            )));
         }
         Err(e) => {
             return Err(crate::error::JellyError::Other(format!("ws connect: {e}")));

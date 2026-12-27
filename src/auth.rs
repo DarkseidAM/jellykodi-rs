@@ -38,6 +38,12 @@ impl DeviceInfo {
 #[derive(Debug, Serialize, Deserialize)]
 struct TokenCache {
     token: String,
+    #[serde(default)]
+    server_url: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    device_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,12 +60,29 @@ struct ReauthGate {
     next_attempt_at: Option<Instant>,
 }
 
+struct ReauthStatusGuard<'a> {
+    status: &'a StdRwLock<AuthStatus>,
+    prev_state: &'static str,
+    settled: bool,
+}
+
+impl Drop for ReauthStatusGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut st = self.status.write().unwrap();
+            st.state = self.prev_state;
+        }
+    }
+}
+
 pub struct TokenStore {
     current: StdRwLock<String>,
     cache_path: Option<PathBuf>,
     username: Option<String>,
     app_password: Option<String>,
+    server_url: String,
     user_id: String,
+    device_id: String,
     initial_backoff: Duration,
     max_backoff: Duration,
     reauth_gate: AsyncMutex<ReauthGate>,
@@ -74,6 +97,9 @@ impl TokenStore {
         let initial_token = load_initial_token(
             cfg.token_cache_path.as_deref(),
             cfg.config_mtime,
+            &cfg.server_url,
+            &cfg.user_id,
+            &cfg.device_id,
             &cfg.access_token,
         );
         Self {
@@ -81,7 +107,9 @@ impl TokenStore {
             cache_path: cfg.token_cache_path.clone(),
             username,
             app_password,
+            server_url: cfg.server_url.clone(),
             user_id: cfg.user_id.clone(),
+            device_id: cfg.device_id.clone(),
             initial_backoff: Duration::from_millis(cfg.reauth_initial_backoff_ms),
             max_backoff: Duration::from_millis(cfg.reauth_max_backoff_ms),
             reauth_gate: AsyncMutex::new(ReauthGate::default()),
@@ -106,8 +134,11 @@ impl TokenStore {
         self.status.read().unwrap().clone()
     }
 
-    pub async fn note_rejected_after_refresh(&self, status_code: u16) {
+    pub async fn note_rejected_after_refresh(&self, rejected_token: &str, status_code: u16) {
         let mut gate = self.reauth_gate.lock().await;
+        if self.token() != rejected_token {
+            return;
+        }
         gate.failures = gate.failures.saturating_add(1);
         let delay = backoff_delay(self.initial_backoff, self.max_backoff, gate.failures);
         gate.next_attempt_at = Some(Instant::now() + delay);
@@ -146,10 +177,17 @@ impl TokenStore {
             });
         }
 
-        {
+        let prev_state = {
             let mut st = self.status.write().unwrap();
+            let prev = st.state;
             st.state = "reauthing";
-        }
+            prev
+        };
+        let mut status_guard = ReauthStatusGuard {
+            status: &self.status,
+            prev_state,
+            settled: false,
+        };
 
         let res = self
             .perform_login(http, base, device, username, app_password)
@@ -159,7 +197,13 @@ impl TokenStore {
             Ok(new_token) => {
                 *self.current.write().unwrap() = new_token.clone();
                 if let Some(ref path) = self.cache_path
-                    && let Err(e) = write_token_cache(path, &new_token)
+                    && let Err(e) = write_token_cache(
+                        path,
+                        &new_token,
+                        &self.server_url,
+                        &self.user_id,
+                        &self.device_id,
+                    )
                 {
                     warn!("failed to write token cache {}: {e}", path.display());
                 }
@@ -171,6 +215,7 @@ impl TokenStore {
                     st.error = None;
                     st.last_refresh = Some(Utc::now().to_rfc3339());
                 }
+                status_guard.settled = true;
                 info!("token refreshed");
                 Ok(true)
             }
@@ -184,6 +229,7 @@ impl TokenStore {
                     st.state = "error";
                     st.error = Some(msg);
                 }
+                status_guard.settled = true;
                 warn!(
                     failures = gate.failures,
                     retry_ms = delay.as_millis() as u64,
@@ -202,6 +248,7 @@ impl TokenStore {
         username: &str,
         app_password: &str,
     ) -> Result<String> {
+        validate_credential_transport(base)?;
         let url = format!("{}/Users/AuthenticateByName", base.trim_end_matches('/'));
         let auth_hdr = HeaderValue::from_str(&device.authorization_header_without_token())
             .map_err(|e| JellyError::Other(format!("auth header: {e}")))?;
@@ -251,6 +298,20 @@ fn normalize_user_id(id: &str) -> String {
         .collect()
 }
 
+fn validate_credential_transport(base: &str) -> Result<()> {
+    let parsed = url::Url::parse(base)
+        .map_err(|e| JellyError::Config(format!("invalid server_url {base}: {e}")))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")) => {
+            Ok(())
+        }
+        other => Err(JellyError::Config(format!(
+            "refusing to send app_password over unencrypted {other}:// transport"
+        ))),
+    }
+}
+
 pub fn backoff_delay(initial: Duration, max: Duration, failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(30);
     let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
@@ -274,6 +335,9 @@ fn sanitize_error(raw: &str) -> String {
 fn load_initial_token(
     cache_path: Option<&Path>,
     config_mtime: Option<SystemTime>,
+    server_url: &str,
+    user_id: &str,
+    device_id: &str,
     fallback: &str,
 ) -> String {
     if let Some(path) = cache_path
@@ -283,13 +347,22 @@ fn load_initial_token(
         && let Ok(raw) = std::fs::read_to_string(path)
         && let Ok(parsed) = serde_json::from_str::<TokenCache>(&raw)
         && !parsed.token.is_empty()
+        && parsed.server_url == server_url
+        && normalize_user_id(&parsed.user_id) == normalize_user_id(user_id)
+        && parsed.device_id == device_id
     {
         return parsed.token;
     }
     fallback.to_string()
 }
 
-fn write_token_cache(path: &Path, token: &str) -> Result<()> {
+fn write_token_cache(
+    path: &Path,
+    token: &str,
+    server_url: &str,
+    user_id: &str,
+    device_id: &str,
+) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -302,6 +375,9 @@ fn write_token_cache(path: &Path, token: &str) -> Result<()> {
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", uuid::Uuid::new_v4()));
     let payload = serde_json::to_vec(&TokenCache {
         token: token.to_string(),
+        server_url: server_url.to_string(),
+        user_id: normalize_user_id(user_id),
+        device_id: device_id.to_string(),
     })?;
 
     let mut opts = OpenOptions::new();
@@ -344,8 +420,8 @@ mod tests {
     fn cache_write_is_atomic_and_mode_0600() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token_cache.json");
-        write_token_cache(&path, "secret-tok").unwrap();
-        let loaded = load_initial_token(Some(&path), None, "fallback");
+        write_token_cache(&path, "secret-tok", "https://jf.test", "u1", "d1").unwrap();
+        let loaded = load_initial_token(Some(&path), None, "https://jf.test", "u1", "d1", "fallback");
         assert_eq!(loaded, "secret-tok");
 
         #[cfg(unix)]
@@ -360,19 +436,48 @@ mod tests {
     fn cache_newer_than_config_wins_and_older_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token_cache.json");
-        write_token_cache(&path, "cached-tok").unwrap();
+        write_token_cache(&path, "cached-tok", "https://jf.test", "u1", "d1").unwrap();
 
         let past = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert_eq!(
-            load_initial_token(Some(&path), Some(past), "cfg-tok"),
+            load_initial_token(Some(&path), Some(past), "https://jf.test", "u1", "d1", "cfg-tok"),
             "cached-tok"
         );
 
         let future = SystemTime::now() + Duration::from_secs(3600);
         assert_eq!(
-            load_initial_token(Some(&path), Some(future), "cfg-tok"),
+            load_initial_token(Some(&path), Some(future), "https://jf.test", "u1", "d1", "cfg-tok"),
             "cfg-tok"
         );
+    }
+
+    #[test]
+    fn cache_ignores_token_from_mismatched_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token_cache.json");
+        write_token_cache(&path, "account-a-tok", "https://jf.test", "user-a", "dev-1").unwrap();
+
+        assert_eq!(
+            load_initial_token(Some(&path), None, "https://jf.test", "user-b", "dev-1", "cfg-tok"),
+            "cfg-tok"
+        );
+        assert_eq!(
+            load_initial_token(Some(&path), None, "https://other.test", "user-a", "dev-1", "cfg-tok"),
+            "cfg-tok"
+        );
+        assert_eq!(
+            load_initial_token(Some(&path), None, "https://jf.test", "user-a", "dev-2", "cfg-tok"),
+            "cfg-tok"
+        );
+    }
+
+    #[test]
+    fn validate_credential_transport_allows_https_and_loopback_only() {
+        assert!(validate_credential_transport("https://jellyfin.example.com").is_ok());
+        assert!(validate_credential_transport("http://127.0.0.1:8096").is_ok());
+        assert!(validate_credential_transport("http://localhost:8096").is_ok());
+        assert!(validate_credential_transport("http://[::1]:8096").is_ok());
+        assert!(validate_credential_transport("http://jellyfin.example.com").is_err());
     }
 
     #[tokio::test]
@@ -398,6 +503,42 @@ mod tests {
             .await
             .unwrap();
         assert!(swapped);
+    }
+
+    #[tokio::test]
+    async fn stale_rejected_token_does_not_overwrite_newer_token_status() {
+        let cfg = Config {
+            user_id: "u1".into(),
+            access_token: "newer-tok".into(),
+            username: Some("alice".into()),
+            app_password: Some("pw".into()),
+            ..Config::default()
+        };
+        let store = TokenStore::new(&cfg);
+        store.note_rejected_after_refresh("older-tok", 401).await;
+        let st = store.status();
+        assert_eq!(st.state, "ok");
+        assert!(st.error.is_none());
+    }
+
+    #[test]
+    fn status_guard_restores_previous_state_on_drop() {
+        let status = StdRwLock::new(AuthStatus {
+            state: "ok",
+            error: None,
+            last_refresh: None,
+            has_app_password: true,
+        });
+        {
+            let prev = status.read().unwrap().state;
+            status.write().unwrap().state = "reauthing";
+            let _guard = ReauthStatusGuard {
+                status: &status,
+                prev_state: prev,
+                settled: false,
+            };
+        }
+        assert_eq!(status.read().unwrap().state, "ok");
     }
 
     #[test]
