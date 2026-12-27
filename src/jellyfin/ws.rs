@@ -230,4 +230,51 @@ mod tests {
         assert_eq!(next_backoff(Duration::MAX, max), max);
         assert_eq!(next_backoff(max, max), max);
     }
+
+    #[tokio::test]
+    async fn ws_auth_challenge_handles_split_403_and_rejects_ordinary_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. Probe for split 403 (client.is_token_auth_challenge -> GET /System/Info)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"twoFactorRequired":true}"#;
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = crate::config::Config {
+            access_token: "tok".into(),
+            user_id: "uid".into(),
+            server_url: format!("http://{addr}"),
+            device_id: "d1".into(),
+            ..crate::config::Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        // Empty body on tungstenite 403 (split TCP response) falls back to HTTP probe -> true.
+        let split_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(None)
+            .unwrap();
+        assert!(is_ws_auth_challenge(&client, "tok", &split_resp).await);
+
+        // Ordinary permission-denied 403 with JSON body -> false without reauth.
+        let perm_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(br#"{"Error":"Forbidden"}"#.to_vec()))
+            .unwrap();
+        assert!(!is_ws_auth_challenge(&client, "tok", &perm_resp).await);
+
+        srv.await.unwrap();
+    }
 }

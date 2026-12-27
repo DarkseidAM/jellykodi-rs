@@ -167,7 +167,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                         Err(e) => {
                             warn!("manual full sync failed: {e}");
-                            *state.last_error.write().await = Some(e.to_string());
+                            state.set_last_error(e.to_string()).await;
                         }
                     }
                 }
@@ -399,8 +399,9 @@ async fn full_sync_inner(
         let client = client.clone();
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            if widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await {
-                state.clear_last_error_if_gen(err_gen).await;
+            match widgets::refresh_widgets_prime(&client, &state, WidgetScope::Full).await {
+                Ok(()) => state.clear_last_error_if_gen(err_gen).await,
+                Err(e) => warn!("post-sync widget retry failed: {e}"),
             }
         });
     }

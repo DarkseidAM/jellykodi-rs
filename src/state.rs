@@ -1598,4 +1598,20 @@ mod tests {
         drop(guard);
         task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn last_error_gen_prevents_stale_retry_from_clearing_newer_identical_error() {
+        let state = AppState::new();
+        let gen1 = state.set_last_error("timeout".into()).await;
+        let gen2 = state.set_last_error("timeout".into()).await;
+        assert_ne!(gen1, gen2);
+
+        // Older retry must not clear the newer error even with identical text.
+        state.clear_last_error_if_gen(gen1).await;
+        assert_eq!(state.last_error.read().await.as_deref(), Some("timeout"));
+
+        // Matching generation clears it.
+        state.clear_last_error_if_gen(gen2).await;
+        assert!(state.last_error.read().await.is_none());
+    }
 }
