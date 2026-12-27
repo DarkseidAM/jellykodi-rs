@@ -275,7 +275,10 @@ mod tests {
             .unwrap();
         assert!(!is_ws_auth_challenge(&client, "tok", &perm_resp).await);
 
-        srv.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("probe server timed out")
+            .unwrap();
     }
 
     #[tokio::test]
