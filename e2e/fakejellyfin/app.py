@@ -696,6 +696,7 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
 def _routes() -> list:
     return [
         web.get("/System/Info/Public", system_info),
+        web.get("/System/Info", system_info),
         web.post("/Users/AuthenticateByName", authenticate_by_name),
         web.get("/Users/{uid}/Items", user_items),
         # Latest must be registered before the {id} route.

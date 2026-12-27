@@ -298,7 +298,7 @@ fn normalize_user_id(id: &str) -> String {
         .collect()
 }
 
-fn validate_credential_transport(base: &str) -> Result<()> {
+pub(crate) fn validate_credential_transport(base: &str) -> Result<()> {
     let parsed = url::Url::parse(base)
         .map_err(|e| JellyError::Config(format!("invalid server_url {base}: {e}")))?;
     match parsed.scheme() {

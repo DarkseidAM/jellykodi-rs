@@ -205,12 +205,15 @@ impl JellyfinClient {
     }
 
     pub(crate) async fn is_token_auth_challenge(&self, token: &str) -> bool {
+        if crate::auth::validate_credential_transport(&self.base).is_err() {
+            return false;
+        }
         let Ok(headers) = self.headers_with_token(token) else {
             return false;
         };
-        let url = format!("{}/Users/{}/Items?Limit=0", self.base, self.user_id);
+        let url = format!("{}/System/Info", self.base);
         let Ok(resp) = self
-            .http
+            .auth_http
             .get(&url)
             .headers(headers)
             .timeout(Duration::from_secs(5))
