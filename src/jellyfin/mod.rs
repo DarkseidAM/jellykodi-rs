@@ -159,24 +159,28 @@ impl JellyfinClient {
     }
 
     /// Jellyfin 12 MediaBrowser Authorization header (values URL-encoded).
-    pub fn authorization_header(&self) -> String {
+    pub fn authorization_header_with_token(&self, token: &str) -> String {
         let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-        let token = self.token();
         format!(
             "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
             enc(CLIENT_NAME),
             enc(&self.device_name),
             enc(&self.device_id),
             enc(CLIENT_VERSION),
-            enc(&token),
+            enc(token),
         )
     }
 
-    fn headers(&self) -> Result<HeaderMap> {
+    pub fn authorization_header(&self) -> String {
+        let token = self.token();
+        self.authorization_header_with_token(&token)
+    }
+
+    fn headers_with_token(&self, token: &str) -> Result<HeaderMap> {
         let mut h = HeaderMap::new();
         h.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&self.authorization_header())
+            HeaderValue::from_str(&self.authorization_header_with_token(token))
                 .map_err(|e| JellyError::Other(format!("auth header: {e}")))?,
         );
         Ok(h)
@@ -221,12 +225,16 @@ impl JellyfinClient {
         &self.base
     }
 
-    async fn get_json_once<T: serde::de::DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
+    async fn get_json_once<T: serde::de::DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        token: &str,
+    ) -> Result<T> {
         let url = format!("{}{}", self.base, path_and_query);
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers()?)
+            .headers(self.headers_with_token(token)?)
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -241,13 +249,13 @@ impl JellyfinClient {
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
         let token_used = self.token();
-        match self.get_json_once(path_and_query).await {
+        match self.get_json_once(path_and_query, &token_used).await {
             Err(JellyError::Unauthorized { status, body }) if self.auth.can_reauth() => {
                 if !self.reauth_after_unauthorized(&token_used).await? {
                     return Err(JellyError::Unauthorized { status, body });
                 }
                 let retry_token = self.token();
-                match self.get_json_once(path_and_query).await {
+                match self.get_json_once(path_and_query, &retry_token).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
                         self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
@@ -264,9 +272,14 @@ impl JellyfinClient {
         path: &str,
         body: &B,
         timeout: Option<Duration>,
+        token: &str,
     ) -> Result<T> {
         let url = format!("{}{}", self.base, path);
-        let mut req = self.http.post(&url).headers(self.headers()?).json(body);
+        let mut req = self
+            .http
+            .post(&url)
+            .headers(self.headers_with_token(token)?)
+            .json(body);
         if let Some(t) = timeout {
             req = req.timeout(t);
         }
@@ -288,7 +301,7 @@ impl JellyfinClient {
         timeout: Option<Duration>,
     ) -> Result<T> {
         let token_used = self.token();
-        match self.post_json_once(path, body, timeout).await {
+        match self.post_json_once(path, body, timeout, &token_used).await {
             Err(JellyError::Unauthorized { status, body: err_body }) if self.auth.can_reauth() => {
                 if !self.reauth_after_unauthorized(&token_used).await? {
                     return Err(JellyError::Unauthorized {
@@ -297,7 +310,7 @@ impl JellyfinClient {
                     });
                 }
                 let retry_token = self.token();
-                match self.post_json_once(path, body, timeout).await {
+                match self.post_json_once(path, body, timeout, &retry_token).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
                         self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
@@ -309,12 +322,17 @@ impl JellyfinClient {
         }
     }
 
-    async fn post_empty_once(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+    async fn post_empty_once(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> Result<()> {
         let url = format!("{}{}", self.base, path);
         let resp = self
             .http
             .post(&url)
-            .headers(self.headers()?)
+            .headers(self.headers_with_token(token)?)
             .json(body)
             .send()
             .await?;
@@ -328,7 +346,7 @@ impl JellyfinClient {
 
     async fn post_empty(&self, path: &str, body: &serde_json::Value) -> Result<()> {
         let token_used = self.token();
-        match self.post_empty_once(path, body).await {
+        match self.post_empty_once(path, body, &token_used).await {
             Err(JellyError::Unauthorized { status, body: err_body }) if self.auth.can_reauth() => {
                 if !self.reauth_after_unauthorized(&token_used).await? {
                     return Err(JellyError::Unauthorized {
@@ -337,7 +355,7 @@ impl JellyfinClient {
                     });
                 }
                 let retry_token = self.token();
-                match self.post_empty_once(path, body).await {
+                match self.post_empty_once(path, body, &retry_token).await {
                     Err(e @ JellyError::Unauthorized { status, .. }) => {
                         self.auth.note_rejected_after_refresh(&retry_token, status).await;
                         Err(e)
@@ -965,6 +983,59 @@ mod tests {
 
         let e500 = map_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "http://jf/x", "err".into());
         assert!(matches!(e500, JellyError::Api(_)));
+    }
+
+    #[tokio::test]
+    async fn once_helpers_send_captured_token_when_store_rotates_concurrently() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut seen_auths = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                seen_auths.push(auth_line);
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen_auths
+        });
+
+        let cfg = Config {
+            access_token: "live-tok".into(),
+            user_id: "uid".into(),
+            server_url: format!("http://{addr}"),
+            device_id: "d1".into(),
+            ..Config::default()
+        };
+        let c = JellyfinClient::new(&cfg).unwrap();
+
+        // Even though store currently holds "live-tok", passing "captured-tok"
+        // into get_json_once / post_json_once / post_empty_once must send "captured-tok".
+        let _ = c.get_json_once::<serde_json::Value>("/x", "captured-tok").await;
+        let _ = c
+            .post_json_once::<serde_json::Value, _>("/y", &serde_json::json!({}), None, "captured-tok")
+            .await;
+        let _ = c
+            .post_empty_once("/z", &serde_json::json!({}), "captured-tok")
+            .await;
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        for hdr in seen {
+            assert!(hdr.contains("Token=\"captured-tok\""), "{hdr}");
+            assert!(!hdr.contains("Token=\"live-tok\""), "{hdr}");
+        }
     }
 
     #[test]
