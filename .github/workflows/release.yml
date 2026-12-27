@@ -197,6 +197,40 @@ jobs:
             ${{ env.ZIP }}
             repo-dist/
 
+      - name: Check if release is newest semver
+        id: latest_check
+        if: needs.e2e.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_VERSION: ${{ env.VERSION }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          def semver(v: str):
+              m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v)
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+          cand = semver(os.environ["CANDIDATE_VERSION"])
+          raw = subprocess.check_output(
+              [
+                  "gh", "api", "--paginate",
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
+                  "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+              ],
+              text=True,
+          )
+          published = [
+              semver(tag)
+              for tag in raw.splitlines()
+              if re.match(r"^v\d+\.\d+\.\d+$", tag.strip())
+          ]
+          is_latest = not published or cand >= max(published)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"make_latest={'true' if is_latest else 'false'}\n")
+          PY
+
       - name: Publish GitHub Release
         if: needs.e2e.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
@@ -204,7 +238,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TAG }}
           draft: false
-          make_latest: true
+          make_latest: ${{ steps.latest_check.outputs.make_latest }}
           body_path: release-body.md
           files: |
             ${{ env.ZIP }}
@@ -217,6 +251,9 @@ jobs:
     if: ${{ !cancelled() && needs.test-and-build.result == 'success' && (needs.release-please.result == 'success' || needs.release-please.result == 'skipped') && ((needs.e2e.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || needs.release-please.outputs.release_created == 'true')) || inputs.publish_pages) }}
     needs: [release-please, e2e, test-and-build]
     runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages-deploy
+      cancel-in-progress: false
     permissions:
       contents: read
       pages: write
@@ -229,7 +266,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: jellykodi-dist
-      - name: Check feed version against latest release
+      - name: Check feed version against highest published release
         id: feed_check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -237,8 +274,7 @@ jobs:
           IS_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PY'
-          import os, re, subprocess, xml.etree.ElementTree as ET
-          from pathlib import Path
+          import json, os, re, subprocess, xml.etree.ElementTree as ET
 
           root = ET.parse("repo-dist/addons.xml").getroot()
           cand = next(
@@ -253,15 +289,23 @@ jobs:
 
           allow = True
           if os.environ.get("IS_DISPATCH") != "true":
-              res = subprocess.run(
-                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest", "--jq", ".tag_name"],
-                  capture_output=True,
+              raw = subprocess.check_output(
+                  [
+                      "gh", "api", "--paginate",
+                      f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
+                      "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+                  ],
                   text=True,
               )
-              if res.returncode == 0 and res.stdout.strip():
-                  latest = res.stdout.strip()
-                  if semver(cand) < semver(latest):
-                      print(f"::notice::Skipping Pages deploy for {cand}; newer release {latest} already exists.")
+              published = [
+                  (semver(tag.strip()), tag.strip())
+                  for tag in raw.splitlines()
+                  if re.match(r"^v\d+\.\d+\.\d+$", tag.strip())
+              ]
+              if published:
+                  max_ver, max_tag = max(published, key=lambda x: x[0])
+                  if semver(cand) < max_ver:
+                      print(f"::notice::Skipping Pages deploy for {cand}; newer release {max_tag} already exists.")
                       allow = False
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
