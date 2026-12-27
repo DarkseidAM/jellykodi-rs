@@ -13,7 +13,7 @@ import collections
 # settings are strings: the shim compares == "true" / != "false" / == "false",
 # so every value here (and every test override) must be a str.
 DEFAULT_SETTINGS = {
-    "server_url": "https://jellyfin.darkseid.in",
+    "server_url": "https://jellyfin.example.com",
     "user_id": "",
     "access_token": "",
     "device_id": "jellykodi-coreelec",

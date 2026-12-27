@@ -348,7 +348,7 @@ def test_assert_isolated_config_rejects_live_paths_and_real_server():
     with pytest.raises(RuntimeError):
         isolated.assert_isolated_config(live_addon, service_temp)
 
-    real_server = dict(cfg, server_url="https://jellyfin.darkseid.in")
+    real_server = dict(cfg, server_url="https://jellyfin.example.com")
     with pytest.raises(RuntimeError):
         isolated.assert_isolated_config(real_server, service_temp)
 
