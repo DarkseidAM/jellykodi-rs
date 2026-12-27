@@ -23,6 +23,8 @@ CONFIG_DEFAULTS = {
     "widget_prime_timeout_secs": 60,
     "ws_reconnect_initial_ms": 200,
     "ws_reconnect_max_ms": 2000,
+    "reauth_initial_backoff_ms": 100,
+    "reauth_max_backoff_ms": 1000,
     "kodisync_publish_delay_secs": 0,
 }
 

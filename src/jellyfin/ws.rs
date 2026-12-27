@@ -39,11 +39,28 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
 }
 
 async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Result<()> {
-    let url = client.websocket_url();
+    let token_used = client.token();
+    let url = client.websocket_url_with_token(&token_used);
     info!("connecting websocket {}", url.split('?').next().unwrap_or(&url));
-    let (ws, _) = connect_async(&url)
-        .await
-        .map_err(|e| crate::error::JellyError::Other(format!("ws connect: {e}")))?;
+    let (ws, _) = match connect_async(&url).await {
+        Ok(res) => res,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+            if matches!(resp.status().as_u16(), 401 | 403) =>
+        {
+            let status = resp.status().as_u16();
+            warn!("websocket auth rejected ({status}) — re-authenticating");
+            if let Err(err) = client.reauth_after_unauthorized(&token_used).await {
+                warn!("websocket re-authentication failed: {err}");
+            }
+            return Err(crate::error::JellyError::Unauthorized {
+                status,
+                body: "websocket handshake rejected".into(),
+            });
+        }
+        Err(e) => {
+            return Err(crate::error::JellyError::Other(format!("ws connect: {e}")));
+        }
+    };
     state.set_online(true);
     let (mut write, mut read) = ws.split();
 

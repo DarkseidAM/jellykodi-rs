@@ -52,11 +52,15 @@ def ensure_config() -> str:
 
     server = ADDON.getSetting("server_url") or "https://jellyfin.example.com"
     user_id = ADDON.getSetting("user_id") or ""
+    username = ADDON.getSetting("username") or ""
+    app_password = ADDON.getSetting("app_password") or ""
     token = ADDON.getSetting("access_token") or ""
     device_id = ADDON.getSetting("device_id") or "jellykodi-coreelec"
     cfg = {
         "server_url": server.rstrip("/"),
         "user_id": user_id,
+        "username": username,
+        "app_password": app_password,
         "access_token": token,
         "device_id": device_id,
         "device_name": "CoreELEC",

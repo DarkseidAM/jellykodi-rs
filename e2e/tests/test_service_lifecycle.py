@@ -277,11 +277,15 @@ def test_apply_settings_rewrites_config_and_creates_restart_flag(
 ):
     # Seed an existing service config first: apply_settings rewrites it.
     seed_service_config(kodi_home, "https://jf-old.invalid")
+    token_cache = kodi_home.profile / "token_cache.json"
+    token_cache.write_text('{"token":"stale-cached"}', encoding="utf-8")
     # The new server values are Kodi settings — _apply_server_settings reads
     # addon settings (not query params) when mode=apply_settings runs.
     recorder.settings.update({
         "server_url": "https://jf-new.invalid/",
         "user_id": "jf-user-new",
+        "username": "jf-alice",
+        "app_password": "jf-app-password",
         "access_token": "jf-token-new",
         "device_id": "jf-device-new",
     })
@@ -291,8 +295,11 @@ def test_apply_settings_rewrites_config_and_creates_restart_flag(
     cfg = json.loads((kodi_home.profile / "config.json").read_text(encoding="utf-8"))
     assert cfg["server_url"] == "https://jf-new.invalid"
     assert cfg["user_id"] == "jf-user-new"
+    assert cfg["username"] == "jf-alice"
+    assert cfg["app_password"] == "jf-app-password"
     assert cfg["access_token"] == "jf-token-new"
     assert cfg["device_id"] == "jf-device-new"
+    assert not token_cache.exists()
     # Rewritten in place: the service's path layout survives untouched.
     assert cfg["socket_path"] == str(kodi_home.profile / "jellykodi.sock")
     assert (kodi_home.profile / ".restart_daemon").exists()

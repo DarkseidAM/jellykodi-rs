@@ -678,10 +678,17 @@ def _apply_server_settings() -> None:
     server = addon.getSetting("server_url") or "https://jellyfin.example.com"
     cfg["server_url"] = server.rstrip("/")
     cfg["user_id"] = addon.getSetting("user_id") or ""
+    cfg["username"] = addon.getSetting("username") or ""
+    cfg["app_password"] = addon.getSetting("app_password") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2)
+    cache_path = os.path.join(addon_data_path(), "token_cache.json")
+    try:
+        os.remove(cache_path)
+    except OSError:
+        pass
     open(os.path.join(addon_data_path(), ".restart_daemon"), "w").close()
     xbmcgui.Dialog().notification(
         "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
