@@ -401,6 +401,7 @@ async fn full_sync_inner(
         // A slow widget endpoint must not leave the cache stale after a
         // successful sync; retry once in the background without the IPC deadline.
         warn!("post-sync widget refresh failed: {e}; queuing background retry");
+        *state.last_error.write().await = Some(e.to_string());
         let client = client.clone();
         let state = Arc::clone(state);
         tokio::spawn(async move {
