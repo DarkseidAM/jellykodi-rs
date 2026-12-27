@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.7.4](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.7.3...v0.7.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **ci:** address PR [#32](https://github.com/DarkseidAM/jellykodi-rs/issues/32) review findings on checkout ref, Pages condition, and breaking hidden commits ([37a1ab2](https://github.com/DarkseidAM/jellykodi-rs/commit/37a1ab239b6f0d7b0c13ef3f88981cef47cc7008))
+* **ci:** enforce exact authorized release tag, e2e gate, and feed version guard ([a106a9f](https://github.com/DarkseidAM/jellykodi-rs/commit/a106a9f520a4b61b2933048fdae89e5ea97b84d7))
+* **ci:** remove checkout_ref input to resolve CodeQL cache-poisoning alert and verify release SHA ([631d473](https://github.com/DarkseidAM/jellykodi-rs/commit/631d4735565b918965a964322b7df272d36b6688))
+* **ci:** serialize deploy-pages and compare against highest published semver ([4aa39bb](https://github.com/DarkseidAM/jellykodi-rs/commit/4aa39bbb2765b1e3716b6cd34579d2cea6451b20))
+* **ci:** serialize latest_check and GitHub Release publish in publish-release job ([a803a29](https://github.com/DarkseidAM/jellykodi-rs/commit/a803a291087002e74bc2d4d394e14ef6b559f0fe))
+* replace hardcoded server URL with example placeholder ([#35](https://github.com/DarkseidAM/jellykodi-rs/issues/35)) ([663a45f](https://github.com/DarkseidAM/jellykodi-rs/commit/663a45fd21b681ca75267cee0bc7399af11984ef))
+
+
+### Documentation
+
+* update and modernize README.md ([acc4827](https://github.com/DarkseidAM/jellykodi-rs/commit/acc48274933477047826d20c9049a1b9c3fbfba7))
+
+
+### CI/CD
+
+* automate changelogs and releases with release-please ([ede25ea](https://github.com/DarkseidAM/jellykodi-rs/commit/ede25ead234abc9067ec3a793e015212115d32fb))
+* automate changelogs and releases with release-please ([08ae71c](https://github.com/DarkseidAM/jellykodi-rs/commit/08ae71c217e9083079406de550c6ac9943bdba15))
+
 ## [0.7.3](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.7.1...v0.7.3) (2026-12-22)
 
 ### Summary
