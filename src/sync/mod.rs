@@ -10,7 +10,7 @@ use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
     FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
-    insert_live_items, open_fresh_db, refresh_item_versions, swap_into_place,
+    insert_live_items, open_staging_db, refresh_item_versions, swap_into_place,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,8 +87,17 @@ impl StagingCleanup {
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        remove_staging_sidecars(&self.path);
         let _ = self.lock.unlock();
         let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn remove_staging_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
     }
 }
 
@@ -129,6 +138,7 @@ fn reclaim_abandoned_staging_files(staging_dir: &Path, target_stem: &str) {
         };
         if lock.try_lock().is_ok() {
             let _ = std::fs::remove_file(&path);
+            remove_staging_sidecars(&path);
             let _ = lock.unlock();
             let _ = std::fs::remove_file(&lock_path);
         }
@@ -447,7 +457,7 @@ async fn full_sync_inner(
     let staging = staging_db_path(&cfg.staging_dir, target_stem);
     // Declared before `conn` so the connection closes before the file is removed on exit.
     let staging_cleanup = StagingCleanup::create(staging.clone())?;
-    let conn = open_fresh_db(&staging)?;
+    let (conn, _caps) = open_staging_db(&staging, target.exists().then_some(target.as_path()))?;
     let cache = FkCache::init(&conn)?;
 
     let concurrency = if state.is_playing() {
@@ -1728,7 +1738,10 @@ pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
         .collect();
     candidates.sort();
     for p in candidates.iter().rev() {
-        if let Ok(conn) = rusqlite::Connection::open(p) {
+        if let Ok(conn) =
+            rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
             let ok: bool = conn
                 .query_row(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='version'",
@@ -2012,6 +2025,27 @@ mod tests {
         assert!(matches!(err, JellyError::Cancelled));
         assert!(state.is_cancelled());
         assert!(mock.paths().is_empty());
+    }
+
+    #[test]
+    fn staging_cleanup_removes_wal_shm_journal_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("MyVideos150_jellykodi_staging.db");
+        let wal = temp.path().join("MyVideos150_jellykodi_staging.db-wal");
+        let shm = temp.path().join("MyVideos150_jellykodi_staging.db-shm");
+        let journal = temp.path().join("MyVideos150_jellykodi_staging.db-journal");
+        for p in [&staging, &wal, &shm, &journal] {
+            std::fs::write(p, b"partial").unwrap();
+        }
+        {
+            let _guard = StagingCleanup::create(staging.clone()).unwrap();
+            for p in [&staging, &wal, &shm, &journal] {
+                assert!(p.exists());
+            }
+        }
+        for p in [&staging, &wal, &shm, &journal] {
+            assert!(!p.exists(), "expected {} to be removed", p.display());
+        }
     }
 
     #[test]
