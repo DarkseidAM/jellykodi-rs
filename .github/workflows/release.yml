@@ -303,6 +303,7 @@ jobs:
       queue: max
     permissions:
       contents: read
+      deployments: read
       pages: write
       id-token: write
     environment:

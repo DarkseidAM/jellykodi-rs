@@ -48,23 +48,32 @@ def should_deploy_pages(
     live_feed_version: str | None,
     published_tags: list[str],
     is_dispatch: bool,
+    last_pages_tag: str | None = None,
 ) -> tuple[bool, str]:
     """Decide whether a candidate version should overwrite the live Pages feed.
 
-    Prefers the live Pages feed version so a higher GitHub Release whose Pages
-    deploy failed does not block a lower release that is still newer than what
-    Kodi clients currently see. Falls back to published GitHub release tags when
-    the live feed cannot be fetched (e.g. first deploy / 404).
+    Prefers the higher of the live Pages feed version and the latest successful
+    github-pages deployment tag so a stale CDN response cannot permit a
+    downgrade after a queued deployment completes, while a higher GitHub Release
+    whose Pages deploy failed does not block a lower release. Falls back to
+    published GitHub release tags only when neither signal is available.
     """
     if is_dispatch:
         return True, "manual dispatch"
 
     cand = semver(cand_version)
+    known: list[tuple[tuple[int, int, int], str]] = []
     if live_feed_version is not None:
-        live = semver(live_feed_version)
-        if cand >= live:
-            return True, f"candidate {cand_version} >= live feed {live_feed_version}"
-        return False, f"candidate {cand_version} < live feed {live_feed_version}"
+        known.append((semver(live_feed_version), f"live feed {live_feed_version}"))
+    if last_pages_tag and RELEASE_TAG_RE.match(last_pages_tag.strip()):
+        tag = last_pages_tag.strip()
+        known.append((semver(tag), f"last successful Pages deploy {tag}"))
+
+    if known:
+        best_ver, best_label = max(known, key=lambda item: item[0])
+        if cand >= best_ver:
+            return True, f"candidate {cand_version} >= {best_label}"
+        return False, f"candidate {cand_version} < {best_label}"
 
     valid_tags = [
         (semver(tag.strip()), tag.strip())
@@ -88,10 +97,14 @@ def find_draft_release_for_sha(
     target_sha: str,
     resolve_tag_sha: Callable[[str], str | None],
 ) -> dict | None:
-    """Return metadata for a draft release tag pointing to target_sha, if any."""
+    """Return metadata for the unique draft release tag pointing to target_sha.
+
+    Raises ValueError when multiple draft releases point to the same commit.
+    """
     if not target_sha:
         return None
 
+    matches: list[dict] = []
     for rel in releases:
         if not rel.get("draft"):
             continue
@@ -100,20 +113,31 @@ def find_draft_release_for_sha(
             continue
         resolved = resolve_tag_sha(tag_name)
         if resolved == target_sha:
-            return {
-                "tag_name": tag_name,
-                "version": tag_name[1:],
-                "body": rel.get("body") or "",
-                "sha": target_sha,
-            }
-    return None
+            matches.append(
+                {
+                    "tag_name": tag_name,
+                    "version": tag_name[1:],
+                    "body": rel.get("body") or "",
+                    "sha": target_sha,
+                }
+            )
+    if len(matches) > 1:
+        tags = ", ".join(m["tag_name"] for m in matches)
+        raise ValueError(f"Ambiguous draft releases matching {target_sha}: {tags}")
+    return matches[0] if matches else None
 
 
 def fetch_live_feed_version(pages_url: str, timeout: int = 15) -> str | None:
-    """Fetch addons.xml from GitHub Pages and return the plugin version, or None."""
+    """Fetch addons.xml from GitHub Pages (cache-busted) and return the plugin version."""
+    sep = "&" if "?" in pages_url else "?"
+    busted_url = f"{pages_url}{sep}_={uuid.uuid4().hex}"
     req = urllib.request.Request(
-        pages_url,
-        headers={"User-Agent": "jellykodi-rs-release-guards"},
+        busted_url,
+        headers={
+            "User-Agent": "jellykodi-rs-release-guards",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -195,6 +219,55 @@ def write_github_output(output_path: str | None, values: dict[str, str]) -> None
                 fh.write(f"{key}={value}\n")
 
 
+def fetch_latest_successful_pages_tag(repository: str) -> str | None:
+    """Return the highest release tag ref from recent successful github-pages deployments."""
+    try:
+        deployments = gh_api_json(
+            f"repos/{repository}/deployments?environment=github-pages&per_page=10"
+        )
+    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(deployments, list):
+        return None
+    tags: list[str] = []
+    for dep in deployments:
+        if not isinstance(dep, dict):
+            continue
+        ref = (dep.get("ref") or "").strip()
+        if not RELEASE_TAG_RE.match(ref):
+            continue
+        statuses_url = dep.get("statuses_url")
+        if not isinstance(statuses_url, str) or not statuses_url:
+            continue
+        try:
+            statuses = gh_api_json(statuses_url)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
+            continue
+        if isinstance(statuses, list) and any(
+            isinstance(st, dict) and st.get("state") == "success" for st in statuses
+        ):
+            tags.append(ref)
+    if not tags:
+        return None
+    return max(tags, key=semver)
+
+
+def fetch_releases_with_retry(repository: str, attempts: int = 3) -> list[dict]:
+    """Fetch releases with brief backoff retries for transient API failures."""
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return fetch_releases(repository)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                import time
+
+                time.sleep(2**idx)
+    assert last_exc is not None
+    raise last_exc
+
+
 def cmd_pages_guard(args: argparse.Namespace) -> int:
     with open(args.addons_xml, "rb") as fh:
         cand = parse_addon_version(fh.read())
@@ -205,6 +278,7 @@ def cmd_pages_guard(args: argparse.Namespace) -> int:
     is_dispatch = args.is_dispatch or os.environ.get("IS_DISPATCH", "").lower() == "true"
 
     live_feed_version: str | None = None
+    last_pages_tag: str | None = None
     published_tags: list[str] = []
 
     if not is_dispatch:
@@ -217,7 +291,10 @@ def cmd_pages_guard(args: argparse.Namespace) -> int:
         if pages_url:
             live_feed_version = fetch_live_feed_version(pages_url)
 
-        if live_feed_version is None and args.repository:
+        if args.repository:
+            last_pages_tag = fetch_latest_successful_pages_tag(args.repository)
+
+        if live_feed_version is None and last_pages_tag is None and args.repository:
             releases = fetch_releases(args.repository)
             published_tags = [
                 rel["tag_name"]
@@ -227,7 +304,9 @@ def cmd_pages_guard(args: argparse.Namespace) -> int:
                 and isinstance(rel.get("tag_name"), str)
             ]
 
-    allow, reason = should_deploy_pages(cand, live_feed_version, published_tags, is_dispatch)
+    allow, reason = should_deploy_pages(
+        cand, live_feed_version, published_tags, is_dispatch, last_pages_tag=last_pages_tag
+    )
     if allow:
         print(f"Allowing Pages deploy for {cand}: {reason}")
     else:
@@ -242,12 +321,31 @@ def cmd_recover_draft(args: argparse.Namespace) -> int:
         write_github_output(args.output, {"release_created": "false"})
         return 0
 
-    releases = fetch_releases(args.repository)
-    found = find_draft_release_for_sha(
-        releases,
-        args.sha,
-        lambda tag: resolve_tag_commit_sha(args.repository, tag),
-    )
+    try:
+        releases = fetch_releases_with_retry(args.repository)
+    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
+        print(
+            f"::warning::Draft release recovery lookup failed for {args.sha}: {exc}",
+            file=sys.stderr,
+        )
+        write_github_output(
+            args.output, {"release_created": "false", "recovery_error": "true"}
+        )
+        return 0
+
+    try:
+        found = find_draft_release_for_sha(
+            releases,
+            args.sha,
+            lambda tag: resolve_tag_commit_sha(args.repository, tag),
+        )
+    except ValueError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        write_github_output(
+            args.output, {"release_created": "false", "recovery_error": "true"}
+        )
+        return 1
+
     if not found:
         print(f"No draft release found matching {args.sha}")
         write_github_output(args.output, {"release_created": "false"})
