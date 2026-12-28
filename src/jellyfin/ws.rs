@@ -156,11 +156,9 @@ async fn connect_and_serve(
         }
     };
     state.set_online(true);
-    if had_disconnect {
-        state.delta_notify.notify_one();
-    }
     let connected_at = tokio::time::Instant::now();
     let mut saw_message = false;
+    let mut catchup_pending = had_disconnect;
     let mut ping_sent = false;
     let (mut write, mut read) = ws.split();
 
@@ -189,10 +187,18 @@ async fn connect_and_serve(
         match msg {
             Message::Text(text) => {
                 saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
                 handle_text(&text, &mut write, state).await?;
             }
             Message::Ping(p) => {
                 saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
                 write
                     .send(Message::Pong(p))
                     .await
@@ -201,6 +207,10 @@ async fn connect_and_serve(
             Message::Close(_) => break,
             _ => {
                 saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
             }
         }
     }
