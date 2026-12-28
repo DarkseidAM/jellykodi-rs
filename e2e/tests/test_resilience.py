@@ -325,10 +325,10 @@ def test_socket_framing_edge_cases_and_listener_survival(sidecar, ipc):
     assert "online" in doc
     _listener_survived()
 
-    # Abuse 2: an over-long line (far past any sane command length).
+    # Abuse 2: an over-long line (exceeds the 64 KiB IPC line cap).
     doc = _one_json_doc(_exchange(b"x" * 65536 + b"\n", shutdown_write=False))
     assert set(doc) == {"error"}
-    assert doc["error"].startswith("unknown command: ")
+    assert doc["error"] == "ipc line exceeds 65536 bytes"
     _listener_survived()
 
     # Abuse 3: a connection that sends nothing then closes.
