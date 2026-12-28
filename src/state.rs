@@ -475,7 +475,7 @@ impl AppState {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel_sync.load(Ordering::SeqCst)
+        self.cancel_sync.load(Ordering::SeqCst) || self.is_shutting_down()
     }
 
     pub fn request_shutdown(&self) {
@@ -1475,6 +1475,20 @@ mod tests {
         assert!(state.is_cancelled());
         state.clear_cancel();
         assert!(state.is_cancelled(), "shutdown must keep cancellation set");
+    }
+
+    #[test]
+    fn cancellation_observes_shutdown_when_clear_cancel_races() {
+        let state = AppState::new();
+        state.request_shutdown();
+        // Outcome when clear_cancel() read shutdown==false and then stored
+        // cancel_sync=false after request_shutdown() set both flags.
+        state.cancel_sync.store(false, Ordering::SeqCst);
+        assert!(state.is_shutting_down());
+        assert!(
+            state.is_cancelled(),
+            "cancellation must include the shutdown flag"
+        );
     }
 
     #[tokio::test]
