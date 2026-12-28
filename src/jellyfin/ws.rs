@@ -198,9 +198,9 @@ async fn connect_and_serve(
                     state.delta_notify.notify_one();
                     catchup_pending = false;
                 }
-                write
-                    .send(Message::Pong(p))
+                tokio::time::timeout(WS_CONNECT_TIMEOUT, write.send(Message::Pong(p)))
                     .await
+                    .map_err(|_| crate::error::JellyError::Other("ws pong send timeout".into()))?
                     .map_err(|e| crate::error::JellyError::Other(format!("ws pong: {e}")))?;
             }
             Message::Close(_) => break,
@@ -235,10 +235,13 @@ where
         "ForceKeepAlive" | "KeepAlive" => {
             // JF 12: reply with KeepAlive JSON message.
             let reply = serde_json::json!({"MessageType": "KeepAlive"});
-            write
-                .send(Message::Text(reply.to_string().into()))
-                .await
-                .map_err(|e| crate::error::JellyError::Other(format!("ws keepalive: {e}")))?;
+            tokio::time::timeout(
+                WS_CONNECT_TIMEOUT,
+                write.send(Message::Text(reply.to_string().into())),
+            )
+            .await
+            .map_err(|_| crate::error::JellyError::Other("ws keepalive send timeout".into()))?
+            .map_err(|e| crate::error::JellyError::Other(format!("ws keepalive: {e}")))?;
             debug!("ws keepalive answered");
         }
         "LibraryChanged" => {

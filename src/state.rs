@@ -227,6 +227,9 @@ pub struct AppState {
     pub pending_resync: AtomicBool,
     /// Cooperative cancellation for an in-flight full sync.
     pub cancel_sync: AtomicBool,
+    /// Process shutdown signal so background workers exit cleanly on SIGTERM.
+    pub shutdown: AtomicBool,
+    pub shutdown_notify: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
     pub library_paths: RwLock<Option<LibraryPaths>>,
@@ -302,6 +305,8 @@ impl AppState {
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
             in_flight_userdata: RwLock::new(HashMap::new()),
@@ -464,6 +469,16 @@ impl AppState {
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel_sync.load(Ordering::SeqCst)
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel_sync.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
     }
 
     pub fn set_sync_progress(&self, pass: &str, written: u64, total: u64) {

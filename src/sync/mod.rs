@@ -142,8 +142,16 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut poll_tick = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    if state.is_shutting_down() {
+        info!("sync worker shutting down");
+        return;
+    }
     loop {
         tokio::select! {
+            _ = state.shutdown_notify.notified() => {
+                info!("sync worker shutting down");
+                break;
+            }
             _ = idle_tick.tick() => {
                 if state.has_pending_resync()
                     && !state.syncing.load(Ordering::Relaxed)
@@ -364,12 +372,19 @@ async fn full_sync_inner(
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let _staging_cleanup = staging_cleanup;
-            let live = swap_into_place(&staging_swap, &target_swap)?;
-            if !live {
-                // Record immediately inside the blocking writer so the flag is
-                // set even if the async owner is cancelled during shutdown.
-                state_swap.needs_restart.store(true, Ordering::SeqCst);
-            }
+            let live = match swap_into_place(&staging_swap, &target_swap) {
+                Ok(true) => true,
+                Ok(false) => {
+                    // Record immediately inside the blocking writer so the flag is
+                    // set even if the async owner is cancelled during shutdown.
+                    state_swap.needs_restart.store(true, Ordering::SeqCst);
+                    false
+                }
+                Err(e) => {
+                    state_swap.needs_restart.store(true, Ordering::SeqCst);
+                    return Err(e);
+                }
+            };
             drop(_staging_cleanup);
             let map_result = MapDb::rebuild_and_finalize(
                 &map_path,

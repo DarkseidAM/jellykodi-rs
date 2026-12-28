@@ -111,17 +111,19 @@ async fn main() {
         }
     }
 
-    state.request_cancel();
-    ipc_task.abort();
+    state.request_shutdown();
     ws_task.abort();
+    // Keep IPC alive while sync_task drains so STATUS stays responsive during
+    // an in-flight DB swap; idle workers exit immediately via shutdown_notify.
     if args.ipc_only
         || (!sync_task.is_finished()
-            && tokio::time::timeout(std::time::Duration::from_secs(10), &mut sync_task)
+            && tokio::time::timeout(std::time::Duration::from_secs(3), &mut sync_task)
                 .await
                 .is_err())
     {
         sync_task.abort();
     }
+    ipc_task.abort();
 }
 
 async fn shutdown_signal() {
