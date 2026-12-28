@@ -30,6 +30,7 @@ def load_module(name: str, filename: str):
 
 set_addon_news = load_module("set_addon_news", "set-addon-news.py")
 backfill = load_module("backfill_changelogs", "backfill-changelogs.py")
+release_guards = load_module("release_guards", "release_guards.py")
 
 
 class ReleaseScriptsTest(unittest.TestCase):
@@ -180,6 +181,132 @@ class ReleaseScriptsTest(unittest.TestCase):
             mock_call.assert_not_called()
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][:3], ["gh", "release", "list"])
+
+    def test_pages_guard_uses_live_feed_when_higher_github_release_failed_deploy(self):
+        allow, reason = release_guards.should_deploy_pages(
+            cand_version="0.7.5",
+            live_feed_version="0.7.4",
+            published_tags=["v0.8.0", "v0.7.4"],
+            is_dispatch=False,
+        )
+        self.assertTrue(allow, reason)
+        self.assertIn("0.7.4", reason)
+
+    def test_pages_guard_blocks_downgrade_below_live_feed(self):
+        allow, reason = release_guards.should_deploy_pages(
+            cand_version="0.7.5",
+            live_feed_version="0.8.0",
+            published_tags=["v0.8.0"],
+            is_dispatch=False,
+        )
+        self.assertFalse(allow, reason)
+        self.assertIn("0.8.0", reason)
+
+    def test_pages_guard_falls_back_to_published_releases_when_live_feed_missing(self):
+        allow, reason = release_guards.should_deploy_pages(
+            cand_version="0.7.5",
+            live_feed_version=None,
+            published_tags=["v0.8.0"],
+            is_dispatch=False,
+        )
+        self.assertFalse(allow, reason)
+        self.assertIn("0.8.0", reason)
+
+    def test_pages_guard_allows_manual_dispatch(self):
+        allow, reason = release_guards.should_deploy_pages(
+            cand_version="0.7.5",
+            live_feed_version="0.8.0",
+            published_tags=["v0.9.0"],
+            is_dispatch=True,
+        )
+        self.assertTrue(allow, reason)
+        self.assertIn("manual", reason.lower())
+
+    def test_recover_draft_matches_exact_sha_only(self):
+        releases = [
+            {"tag_name": "v0.8.2", "draft": False, "body": "already published"},
+            {"tag_name": "v0.8.1", "draft": True, "body": "notes 0.8.1\nline 2"},
+            {"tag_name": "v0.8.0", "draft": True, "body": "notes 0.8.0"},
+            {"tag_name": "v0.8.0-rc1", "draft": True, "body": "prerelease"},
+        ]
+        tag_shas = {
+            "v0.8.2": "sha_a",
+            "v0.8.1": "sha_a",
+            "v0.8.0": "sha_b",
+            "v0.8.0-rc1": "sha_c",
+        }
+        hit = release_guards.find_draft_release_for_sha(
+            releases, "sha_a", lambda tag: tag_shas.get(tag)
+        )
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit["tag_name"], "v0.8.1")
+        self.assertEqual(hit["version"], "0.8.1")
+        self.assertEqual(hit["body"], "notes 0.8.1\nline 2")
+        self.assertEqual(hit["sha"], "sha_a")
+
+        miss = release_guards.find_draft_release_for_sha(
+            releases, "sha_c", lambda tag: tag_shas.get(tag)
+        )
+        self.assertIsNone(miss)
+
+        miss2 = release_guards.find_draft_release_for_sha(
+            releases, "sha_missing", lambda tag: tag_shas.get(tag)
+        )
+        self.assertIsNone(miss2)
+
+    def test_resolve_tag_commit_sha_peels_annotated_tag(self):
+        responses = {
+            "repos/Owner/Repo/git/ref/tags/v0.8.1": {
+                "object": {"type": "tag", "sha": "tag_obj_sha"}
+            },
+            "repos/Owner/Repo/git/tags/tag_obj_sha": {
+                "object": {"type": "commit", "sha": "commit_sha_123"}
+            },
+            "repos/Owner/Repo/git/ref/tags/v0.8.0": {
+                "object": {"type": "commit", "sha": "commit_sha_456"}
+            },
+        }
+
+        def fake_gh_json(endpoint: str):
+            return responses[endpoint]
+
+        with mock.patch.object(release_guards, "gh_api_json", side_effect=fake_gh_json):
+            self.assertEqual(
+                release_guards.resolve_tag_commit_sha("Owner/Repo", "v0.8.1"),
+                "commit_sha_123",
+            )
+            self.assertEqual(
+                release_guards.resolve_tag_commit_sha("Owner/Repo", "v0.8.0"),
+                "commit_sha_456",
+            )
+
+    def test_write_github_output_uses_random_heredoc_for_multiline(self):
+        with tempfile.NamedTemporaryFile(mode="r+", encoding="utf-8") as tmp:
+            release_guards.write_github_output(
+                tmp.name,
+                {"release_created": "true", "body": "line1\nline2\n__EOF__"},
+            )
+            tmp.seek(0)
+            content = tmp.read()
+        self.assertIn("release_created=true\n", content)
+        m = re.search(r"body<<(__EOF_[0-9a-f]+__)\nline1\nline2\n__EOF__\n\1\n", content)
+        self.assertIsNotNone(m, f"unexpected GITHUB_OUTPUT format:\n{content}")
+
+    def test_release_workflow_sets_queue_max_on_publish_and_pages(self):
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
+        for group in ("github-release-publish", "github-pages-deploy"):
+            pattern = re.compile(
+                rf"concurrency:\s*\n\s*group:\s*{re.escape(group)}\s*\n((?:\s+\S.*\n)+)",
+            )
+            m = pattern.search(wf_text)
+            self.assertIsNotNone(m, f"missing concurrency block for {group}")
+            assert m is not None
+            block = m.group(1)
+            self.assertIn("cancel-in-progress: false", block, f"{group}: {block}")
+            self.assertIn("queue: max", block, f"{group}: {block}")
 
 
 if __name__ == "__main__":
