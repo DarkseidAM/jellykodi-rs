@@ -867,8 +867,8 @@ impl JellyfinClient {
         let mut url = format!(
             "{}/Items/{}/Images/{}?maxWidth={}&quality=90",
             self.base,
-            urlencoding(item_id),
-            urlencoding(image_type),
+            encode_path_segment(item_id),
+            encode_path_segment(image_type),
             max_width
         );
         if let Some(t) = tag
@@ -907,6 +907,18 @@ impl JellyfinClient {
 
 fn urlencoding(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Device profile tuned for CoreELEC / Amlogic S905X4 (Direct Play first).
@@ -1282,13 +1294,13 @@ mod tests {
         let tagged = client.image_url_tagged("a b/c", "Primary", 600, Some("abc 123"));
         assert_eq!(
             tagged,
-            "http://example.invalid:8096/Items/a+b%2Fc/Images/Primary?maxWidth=600&quality=90&tag=abc+123"
+            "http://example.invalid:8096/Items/a%20b%2Fc/Images/Primary?maxWidth=600&quality=90&tag=abc+123"
         );
 
         let none_tag = client.image_url_tagged("a b/c", "Primary", 600, None);
         assert_eq!(
             none_tag,
-            "http://example.invalid:8096/Items/a+b%2Fc/Images/Primary?maxWidth=600&quality=90"
+            "http://example.invalid:8096/Items/a%20b%2Fc/Images/Primary?maxWidth=600&quality=90"
         );
 
         let empty_tag = client.image_url_tagged("a b/c", "Primary", 600, Some(""));

@@ -814,6 +814,16 @@ fn insert_season(
     Ok(())
 }
 
+fn pick_default_source(
+    sources: &[crate::jellyfin::types::MediaSource],
+) -> Option<&crate::jellyfin::types::MediaSource> {
+    sources
+        .iter()
+        .filter(|s| s.is_playable())
+        .max_by_key(|s| s.playback_rank())
+        .or_else(|| sources.iter().max_by_key(|s| s.playback_rank()))
+}
+
 fn insert_episode(
     tx: &rusqlite::Transaction<'_>,
     cache: &mut FkCache,
@@ -826,7 +836,7 @@ fn insert_episode(
     let ep_id = cache.next_episode;
     cache.next_episode += 1;
     let sources = item.media_sources.clone().unwrap_or_default();
-    let default_source = sources.iter().max_by_key(|s| s.playback_rank());
+    let default_source = pick_default_source(&sources);
     let filename = play_url(
         &item.id,
         default_source
@@ -2126,7 +2136,7 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     let mut cache = FkCache::init(&tx)?;
     cache.next_file = max_plus(&tx, "SELECT COALESCE(MAX(idFile),0) FROM files")?;
     let sources = item.media_sources.clone().unwrap_or_default();
-    let default_source = sources.iter().max_by_key(|s| s.playback_rank());
+    let default_source = pick_default_source(&sources);
     let primary = row.file_id;
     let existing: Vec<(i64, String)> = {
         let mut stmt = tx.prepare(
@@ -2164,18 +2174,16 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     if let Some(streams) = streams.as_ref() {
         insert_streamdetails(&tx, primary, streams, duration)?;
     }
-    if media_type == "movie" {
-        let filename = play_url(
-            &item.id,
-            default_source
-                .filter(|_| sources.len() > 1)
-                .map(|s| s.id.as_str()),
-        );
-        tx.execute(
-            "UPDATE files SET strFilename=?1 WHERE idFile=?2",
-            params![filename, primary],
-        )?;
-    }
+    let filename = play_url(
+        &item.id,
+        default_source
+            .filter(|_| sources.len() > 1)
+            .map(|s| s.id.as_str()),
+    );
+    tx.execute(
+        "UPDATE files SET strFilename=?1 WHERE idFile=?2",
+        params![filename, primary],
+    )?;
     let default_id = default_source.map(|s| s.id.as_str()).unwrap_or("");
     let mut removed = Vec::new();
     if sources.len() > 1 {
@@ -3870,7 +3878,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(!ep_file.contains("source="), "{ep_file}");
+        assert!(ep_file.contains("source=b"), "{ep_file}");
         let ep_versions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM videoversion WHERE media_type='episode'",
@@ -3911,7 +3919,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(primary_filename, ep_file);
+        assert_eq!(primary_filename, "plugin://plugin.video.jellykodi/?mode=play&id=ep");
         assert_eq!(play_count, 4);
         assert_eq!(source_files, 0);
         assert_eq!(versions, 1);
