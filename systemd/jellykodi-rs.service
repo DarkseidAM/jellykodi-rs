@@ -6,6 +6,8 @@ After=network-online.target
 
 [Service]
 Type=simple
+# The IPC socket is owner-only (0600) by default. If Kodi runs as a non-root user,
+# set User=<kodi-user> here or set "ipc_allow_other_uid": true in config.json.
 ExecStart=/storage/.kodi/addons/plugin.video.jellykodi/bin/jellykodi-rs --config /storage/.kodi/userdata/addon_data/plugin.video.jellykodi/config.json
 Restart=on-failure
 RestartSec=2

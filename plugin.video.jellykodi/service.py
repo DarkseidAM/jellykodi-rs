@@ -715,6 +715,19 @@ def _open_daemon_log(path: str, max_bytes: int = 2 * 1024 * 1024):
     return open(path, "ab", buffering=0)
 
 
+def _maybe_rotate_daemon_log(path: str, max_bytes: int = 2 * 1024 * 1024) -> None:
+    """Copy-truncate daemon.log when it reaches max_bytes while a daemon is running."""
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < max_bytes:
+            return
+        with open(path, "rb") as src, open(f"{path}.1", "wb") as dst:
+            dst.write(src.read())
+        with open(path, "r+b") as fh:
+            fh.truncate(0)
+    except OSError as exc:
+        xbmc.log(f"[jellykodi] daemon.log copytruncate failed: {exc}", xbmc.LOGWARNING)
+
+
 def _cleanup_stale_skin_flags() -> None:
     """Remove /tmp/jellykodi-skin-<pid> flags belonging to dead processes."""
     prefix = "jellykodi-skin-"
@@ -885,7 +898,7 @@ def run_service() -> None:
                     pid_registered = False
                     force_widget_refresh = True
             elif proc is None and not daemon_healthy():
-                # Adopted daemon died, or never started — bring it back.
+                # Adopted daemon died, or never started — bring it back with backoff.
                 # Wait for the previous process to exit so a replacement never
                 # overlaps its staging build or live-DB swap.
                 if _daemon_process_pids(bin_path):
@@ -895,6 +908,17 @@ def run_service() -> None:
                     )
                 elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
                     now = time.monotonic()
+                    if not restart_requested:
+                        if last_spawn_at and (now - last_spawn_at) >= 60.0:
+                            restart_backoff = 2.0
+                        if next_spawn_at == 0.0:
+                            next_spawn_at = now + restart_backoff
+                            xbmc.log(
+                                f"[jellykodi] missing daemon detected; "
+                                f"restarting in {restart_backoff:.0f}s",
+                                xbmc.LOGWARNING,
+                            )
+                            restart_backoff = min(restart_backoff * 2.0, 60.0)
                     if restart_requested or now >= next_spawn_at:
                         restart_requested = False
                         next_spawn_at = 0.0
@@ -914,6 +938,8 @@ def run_service() -> None:
                             f"[jellykodi] restarted missing daemon pid={proc.pid}",
                             xbmc.LOGWARNING,
                         )
+            if _tick % 30 == 0:
+                _maybe_rotate_daemon_log(daemon_log_path())
             if player.isPlayingVideo():
                 if not player.item_id:
                     player._capture_ids()
