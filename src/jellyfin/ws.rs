@@ -11,6 +11,14 @@ use tokio::time::sleep;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
+const WS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const WS_READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const WS_HEALTHY_RESET_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn should_reset_backoff(elapsed: std::time::Duration, saw_message: bool) -> bool {
+    elapsed >= WS_HEALTHY_RESET_AFTER && saw_message
+}
+
 fn initial_backoff(tuning: &crate::state::Tuning) -> std::time::Duration {
     tuning.ws_reconnect_initial.min(tuning.ws_reconnect_max)
 }
@@ -23,12 +31,18 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
     let tuning = state.tuning();
     let initial = initial_backoff(&tuning);
     let mut backoff = initial;
+    let mut had_disconnect = false;
     loop {
-        match connect_and_serve(&client, &state).await {
-            Ok(()) => {
-                backoff = initial;
+        match connect_and_serve(&client, &state, had_disconnect).await {
+            Ok((elapsed, saw_message)) => {
+                had_disconnect = true;
+                state.set_online(false);
+                if should_reset_backoff(elapsed, saw_message) {
+                    backoff = initial;
+                }
             }
             Err(e) => {
+                had_disconnect = true;
                 warn!("jellyfin websocket error: {e}");
                 state.set_online(false);
             }
@@ -58,11 +72,18 @@ async fn is_ws_auth_challenge(
     client.is_token_auth_challenge(token_used).await
 }
 
-async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Result<()> {
+async fn connect_and_serve(
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+    had_disconnect: bool,
+) -> Result<(std::time::Duration, bool)> {
     let token_used = client.token();
     let url = client.websocket_url_with_token(&token_used);
     info!("connecting websocket {}", url.split('?').next().unwrap_or(&url));
-    let (ws, _) = match connect_async(&url).await {
+    let connect_res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(&url))
+        .await
+        .map_err(|_| crate::error::JellyError::Other("ws connect timeout".into()))?;
+    let (ws, _) = match connect_res {
         Ok(res) => res,
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let status = resp.status().as_u16();
@@ -83,7 +104,13 @@ async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Re
                 Ok(true) => {
                     let retry_token = client.token();
                     let retry_url = client.websocket_url_with_token(&retry_token);
-                    match connect_async(&retry_url).await {
+                    let retry_res =
+                        tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(&retry_url))
+                            .await
+                            .map_err(|_| {
+                                crate::error::JellyError::Other("ws connect retry timeout".into())
+                            })?;
+                    match retry_res {
                         Ok(res) => res,
                         Err(tokio_tungstenite::tungstenite::Error::Http(retry_resp)) => {
                             let retry_status = retry_resp.status().as_u16();
@@ -128,25 +155,65 @@ async fn connect_and_serve(client: &JellyfinClient, state: &Arc<AppState>) -> Re
         }
     };
     state.set_online(true);
+    let connected_at = tokio::time::Instant::now();
+    let mut saw_message = false;
+    let mut catchup_pending = had_disconnect;
+    let mut ping_sent = false;
     let (mut write, mut read) = ws.split();
 
-    while let Some(msg) = read.next().await {
+    loop {
+        let next = match tokio::time::timeout(WS_READ_IDLE_TIMEOUT, read.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                if ping_sent {
+                    return Err(crate::error::JellyError::Other(
+                        "ws read idle timeout after ping".into(),
+                    ));
+                }
+                tokio::time::timeout(WS_CONNECT_TIMEOUT, write.send(Message::Ping(vec![].into())))
+                    .await
+                    .map_err(|_| crate::error::JellyError::Other("ws ping send timeout".into()))?
+                    .map_err(|e| crate::error::JellyError::Other(format!("ws ping: {e}")))?;
+                ping_sent = true;
+                continue;
+            }
+        };
+        let Some(msg) = next else {
+            break;
+        };
         let msg = msg.map_err(|e| crate::error::JellyError::Other(format!("ws read: {e}")))?;
+        ping_sent = false;
         match msg {
             Message::Text(text) => {
+                saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
                 handle_text(&text, &mut write, state).await?;
             }
             Message::Ping(p) => {
-                write
-                    .send(Message::Pong(p))
+                saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
+                tokio::time::timeout(WS_CONNECT_TIMEOUT, write.send(Message::Pong(p)))
                     .await
+                    .map_err(|_| crate::error::JellyError::Other("ws pong send timeout".into()))?
                     .map_err(|e| crate::error::JellyError::Other(format!("ws pong: {e}")))?;
             }
             Message::Close(_) => break,
-            _ => {}
+            _ => {
+                saw_message = true;
+                if catchup_pending {
+                    state.delta_notify.notify_one();
+                    catchup_pending = false;
+                }
+            }
         }
     }
-    Ok(())
+    Ok((connected_at.elapsed(), saw_message))
 }
 
 async fn handle_text<S>(
@@ -168,10 +235,13 @@ where
         "ForceKeepAlive" | "KeepAlive" => {
             // JF 12: reply with KeepAlive JSON message.
             let reply = serde_json::json!({"MessageType": "KeepAlive"});
-            write
-                .send(Message::Text(reply.to_string().into()))
-                .await
-                .map_err(|e| crate::error::JellyError::Other(format!("ws keepalive: {e}")))?;
+            tokio::time::timeout(
+                WS_CONNECT_TIMEOUT,
+                write.send(Message::Text(reply.to_string().into())),
+            )
+            .await
+            .map_err(|_| crate::error::JellyError::Other("ws keepalive send timeout".into()))?
+            .map_err(|e| crate::error::JellyError::Other(format!("ws keepalive: {e}")))?;
             debug!("ws keepalive answered");
         }
         "LibraryChanged" => {
@@ -229,6 +299,21 @@ mod tests {
         let max = Duration::from_millis(u64::MAX);
         assert_eq!(next_backoff(Duration::MAX, max), max);
         assert_eq!(next_backoff(max, max), max);
+    }
+
+    #[test]
+    fn close_immediately_does_not_reset_backoff() {
+        assert!(!should_reset_backoff(Duration::from_millis(50), false));
+    }
+
+    #[test]
+    fn healthy_session_resets_backoff() {
+        assert!(should_reset_backoff(Duration::from_secs(31), true));
+    }
+
+    #[test]
+    fn short_session_with_text_message_still_backs_off() {
+        assert!(!should_reset_backoff(Duration::from_secs(1), true));
     }
 
     #[tokio::test]
@@ -392,7 +477,7 @@ mod tests {
         let client = JellyfinClient::new(&cfg).unwrap();
         let state = AppState::new();
 
-        connect_and_serve(&client, &state)
+        connect_and_serve(&client, &state, false)
             .await
             .expect("split 403 2FA challenge should reauthenticate and retry websocket");
         srv.await.unwrap();
@@ -444,7 +529,7 @@ mod tests {
         let client2 = JellyfinClient::new(&cfg2).unwrap();
         let state2 = AppState::new();
 
-        let err = connect_and_serve(&client2, &state2)
+        let err = connect_and_serve(&client2, &state2, false)
             .await
             .expect_err("ordinary 403 must fail without reauth");
         assert!(

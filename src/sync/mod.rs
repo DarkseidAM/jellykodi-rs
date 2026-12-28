@@ -12,7 +12,7 @@ use schema::{
     FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
     insert_live_items, open_fresh_db, refresh_item_versions, swap_into_place,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -59,18 +59,119 @@ fn distinct_map_item_count(rows: &[schema::MapEntry]) -> u64 {
 }
 
 /// Removes a partial staging DB on any exit path, including cancellation and a future
-/// dropped during shutdown. Only the staging file is touched; the live DB is untouched.
-struct StagingCleanup<'a>(&'a std::path::Path);
+/// dropped during shutdown. Only this run's staging file is touched; the live DB is untouched.
+struct StagingCleanup {
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock: std::fs::File,
+}
 
-impl Drop for StagingCleanup<'_> {
+impl StagingCleanup {
+    fn create(path: PathBuf) -> Result<Self> {
+        let lock_path = staging_lock_path(&path);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock()?;
+        Ok(Self {
+            path,
+            lock_path,
+            lock,
+        })
+    }
+}
+
+impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+        let _ = std::fs::remove_file(&self.path);
+        let _ = self.lock.unlock();
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn staging_db_path(staging_dir: &Path, target_stem: &str) -> PathBuf {
+    staging_dir.join(format!(
+        "{target_stem}_jellykodi_staging_{}_{}.db",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+fn staging_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("db.lock")
+}
+
+fn reclaim_abandoned_staging_files(staging_dir: &Path, target_stem: &str) {
+    let prefix = format!("{target_stem}_jellykodi_staging_");
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".db") {
+            continue;
+        }
+        let lock_path = staging_lock_path(&path);
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            let _ = std::fs::remove_file(&path);
+            let _ = lock.unlock();
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
+}
+
+fn acquire_swap_lock(path: &Path) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+struct BlockingSwapGuard(Arc<AppState>);
+
+impl BlockingSwapGuard {
+    fn new(state: Arc<AppState>) -> Self {
+        state.begin_db_swap();
+        Self(state)
+    }
+}
+
+impl Drop for BlockingSwapGuard {
+    fn drop(&mut self) {
+        self.0.finish_db_swap();
     }
 }
 
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
+    if state.is_shutting_down() {
+        info!("sync worker shutting down");
+        return;
+    }
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
+        if state.is_shutting_down() {
+            info!("sync worker shutting down");
+            return;
+        }
         let err_gen = state.set_last_error(e.to_string()).await;
         // A cold cache on a slow server can exceed the interactive 25s budget.
         // Retry with the startup budget and clear only the error recorded by
@@ -78,11 +179,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         let client = client.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
+            if state.is_shutting_down() {
+                return;
+            }
             match widgets::refresh_widgets_prime(&client, &state, WidgetScope::Full).await {
                 Ok(()) => state.clear_last_error_if_gen(err_gen).await,
                 Err(e) => warn!("initial widget retry failed: {e}"),
             }
         });
+    }
+    if state.is_shutting_down() {
+        info!("sync worker shutting down");
+        return;
     }
 
     let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
@@ -91,10 +199,22 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         if state.is_playing() {
             // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
             state.request_resync();
-        } else if let Err(e) = full_sync(&client, &cfg, &state).await {
-            warn!("initial full sync failed: {e}");
-            state.set_last_error(e.to_string()).await;
+        } else {
+            match full_sync(&client, &cfg, &state).await {
+                Ok(()) => {}
+                Err(JellyError::Cancelled) => {
+                    info!("initial full sync cancelled");
+                }
+                Err(e) => {
+                    warn!("initial full sync failed: {e}");
+                    state.set_last_error(e.to_string()).await;
+                }
+            }
         }
+    }
+    if state.is_shutting_down() {
+        info!("sync worker shutting down");
+        return;
     }
 
     let mut last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
@@ -110,6 +230,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
             warn!("startup sibling_map backfill failed: {e}");
         }
+        if state.is_shutting_down() {
+            info!("sync worker shutting down");
+            return;
+        }
         let started = Utc::now();
         match delta_sync(&client, &cfg, &state, &last_delta).await {
             Ok(changes) => {
@@ -118,7 +242,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 // Catch-up can apply userdata or library changes after the
                 // initial Full rebuild; refresh widgets when it did.
                 let library_changed = state.has_library_changed();
-                if let Some(scope) = catchup_refresh_scope(changes, library_changed) {
+                if !state.is_shutting_down()
+                    && let Some(scope) = catchup_refresh_scope(changes, library_changed)
+                {
                     widgets::request_widget_refresh(&client, &state, scope).await;
                 }
             }
@@ -127,8 +253,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 // KodiSync can be unavailable while widget endpoints are healthy;
                 // the initial fetch may also have failed. Rebuild widgets without
                 // advancing the checkpoint so the delta is retried later.
-                widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+                if !state.is_shutting_down() {
+                    widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+                }
             }
+        }
+        if state.is_shutting_down() {
+            info!("sync worker shutting down");
+            return;
         }
     }
     // interval_at panics on a zero period; clamp so a misconfigured 0 cannot kill the task.
@@ -142,9 +274,27 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut poll_tick = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    if state.is_shutting_down() {
+        info!("sync worker shutting down");
+        return;
+    }
     loop {
+        let shutdown = state.shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        if state.is_shutting_down() {
+            info!("sync worker shutting down");
+            break;
+        }
         tokio::select! {
+            _ = &mut shutdown => {
+                info!("sync worker shutting down");
+                break;
+            }
             _ = idle_tick.tick() => {
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
+                }
                 if state.has_pending_resync()
                     && !state.syncing.load(Ordering::Relaxed)
                     && !state.is_playing()
@@ -170,14 +320,26 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             state.set_last_error(e.to_string()).await;
                         }
                     }
+                    if state.is_shutting_down() {
+                        info!("sync worker shutting down");
+                        break;
+                    }
                 }
             }
             _ = state.delta_notify.notified() => {
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
+                }
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("delta sibling_map backfill failed: {e}");
+                }
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
                 }
                 let started = Utc::now();
                 let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
@@ -197,14 +359,26 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                     }
                 };
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
+                }
                 widgets::request_widget_refresh(&client, &state, scope).await;
             }
             _ = poll_tick.tick() => {
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
+                }
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("poll sibling_map backfill failed: {e}");
+                }
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
                 }
                 let started = Utc::now();
                 let scope = match delta_sync(&client, &cfg, &state, &last_delta).await {
@@ -220,6 +394,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         WidgetScope::Full
                     }
                 };
+                if state.is_shutting_down() {
+                    info!("sync worker shutting down");
+                    break;
+                }
                 widgets::request_widget_refresh(&client, &state, scope).await;
             }
         }
@@ -227,6 +405,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
 }
 
 pub async fn full_sync(client: &JellyfinClient, cfg: &Config, state: &Arc<AppState>) -> Result<()> {
+    if state.is_shutting_down() {
+        return Err(JellyError::Cancelled);
+    }
     state.clear_cancel();
     let _guard = state.begin_sync();
     let result = full_sync_inner(client, cfg, state).await;
@@ -262,12 +443,10 @@ async fn full_sync_inner(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MyVideos149");
-    let staging = cfg
-        .staging_dir
-        .join(format!("{target_stem}_jellykodi_staging.db"));
+    reclaim_abandoned_staging_files(&cfg.staging_dir, target_stem);
+    let staging = staging_db_path(&cfg.staging_dir, target_stem);
     // Declared before `conn` so the connection closes before the file is removed on exit.
-    let _staging_cleanup = StagingCleanup(&staging);
-    let _ = std::fs::remove_file(&staging);
+    let staging_cleanup = StagingCleanup::create(staging.clone())?;
     let conn = open_fresh_db(&staging)?;
     let cache = FkCache::init(&conn)?;
 
@@ -356,13 +535,35 @@ async fn full_sync_inner(
     let staging_swap = staging.clone();
     let target_swap = target.clone();
     let map_path = cfg.map_db_path.clone();
+    let swap_lock_path = target.with_extension("db.jellykodi.lock");
     let boundary_for_map = sync_boundary.clone();
     if !sibling_sources_complete {
         warn!("full sync left sibling_map_v unset; media source coverage was incomplete");
     }
+    let state_swap = Arc::clone(state);
+    if state.is_shutting_down() {
+        return Err(JellyError::Cancelled);
+    }
+    let swap_guard = BlockingSwapGuard::new(Arc::clone(state));
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
-            let live = swap_into_place(&staging_swap, &target_swap)?;
+            let _swap_guard = swap_guard;
+            let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
+            let _staging_cleanup = staging_cleanup;
+            let live = match swap_into_place(&staging_swap, &target_swap) {
+                Ok(true) => true,
+                Ok(false) => {
+                    // Record immediately inside the blocking writer so the flag is
+                    // set even if the async owner is cancelled during shutdown.
+                    state_swap.needs_restart.store(true, Ordering::SeqCst);
+                    false
+                }
+                Err(e) => {
+                    state_swap.needs_restart.store(true, Ordering::SeqCst);
+                    return Err(e);
+                }
+            };
+            drop(_staging_cleanup);
             let map_result = MapDb::rebuild_and_finalize(
                 &map_path,
                 total_seen,
@@ -1690,10 +1891,127 @@ mod tests {
         let staging = temp.path().join("MyVideos150_jellykodi_staging.db");
         std::fs::write(&staging, b"partial").unwrap();
         {
-            let _guard = StagingCleanup(&staging);
+            let _guard = StagingCleanup::create(staging.clone()).unwrap();
             assert!(staging.exists());
         }
         assert!(!staging.exists());
+        assert!(!staging_lock_path(&staging).exists());
+    }
+
+    #[test]
+    fn staging_cleanup_only_removes_its_own_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("MyVideos150_jellykodi_staging_1.db");
+        let second = temp.path().join("MyVideos150_jellykodi_staging_2.db");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        {
+            let _guard = StagingCleanup::create(first.clone()).unwrap();
+        }
+        assert!(!first.exists());
+        assert!(second.exists());
+    }
+
+    #[test]
+    fn reclaim_removes_abandoned_staging_and_preserves_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let abandoned = staging_db_path(temp.path(), "MyVideos150");
+        let abandoned_lock = staging_lock_path(&abandoned);
+        std::fs::write(&abandoned, b"partial").unwrap();
+        std::fs::write(&abandoned_lock, b"").unwrap();
+
+        let live = staging_db_path(temp.path(), "MyVideos150");
+        let live_guard = StagingCleanup::create(live.clone()).unwrap();
+        std::fs::write(&live, b"live").unwrap();
+
+        reclaim_abandoned_staging_files(temp.path(), "MyVideos150");
+
+        assert!(!abandoned.exists());
+        assert!(!abandoned_lock.exists());
+        assert!(live.exists());
+        assert!(staging_lock_path(&live).exists());
+
+        drop(live_guard);
+        assert!(!live.exists());
+        assert!(!staging_lock_path(&live).exists());
+    }
+
+    #[test]
+    fn staging_db_paths_are_unique_and_not_live_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = staging_db_path(temp.path(), "MyVideos150");
+        let second = staging_db_path(temp.path(), "MyVideos150");
+        assert_ne!(first, second);
+        let name = first.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("MyVideos150_jellykodi_staging_"));
+        assert!(!is_live_myvideos_filename(name));
+    }
+
+    #[test]
+    fn swap_lock_is_exclusive_until_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock_path = temp.path().join("jellykodi_swap.lock");
+        let first = acquire_swap_lock(&lock_path).unwrap();
+        let probe = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        assert!(probe.try_lock().is_err());
+        drop(probe);
+        drop(first);
+        let _second = acquire_swap_lock(&lock_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_sync_workers_exits_before_startup_work_when_shutting_down() {
+        let mock = crate::testutil::spawn_mock();
+        let (client, state) = crate::testutil::client_and_state(&mock);
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        state.request_shutdown();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            run_sync_workers(client, cfg, state),
+        )
+        .await
+        .expect("shutdown-requested worker must exit immediately");
+        assert!(
+            mock.paths().is_empty(),
+            "worker must not hit the server after shutdown: {:?}",
+            mock.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_sync_refuses_to_start_after_shutdown() {
+        let mock = crate::testutil::spawn_mock();
+        let (client, state) = crate::testutil::client_and_state(&mock);
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        state.request_shutdown();
+        let err = full_sync(&client, &cfg, &state).await.unwrap_err();
+        assert!(matches!(err, JellyError::Cancelled));
+        assert!(state.is_cancelled());
+        assert!(mock.paths().is_empty());
     }
 
     #[test]

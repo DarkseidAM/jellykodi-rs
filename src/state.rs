@@ -227,6 +227,12 @@ pub struct AppState {
     pub pending_resync: AtomicBool,
     /// Cooperative cancellation for an in-flight full sync.
     pub cancel_sync: AtomicBool,
+    /// Process shutdown signal so background workers exit cleanly on SIGTERM.
+    pub shutdown: AtomicBool,
+    pub shutdown_notify: Notify,
+    /// True while a blocking staging-to-live DB swap is in progress.
+    swap_in_flight: AtomicBool,
+    swap_done: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
     pub library_paths: RwLock<Option<LibraryPaths>>,
@@ -302,6 +308,10 @@ impl AppState {
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
+            swap_in_flight: AtomicBool::new(false),
+            swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
             in_flight_userdata: RwLock::new(HashMap::new()),
@@ -459,11 +469,44 @@ impl AppState {
     }
 
     pub fn clear_cancel(&self) {
-        self.cancel_sync.store(false, Ordering::SeqCst);
+        if !self.is_shutting_down() {
+            self.cancel_sync.store(false, Ordering::SeqCst);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancel_sync.load(Ordering::SeqCst)
+        self.cancel_sync.load(Ordering::SeqCst) || self.is_shutting_down()
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.cancel_sync.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn begin_db_swap(&self) {
+        self.swap_in_flight.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finish_db_swap(&self) {
+        self.swap_in_flight.store(false, Ordering::SeqCst);
+        self.swap_done.notify_waiters();
+    }
+
+    /// Wait for an in-flight blocking DB swap to finish. Keeps IPC alive during
+    /// shutdown so a replacement daemon is not started while the swap runs.
+    pub async fn wait_for_db_swap(&self) {
+        loop {
+            let notified = self.swap_done.notified();
+            if !self.swap_in_flight.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn set_sync_progress(&self, pass: &str, written: u64, total: u64) {
@@ -1422,6 +1465,45 @@ mod tests {
         assert!(state.is_cancelled());
         state.clear_cancel();
         assert!(!state.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancellation_survives_clear_cancel() {
+        let state = AppState::new();
+        state.request_shutdown();
+        assert!(state.is_shutting_down());
+        assert!(state.is_cancelled());
+        state.clear_cancel();
+        assert!(state.is_cancelled(), "shutdown must keep cancellation set");
+    }
+
+    #[test]
+    fn cancellation_observes_shutdown_when_clear_cancel_races() {
+        let state = AppState::new();
+        state.request_shutdown();
+        // Outcome when clear_cancel() read shutdown==false and then stored
+        // cancel_sync=false after request_shutdown() set both flags.
+        state.cancel_sync.store(false, Ordering::SeqCst);
+        assert!(state.is_shutting_down());
+        assert!(
+            state.is_cancelled(),
+            "cancellation must include the shutdown flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_db_swap_wakes_when_swap_finishes() {
+        let state = AppState::new();
+        state.begin_db_swap();
+        let waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_for_db_swap().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        state.finish_db_swap();
+        waiter.await.unwrap();
+        state.wait_for_db_swap().await;
     }
 
     #[tokio::test]

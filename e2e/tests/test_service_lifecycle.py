@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import sqlite3
 import subprocess
 import time
 import urllib.request
@@ -242,6 +244,85 @@ def test_daemon_adopted_then_restarted_when_it_dies(
         )
         assert len(_daemon_pids()) == 1, _daemon_pids()
     finally:
+        runner.stop()
+
+
+# --------------------------------------- Step 7b: slow swap replacement ordering
+
+
+def test_adopted_daemon_replacement_waits_for_slow_swap(
+    repo_root, kodi_home, recorder, fake_jellyfin, sidecar
+):
+    sidecar.wait_ready()
+    _poll(
+        lambda: (
+            lambda st: st
+            if st and not st.get("syncing") and st.get("last_full_sync")
+            else None
+        )(_status(sidecar.socket_path)),
+        timeout=60.0,
+        what="initial full sync completion",
+    )
+    old_pid = _poll(lambda: _status(sidecar.socket_path).get("pid"), what="initial daemon pid")
+
+    runner = _start_service(repo_root, kodi_home, recorder, fake_jellyfin)
+    db = kodi_home.database / "MyVideos150.db"
+    bak = db.with_name(db.name + ".jellykodi.bak")
+    lock = sqlite3.connect(str(db), isolation_level=None)
+    try:
+        _poll(
+            lambda: [m for _, m in recorder.logs if "adopting already-running daemon" in m],
+            what="adopt log line",
+        )
+        lock.execute("BEGIN IMMEDIATE")
+        try:
+            bak.unlink(missing_ok=True)
+            sidecar.send("RESYNC")
+            _poll(lambda: bak.exists(), timeout=30.0, what="swap start (recovery backup written)")
+
+            os.kill(old_pid, signal.SIGTERM)
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                assert _daemon_pids() == [old_pid], (
+                    "replacement daemon must wait for the old process to exit; "
+                    f"pids={_daemon_pids()}"
+                )
+                time.sleep(0.1)
+            assert _status(sidecar.socket_path).get("pid") == old_pid, (
+                "STATUS must stay responsive while the blocking swap finishes"
+            )
+        finally:
+            try:
+                lock.execute("ROLLBACK")
+            finally:
+                lock.close()
+
+        new_status = _poll(
+            lambda: (
+                lambda st: st if st.get("pid") not in (None, old_pid) else None
+            )(_status(sidecar.socket_path)),
+            timeout=60.0,
+            what="replacement daemon answering STATUS",
+        )
+
+        def _single_replacement():
+            if sidecar.is_running():
+                return False
+            return _daemon_pids() == [new_status["pid"]]
+
+        _poll(
+            _single_replacement,
+            timeout=30.0,
+            what="single replacement daemon",
+        )
+        con = sqlite3.connect(str(db))
+        try:
+            assert con.execute("SELECT COUNT(*) FROM movie").fetchone()[0] >= 1
+        finally:
+            con.close()
+        assert not any(kodi_home.temp.glob("*_jellykodi_staging*.db"))
+    finally:
+        lock.close()
         runner.stop()
 
 
