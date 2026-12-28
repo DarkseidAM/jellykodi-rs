@@ -171,9 +171,9 @@ async fn connect_and_serve(
                         "ws read idle timeout after ping".into(),
                     ));
                 }
-                write
-                    .send(Message::Ping(vec![].into()))
+                tokio::time::timeout(WS_CONNECT_TIMEOUT, write.send(Message::Ping(vec![].into())))
                     .await
+                    .map_err(|_| crate::error::JellyError::Other("ws ping send timeout".into()))?
                     .map_err(|e| crate::error::JellyError::Other(format!("ws ping: {e}")))?;
                 ping_sent = true;
                 continue;
