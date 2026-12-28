@@ -226,6 +226,7 @@ pub struct AppState {
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
     pub delta_notify: Notify,
+    delta_pending: AtomicBool,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
     /// Cooperative cancellation for an in-flight full sync.
@@ -310,6 +311,7 @@ impl AppState {
             active_playback: StdMutex::new(None),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
+            delta_pending: AtomicBool::new(false),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
@@ -513,6 +515,15 @@ impl AppState {
 
     pub fn take_pending_resync(&self) -> bool {
         self.pending_resync.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn mark_delta_pending(&self) {
+        self.delta_pending.store(true, Ordering::SeqCst);
+        self.delta_notify.notify_one();
+    }
+
+    pub fn take_delta_pending(&self) -> bool {
+        self.delta_pending.swap(false, Ordering::SeqCst)
     }
 
     pub fn request_cancel(&self) {

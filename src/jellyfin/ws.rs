@@ -187,7 +187,7 @@ async fn connect_and_serve(
             Message::Text(text) => {
                 saw_message = true;
                 if catchup_pending {
-                    state.delta_notify.notify_one();
+                    state.mark_delta_pending();
                     catchup_pending = false;
                 }
                 handle_text(&text, &mut write, state).await?;
@@ -195,7 +195,7 @@ async fn connect_and_serve(
             Message::Ping(p) => {
                 saw_message = true;
                 if catchup_pending {
-                    state.delta_notify.notify_one();
+                    state.mark_delta_pending();
                     catchup_pending = false;
                 }
                 tokio::time::timeout(WS_CONNECT_TIMEOUT, write.send(Message::Pong(p)))
@@ -207,7 +207,7 @@ async fn connect_and_serve(
             _ => {
                 saw_message = true;
                 if catchup_pending {
-                    state.delta_notify.notify_one();
+                    state.mark_delta_pending();
                     catchup_pending = false;
                 }
             }
@@ -247,11 +247,11 @@ where
         "LibraryChanged" => {
             info!("LibraryChanged — queue delta sync + full widget refresh");
             state.mark_library_changed();
-            state.delta_notify.notify_one();
+            state.mark_delta_pending();
         }
         "UserDataChanged" => {
             info!("UserDataChanged — refresh widgets + userdata delta");
-            state.delta_notify.notify_one();
+            state.mark_delta_pending();
         }
         other => {
             debug!("ws message ignored: {other}");

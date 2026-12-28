@@ -493,12 +493,7 @@ fn ensure_version_type(
     item_type: i64,
 ) -> Result<i64> {
     let label = source.version_label();
-    let id = version_type_id_for_label(&label);
-    tx.execute(
-        "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
-        params![id, label, item_type],
-    )?;
-    Ok(id)
+    ensure_custom_version_type(tx, &label, item_type)
 }
 
 fn ensure_custom_version_type(
@@ -506,12 +501,30 @@ fn ensure_custom_version_type(
     label: &str,
     item_type: i64,
 ) -> Result<i64> {
-    let id = version_type_id_for_label(label);
-    tx.execute(
-        "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
-        params![id, label, item_type],
-    )?;
-    Ok(id)
+    let mut id = version_type_id_for_label(label);
+    for _ in 0..65_536 {
+        match tx.query_row(
+            "SELECT name FROM videoversiontype WHERE id=?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(existing) if existing == label => return Ok(id),
+            Ok(_) => {
+                id = 100_000 + ((id - 100_000 + 1) % 800_000_000);
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                tx.execute(
+                    "INSERT INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
+                    params![id, label, item_type],
+                )?;
+                return Ok(id);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(crate::error::JellyError::Other(format!(
+        "exhausted videoversiontype probe slots for {label:?}"
+    )))
 }
 
 fn insert_movie(
@@ -2220,11 +2233,18 @@ pub struct LocalHit {
     pub plot: String,
 }
 
+fn open_map_db(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    Ok(conn)
+}
+
 pub fn hydrate_parents(cache: &mut FkCache, map_path: &Path) -> Result<()> {
     if !map_path.exists() {
         return Ok(());
     }
-    let conn = Connection::open(map_path)?;
+    let conn = open_map_db(map_path)?;
     let mut stmt = conn.prepare(
         "SELECT jellyfin_id, kind, kodi_id FROM map WHERE kind IN ('movie','tvshow','season')",
     )?;
@@ -2273,74 +2293,496 @@ pub fn insert_live_items(
     Ok(())
 }
 
+fn delete_file_rows(tx: &rusqlite::Transaction<'_>, file_id: i64) -> Result<()> {
+    tx.execute("DELETE FROM bookmark WHERE idFile=?1", params![file_id])?;
+    tx.execute("DELETE FROM streamdetails WHERE idFile=?1", params![file_id])?;
+    tx.execute("DELETE FROM videoversion WHERE idFile=?1", params![file_id])?;
+    tx.execute("DELETE FROM files WHERE idFile=?1", params![file_id])?;
+    Ok(())
+}
+
+fn collect_version_files(
+    tx: &rusqlite::Transaction<'_>,
+    media_id: i64,
+    media_type: &str,
+) -> Result<Vec<i64>> {
+    let mut stmt =
+        tx.prepare("SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type=?2")?;
+    let rows = stmt.query_map(params![media_id, media_type], |r| r.get::<_, i64>(0))?;
+    let out = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(out)
+}
+
+fn delete_episode_row(
+    tx: &rusqlite::Transaction<'_>,
+    ep_id: i64,
+    ep_file_id: i64,
+) -> Result<()> {
+    let mut file_ids = collect_version_files(tx, ep_id, "episode")?;
+    if ep_file_id > 0 && !file_ids.contains(&ep_file_id) {
+        file_ids.push(ep_file_id);
+    }
+    for fid in file_ids {
+        delete_file_rows(tx, fid)?;
+    }
+    tx.execute("DELETE FROM episode WHERE idEpisode=?1", params![ep_id])?;
+    Ok(())
+}
+
 pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Result<()> {
     let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
         return Ok(());
     };
     if videos.exists() {
-        let conn = Connection::open(videos)?;
+        let mut conn = Connection::open(videos)?;
         conn.busy_timeout(std::time::Duration::from_secs(8))?;
+        let tx = conn.transaction()?;
         match row.kind.as_str() {
             "movie" => {
-                let mut alt_files = Vec::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='movie'",
-                ) && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
-                {
-                    alt_files.extend(rows.filter_map(|r| r.ok()));
+                for fid in collect_version_files(&tx, row.kodi_id, "movie")? {
+                    delete_file_rows(&tx, fid)?;
                 }
-                for fid in alt_files {
-                    let _ = conn.execute("DELETE FROM files WHERE idFile=?1", params![fid]);
-                    let _ = conn.execute("DELETE FROM videoversion WHERE idFile=?1", params![fid]);
-                    let _ = conn.execute("DELETE FROM streamdetails WHERE idFile=?1", params![fid]);
-                    let _ = conn.execute("DELETE FROM bookmark WHERE idFile=?1", params![fid]);
-                }
-                conn.execute("DELETE FROM movie WHERE idMovie=?1", params![row.kodi_id])?;
+                tx.execute("DELETE FROM movie WHERE idMovie=?1", params![row.kodi_id])?;
             }
             "episode" => {
-                let mut alt_files = Vec::new();
-                if let Ok(mut stmt) = conn.prepare(
-                    "SELECT idFile FROM videoversion WHERE idMedia=?1 AND media_type='episode'",
-                ) && let Ok(rows) = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))
-                {
-                    alt_files.extend(rows.filter_map(|r| r.ok()));
+                for fid in collect_version_files(&tx, row.kodi_id, "episode")? {
+                    delete_file_rows(&tx, fid)?;
                 }
-                for fid in alt_files {
-                    conn.execute("DELETE FROM files WHERE idFile=?1", params![fid])?;
-                }
-                conn.execute(
-                    "DELETE FROM episode WHERE idEpisode=?1",
-                    params![row.kodi_id],
-                )?;
+                tx.execute("DELETE FROM episode WHERE idEpisode=?1", params![row.kodi_id])?;
             }
             "tvshow" => {
-                conn.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
+                let episodes: Vec<(i64, i64)> = {
+                    let mut stmt =
+                        tx.prepare("SELECT idEpisode, COALESCE(idFile, 0) FROM episode WHERE idShow=?1")?;
+                    let rows = stmt.query_map(params![row.kodi_id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (ep_id, ep_file_id) in episodes {
+                    delete_episode_row(&tx, ep_id, ep_file_id)?;
+                }
+                tx.execute("DELETE FROM seasons WHERE idShow=?1", params![row.kodi_id])?;
+                tx.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
             }
             "season" => {
-                conn.execute(
-                    "DELETE FROM seasons WHERE idSeason=?1",
-                    params![row.kodi_id],
-                )?;
+                let episodes: Vec<(i64, i64)> = {
+                    let mut stmt =
+                        tx.prepare("SELECT idEpisode, COALESCE(idFile, 0) FROM episode WHERE idSeason=?1")?;
+                    let rows = stmt.query_map(params![row.kodi_id], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for (ep_id, ep_file_id) in episodes {
+                    delete_episode_row(&tx, ep_id, ep_file_id)?;
+                }
+                tx.execute("DELETE FROM seasons WHERE idSeason=?1", params![row.kodi_id])?;
             }
             "set" => {
-                conn.execute("DELETE FROM sets WHERE idSet=?1", params![row.kodi_id])?;
+                tx.execute(
+                    "UPDATE movie SET idSet = NULL WHERE idSet=?1",
+                    params![row.kodi_id],
+                )?;
+                tx.execute("DELETE FROM sets WHERE idSet=?1", params![row.kodi_id])?;
             }
             _ => {}
         }
-        if row.file_id > 0 && file_belongs_to(&conn, row.file_id, jellyfin_id)? {
-            conn.execute("DELETE FROM files WHERE idFile=?1", params![row.file_id])?;
-            conn.execute(
-                "DELETE FROM videoversion WHERE idFile=?1",
-                params![row.file_id],
-            )?;
-            conn.execute(
-                "DELETE FROM streamdetails WHERE idFile=?1",
-                params![row.file_id],
-            )?;
-            conn.execute("DELETE FROM bookmark WHERE idFile=?1", params![row.file_id])?;
+        if row.file_id > 0 && file_belongs_to(&tx, row.file_id, jellyfin_id)? {
+            delete_file_rows(&tx, row.file_id)?;
         }
+        tx.commit()?;
     }
     MapDb::remove(map_path, jellyfin_id)?;
+    Ok(())
+}
+
+/// Update metadata, art, ratings, uniqueids, and link tables for an already-mapped item.
+/// Preserves `files.playCount`, `files.lastPlayed`, `files.dateAdded`, `bookmark`, and `movie.idSet`.
+pub fn update_mapped_item(
+    videos: &Path,
+    map_path: &Path,
+    client: &JellyfinClient,
+    item: &JellyfinItem,
+    cast_limit: usize,
+) -> Result<()> {
+    let Some(row) = MapDb::lookup(map_path, &item.id)? else {
+        return Ok(());
+    };
+    if !videos.exists() {
+        return Ok(());
+    }
+    let mut conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
+    let mut cache = FkCache::resume(&tx)?;
+    let providers_present = item
+        .provider_ids
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .is_some_and(|obj| !obj.is_empty());
+
+    match (row.kind.as_str(), item.item_type.as_str()) {
+        ("movie", "Movie") => {
+            let movie_id = row.kodi_id;
+            tx.execute(
+                "DELETE FROM rating WHERE media_id=?1 AND media_type='movie'",
+                params![movie_id],
+            )?;
+            let rating_id = insert_rating(&tx, &mut cache, movie_id, "movie", item)?;
+            let uniqueid_text = if providers_present {
+                insert_uniqueid(&tx, &mut cache, movie_id, "movie", item)?
+                    .map(|id| id.to_string())
+                    .unwrap_or_default()
+            } else {
+                tx.query_row(
+                    "SELECT COALESCE(c09, '') FROM movie WHERE idMovie=?1",
+                    params![movie_id],
+                    |r| r.get::<_, String>(0),
+                )?
+            };
+            let genres = join_list(item.genres.as_deref());
+            let studios = join_named(item.studios.as_deref());
+            let writers = people_named(item, "Writer");
+            let directors = people_named(item, "Director");
+            let countries = join_list(item.production_locations.as_deref());
+            let trailer = trailer_url(item);
+            let sort = item.sort_name.clone().unwrap_or_else(|| item.name.clone());
+            let short_plot: String = item
+                .overview
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(255)
+                .collect();
+            let duration = item.runtime_ticks.unwrap_or(0) / 10_000_000;
+            if cache.caps.has_movie_premiered {
+                tx.execute(
+                    "UPDATE movie SET c00=?1, c01=?2, c02=?3, c03=?4, c04=?5, c05=?6, c06=?7, c07=?8, c09=?9, c10=?10, c11=?11, c12=?12, c14=?13, c15=?14, c16=?15, c18=?16, c19=?17, c21=?18, premiered=?19 WHERE idMovie=?20",
+                    params![
+                        item.name,
+                        item.overview.as_deref().unwrap_or(""),
+                        short_plot,
+                        item.tagline(),
+                        item.vote_count.unwrap_or(0).to_string(),
+                        rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                        writers,
+                        item.year.unwrap_or(0).to_string(),
+                        uniqueid_text,
+                        sort,
+                        duration.to_string(),
+                        item.mpaa.as_deref().unwrap_or(""),
+                        genres,
+                        directors,
+                        item.display_original_title(),
+                        studios,
+                        trailer,
+                        countries,
+                        item.premiered.as_deref().unwrap_or(""),
+                        movie_id,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE movie SET c00=?1, c01=?2, c02=?3, c03=?4, c04=?5, c05=?6, c06=?7, c07=?8, c09=?9, c10=?10, c11=?11, c12=?12, c14=?13, c15=?14, c16=?15, c18=?16, c19=?17, c21=?18 WHERE idMovie=?19",
+                    params![
+                        item.name,
+                        item.overview.as_deref().unwrap_or(""),
+                        short_plot,
+                        item.tagline(),
+                        item.vote_count.unwrap_or(0).to_string(),
+                        rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                        writers,
+                        item.year.unwrap_or(0).to_string(),
+                        uniqueid_text,
+                        sort,
+                        duration.to_string(),
+                        item.mpaa.as_deref().unwrap_or(""),
+                        genres,
+                        directors,
+                        item.display_original_title(),
+                        studios,
+                        trailer,
+                        countries,
+                        movie_id,
+                    ],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM art WHERE media_id=?1 AND media_type='movie'",
+                params![movie_id],
+            )?;
+            insert_art(&tx, movie_id, "movie", client, item)?;
+            clear_links(&tx, movie_id, "movie")?;
+            insert_cast(&tx, &mut cache, item, movie_id, "movie", cast_limit)?;
+            link_crew(&tx, &mut cache, item, movie_id, "movie")?;
+            link_names(
+                &tx,
+                &mut cache,
+                item.genres.as_deref().unwrap_or(&[]),
+                "genre",
+                "genre_id",
+                "genre_link",
+                movie_id,
+                "movie",
+            )?;
+            link_named_rows(&tx, &mut cache, item.studios.as_deref(), movie_id, "movie")?;
+            link_names(
+                &tx,
+                &mut cache,
+                item.tags.as_deref().unwrap_or(&[]),
+                "tag",
+                "tag_id",
+                "tag_link",
+                movie_id,
+                "movie",
+            )?;
+            link_names(
+                &tx,
+                &mut cache,
+                item.production_locations.as_deref().unwrap_or(&[]),
+                "country",
+                "country_id",
+                "country_link",
+                movie_id,
+                "movie",
+            )?;
+        }
+        ("tvshow", "Series") => {
+            let show_id = row.kodi_id;
+            let genres = join_list(item.genres.as_deref());
+            let studios = join_named(item.studios.as_deref());
+            tx.execute(
+                "DELETE FROM rating WHERE media_id=?1 AND media_type='tvshow'",
+                params![show_id],
+            )?;
+            let rating_id = insert_rating(&tx, &mut cache, show_id, "tvshow", item)?;
+            let (guide, uniqueid_text) = if providers_present {
+                let pairs = provider_pairs(item);
+                let guide = episode_guide_json(&pairs);
+                let uniqueid_id =
+                    insert_uniqueid_pairs(&tx, &mut cache, show_id, "tvshow", &pairs)?;
+                if let Some(imdb) = pairs
+                    .iter()
+                    .find(|(k, _)| k == "imdb")
+                    .map(|(_, v)| v.clone())
+                {
+                    cache.show_imdb.insert(show_id, imdb.clone());
+                    backfill_episode_imdb(&tx, &mut cache, show_id, &imdb)?;
+                } else {
+                    cache.show_imdb.remove(&show_id);
+                }
+                (
+                    guide,
+                    uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+                )
+            } else {
+                tx.query_row(
+                    "SELECT COALESCE(NULLIF(c10, ''), '{}'), COALESCE(c12, '') FROM tvshow WHERE idShow=?1",
+                    params![show_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )?
+            };
+            let original = item.display_original_title();
+            let sort = item.sort_name.clone().unwrap_or_else(|| item.name.clone());
+            let trailer = trailer_url(item);
+            let tagline = item.tagline();
+            if cache.caps.has_tvshow_tagline {
+                tx.execute(
+                    "UPDATE tvshow SET c00=?1, c01=?2, c02=?3, c04=?4, c05=?5, c08=?6, c09=?7, c10=?8, c12=?9, c13=?10, c14=?11, c15=?12, c16=?13, tagLine=?14 WHERE idShow=?15",
+                    params![
+                        item.name,
+                        item.overview.as_deref().unwrap_or(""),
+                        item.status.as_deref().unwrap_or(""),
+                        rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                        item.premiered.as_deref().unwrap_or(""),
+                        genres,
+                        original,
+                        guide,
+                        uniqueid_text,
+                        item.mpaa.as_deref().unwrap_or(""),
+                        studios,
+                        sort,
+                        trailer,
+                        tagline,
+                        show_id,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tvshow SET c00=?1, c01=?2, c02=?3, c04=?4, c05=?5, c08=?6, c09=?7, c10=?8, c12=?9, c13=?10, c14=?11, c15=?12, c16=?13 WHERE idShow=?14",
+                    params![
+                        item.name,
+                        item.overview.as_deref().unwrap_or(""),
+                        item.status.as_deref().unwrap_or(""),
+                        rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                        item.premiered.as_deref().unwrap_or(""),
+                        genres,
+                        original,
+                        guide,
+                        uniqueid_text,
+                        item.mpaa.as_deref().unwrap_or(""),
+                        studios,
+                        sort,
+                        trailer,
+                        show_id,
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO tvshowlinkpath (idShow, idPath) VALUES (?1,?2)",
+                params![show_id, cache.tv_path_id],
+            )?;
+            tx.execute(
+                "DELETE FROM art WHERE media_id=?1 AND media_type='tvshow'",
+                params![show_id],
+            )?;
+            insert_art(&tx, show_id, "tvshow", client, item)?;
+            clear_links(&tx, show_id, "tvshow")?;
+            link_show_meta(&tx, &mut cache, item, show_id, cast_limit)?;
+        }
+        ("season", "Season") => {
+            let season_id = row.kodi_id;
+            let num = item.index_number.or(item.parent_index).unwrap_or(0);
+            if cache.caps.has_seasons_plot {
+                tx.execute(
+                    "UPDATE seasons SET season=?1, name=?2, plot=?3 WHERE idSeason=?4",
+                    params![
+                        num,
+                        item.name,
+                        item.overview.as_deref().unwrap_or(""),
+                        season_id,
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE seasons SET season=?1, name=?2 WHERE idSeason=?3",
+                    params![num, item.name, season_id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM art WHERE media_id=?1 AND media_type='season'",
+                params![season_id],
+            )?;
+            insert_art(&tx, season_id, "season", client, item)?;
+        }
+        ("episode", "Episode") => {
+            let ep_id = row.kodi_id;
+            let show_id: i64 = tx
+                .query_row(
+                    "SELECT idShow FROM episode WHERE idEpisode=?1",
+                    params![ep_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            tx.execute(
+                "DELETE FROM rating WHERE media_id=?1 AND media_type='episode'",
+                params![ep_id],
+            )?;
+            let rating_id = insert_rating(&tx, &mut cache, ep_id, "episode", item)?;
+            let uniqueid_text = if providers_present || cache.show_imdb.contains_key(&show_id) {
+                let ep_pairs = episode_provider_pairs(&cache, show_id, item);
+                insert_uniqueid_pairs(&tx, &mut cache, ep_id, "episode", &ep_pairs)?
+                    .map(|id| id.to_string())
+                    .unwrap_or_default()
+            } else {
+                tx.query_row(
+                    "SELECT COALESCE(c20, '') FROM episode WHERE idEpisode=?1",
+                    params![ep_id],
+                    |r| r.get::<_, String>(0),
+                )?
+            };
+            let duration = item.runtime_ticks.unwrap_or(0) / 10_000_000;
+            let duration_str = if duration > 0 {
+                duration.to_string()
+            } else {
+                String::new()
+            };
+            tx.execute(
+                "UPDATE episode SET c00=?1, c01=?2, c03=?3, c04=?4, c05=?5, c09=?6, c10=?7, c12=?8, c13=?9, c20=?10 WHERE idEpisode=?11",
+                params![
+                    item.name,
+                    item.overview.as_deref().unwrap_or(""),
+                    rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                    people_named(item, "Writer"),
+                    item.premiered.as_deref().unwrap_or(""),
+                    duration_str,
+                    people_named(item, "Director"),
+                    item.parent_index.unwrap_or(0).to_string(),
+                    item.index_number.unwrap_or(0).to_string(),
+                    uniqueid_text,
+                    ep_id,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM art WHERE media_id=?1 AND media_type='episode'",
+                params![ep_id],
+            )?;
+            insert_art(&tx, ep_id, "episode", client, item)?;
+            clear_links(&tx, ep_id, "episode")?;
+            if cast_limit > 0 {
+                insert_cast(&tx, &mut cache, item, ep_id, "episode", cast_limit)?;
+            }
+            link_crew(&tx, &mut cache, item, ep_id, "episode")?;
+        }
+        ("set", "BoxSet") => {
+            let set_id = row.kodi_id;
+            tx.execute(
+                "UPDATE sets SET strSet=?1, strOverview=?2 WHERE idSet=?3",
+                params![item.name, item.overview.as_deref().unwrap_or(""), set_id],
+            )?;
+            tx.execute(
+                "DELETE FROM art WHERE media_id=?1 AND media_type='set'",
+                params![set_id],
+            )?;
+            insert_art(&tx, set_id, "set", client, item)?;
+        }
+        _ => {}
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Replace all `movie.idSet` links pointing at `boxset_id` with `movie_ids` in one transaction.
+pub fn replace_boxset_membership(
+    videos: &Path,
+    map_path: &Path,
+    boxset_id: &str,
+    movie_ids: &[String],
+) -> Result<()> {
+    let Some(set_row) = MapDb::lookup(map_path, boxset_id)? else {
+        return Ok(());
+    };
+    if set_row.kind != "set" || !videos.exists() {
+        return Ok(());
+    }
+    let map_conn = open_map_db(map_path)?;
+    let mut kodi_movie_ids = Vec::new();
+    for mid in movie_ids {
+        if let Ok((kind, kodi_id)) = map_conn.query_row(
+            "SELECT kind, kodi_id FROM map WHERE jellyfin_id=?1",
+            params![mid],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ) && kind == "movie"
+        {
+            kodi_movie_ids.push(kodi_id);
+        }
+    }
+    drop(map_conn);
+    let mut conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE movie SET idSet = NULL WHERE idSet = ?1",
+        params![set_row.kodi_id],
+    )?;
+    if !kodi_movie_ids.is_empty() {
+        let mut stmt = tx.prepare("UPDATE movie SET idSet = ?1 WHERE idMovie = ?2")?;
+        for movie_id in kodi_movie_ids {
+            stmt.execute(params![set_row.kodi_id, movie_id])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2661,7 +3103,8 @@ pub fn search_local(
         return Ok(Vec::new());
     }
     let like = format!("%{}%", escape_like(term.trim()));
-    let conn = Connection::open(videos)?;
+    let conn = Connection::open_with_flags(videos, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.execute(
         "ATTACH DATABASE ?1 AS jkmap",
         params![map_path.to_string_lossy()],
@@ -2702,7 +3145,8 @@ pub fn search_local(
 }
 
 fn map_has_kodi_id(path: &Path) -> Result<bool> {
-    let conn = Connection::open(path)?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let mut stmt = conn.prepare("PRAGMA table_info(map)")?;
     let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
     for col in cols {
@@ -2726,9 +3170,8 @@ impl MapDb {
         if !path.exists() {
             return Ok(0);
         }
-        let conn = Connection::open(path)?;
-        // Full sync currently stores the item count in meta — the per-id `map` table is
-        // filled by later delta work. Without reading meta, every restart re-runs full sync.
+        let conn = open_map_db(path)?;
+        // Prefer `last_count` meta written by full sync; fall back to counting rows in `map`.
         if let Ok(v) = conn.query_row("SELECT v FROM meta WHERE k = 'last_count'", [], |r| {
             r.get::<_, String>(0)
         }) && let Ok(n) = v.parse::<u64>()
@@ -2750,7 +3193,7 @@ impl MapDb {
         if !path.try_exists()? {
             return Ok(0);
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         match conn.query_row("SELECT COUNT(*) FROM map", [], |r| r.get::<_, i64>(0)) {
             Ok(n) => Ok(n.max(0) as u64),
             // A DB without a map table is an empty population, not an error.
@@ -2784,7 +3227,7 @@ impl MapDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_map_db(path)?;
         let tx = conn.transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -2845,7 +3288,7 @@ impl MapDb {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         let mut stmt = match conn.prepare("SELECT v FROM meta WHERE k=?1") {
             Ok(s) => s,
             Err(_) => return Ok(None),
@@ -2861,7 +3304,7 @@ impl MapDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         conn.execute(
             "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
             [],
@@ -2877,7 +3320,7 @@ impl MapDb {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         let mut stmt =
             conn.prepare("SELECT kind, kodi_id, file_id FROM map WHERE jellyfin_id=?1")?;
         let mut rows = stmt.query(params![jellyfin_id])?;
@@ -2895,7 +3338,7 @@ impl MapDb {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         let mut stmt = match conn.prepare("SELECT primary_id FROM sibling_map WHERE sibling_id=?1")
         {
             Ok(s) => s,
@@ -2912,7 +3355,7 @@ impl MapDb {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         let mut stmt = match conn.prepare("SELECT sibling_id FROM sibling_map WHERE primary_id=?1")
         {
             Ok(stmt) => stmt,
@@ -2932,7 +3375,7 @@ impl MapDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_map_db(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sibling_map (
                sibling_id TEXT PRIMARY KEY,
@@ -2974,7 +3417,7 @@ impl MapDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_map_db(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sibling_map (
                sibling_id TEXT PRIMARY KEY,
@@ -3001,7 +3444,7 @@ impl MapDb {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_map_db(path)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS map (
                jellyfin_id TEXT PRIMARY KEY,
@@ -3027,7 +3470,7 @@ impl MapDb {
         if !path.exists() || file_ids.is_empty() {
             return Ok(());
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         for file_id in file_ids {
             conn.execute(
                 "UPDATE map SET file_id=0 WHERE file_id=?1 AND kind='movieversion'",
@@ -3041,7 +3484,7 @@ impl MapDb {
         if !path.exists() {
             return Ok(());
         }
-        let conn = Connection::open(path)?;
+        let conn = open_map_db(path)?;
         conn.execute("DELETE FROM map WHERE jellyfin_id=?1", params![jellyfin_id])?;
         let _ = conn.execute(
             "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
@@ -4959,5 +5402,275 @@ mod tests {
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(title, "Original");
+    }
+
+    #[test]
+    fn delete_mapped_tvshow_cascades_episodes_and_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("jellykodi_map.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        let series = JellyfinItem {
+            id: "show-1".into(),
+            name: "Cascade Show".into(),
+            item_type: "Series".into(),
+            ..Default::default()
+        };
+        let season = JellyfinItem {
+            id: "season-1".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-1".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let episode = JellyfinItem {
+            id: "ep-1".into(),
+            name: "Pilot".into(),
+            item_type: "Episode".into(),
+            series_id: Some("show-1".into()),
+            season_id: Some("season-1".into()),
+            parent_index: Some(1),
+            index_number: Some(1),
+            runtime_ticks: Some(3600 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(600 * 10_000_000),
+                last_played: None,
+            }),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                index: 0,
+                language: Some("eng".into()),
+                codec: Some("h264".into()),
+                is_external: false,
+                is_text_subtitle: false,
+                supports_external_stream: false,
+                delivery_url: None,
+                is_default: true,
+                is_forced: false,
+                width: Some(1920),
+                height: Some(1080),
+                channels: None,
+                aspect_ratio: Some("16:9".into()),
+                profile: None,
+                video_range_type: Some("SDR".into()),
+                dv_profile: None,
+            }]),
+            ..Default::default()
+        };
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series, season, episode],
+            0,
+        )
+        .unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        MapDb::rebuild_from_pass(&map_path, 3, &cache.take_map(), "2026-12-01T00:00:00Z").unwrap();
+
+        delete_mapped(&db_path, &map_path, "show-1").unwrap();
+
+        let check = Connection::open(&db_path).unwrap();
+        for table in [
+            "tvshow",
+            "seasons",
+            "episode",
+            "files",
+            "streamdetails",
+            "bookmark",
+        ] {
+            let count: i64 = check
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "expected 0 rows in {table} after deleting tvshow");
+        }
+    }
+
+    #[test]
+    fn delete_mapped_set_clears_movie_idset() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("jellykodi_map.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        let movie = JellyfinItem {
+            id: "m-set".into(),
+            name: "Set Movie".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        let boxset = JellyfinItem {
+            id: "set-del".into(),
+            name: "Delete Me Set".into(),
+            item_type: "BoxSet".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[movie, boxset], 0).unwrap();
+        let movie_id = cache.movie_id("m-set").unwrap();
+        let (_, set_id) = cache.boxset_pairs()[0];
+        set_movie_collections(&mut conn, &[(movie_id, set_id)]).unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        MapDb::rebuild_from_pass(&map_path, 2, &cache.take_map(), "2026-12-01T00:00:00Z").unwrap();
+
+        delete_mapped(&db_path, &map_path, "set-del").unwrap();
+
+        let check = Connection::open(&db_path).unwrap();
+        let id_set: Option<i64> = check
+            .query_row("SELECT idSet FROM movie WHERE idMovie=?1", params![movie_id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(id_set, None, "expected movie.idSet to be NULL after deleting set");
+        let set_count: i64 = check
+            .query_row("SELECT COUNT(*) FROM sets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(set_count, 0);
+    }
+
+    #[test]
+    fn ensure_custom_version_type_resolves_hash_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let _cache = FkCache::init(&conn).unwrap();
+
+        let label = "Director's Cut 4K";
+        let colliding_id = version_type_id_for_label(label);
+        conn.execute(
+            "INSERT INTO videoversiontype (id, name, owner, itemType) VALUES (?1, 'Other Label', 0, 1)",
+            params![colliding_id],
+        )
+        .unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let assigned_id = ensure_custom_version_type(&tx, label, 1).unwrap();
+        tx.commit().unwrap();
+
+        assert_ne!(
+            assigned_id, colliding_id,
+            "collision must linear-probe to a free id"
+        );
+        let stored_name: String = conn
+            .query_row(
+                "SELECT name FROM videoversiontype WHERE id=?1",
+                params![assigned_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_name, label);
+        let original_name: String = conn
+            .query_row(
+                "SELECT name FROM videoversiontype WHERE id=?1",
+                params![colliding_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(original_name, "Other Label");
+    }
+
+    #[test]
+    fn update_mapped_item_refreshes_metadata_without_losing_playstate() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("jellykodi_map.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        let initial = JellyfinItem {
+            id: "m-upd".into(),
+            name: "Original Title".into(),
+            item_type: "Movie".into(),
+            overview: Some("Original plot".into()),
+            taglines: Some(vec!["Original tagline".into()]),
+            genres: Some(vec!["Action".into()]),
+            runtime_ticks: Some(5400 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: true,
+                play_count: Some(1),
+                position_ticks: Some(900 * 10_000_000),
+                last_played: Some("2026-12-01T12:00:00Z".into()),
+            }),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[initial], 0).unwrap();
+        let movie_id = cache.movie_id("m-upd").unwrap();
+        conn.execute(
+            "UPDATE movie SET idSet=7 WHERE idMovie=?1",
+            params![movie_id],
+        )
+        .unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        MapDb::rebuild_from_pass(&map_path, 1, &cache.take_map(), "2026-12-01T00:00:00Z").unwrap();
+
+        let updated = JellyfinItem {
+            id: "m-upd".into(),
+            name: "Updated Title".into(),
+            item_type: "Movie".into(),
+            overview: Some("Updated plot".into()),
+            taglines: Some(vec!["Updated tagline".into()]),
+            genres: Some(vec!["Sci-Fi".into()]),
+            runtime_ticks: Some(5400 * 10_000_000),
+            ..Default::default()
+        };
+        update_mapped_item(&db_path, &map_path, &client, &updated, 5).unwrap();
+
+        let check = Connection::open(&db_path).unwrap();
+        let (title, plot, tagline, genres, id_set, id_file): (
+            String,
+            String,
+            String,
+            String,
+            Option<i64>,
+            i64,
+        ) = check
+            .query_row(
+                "SELECT c00, c01, c03, c14, idSet, idFile FROM movie WHERE idMovie=?1",
+                params![movie_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(title, "Updated Title");
+        assert_eq!(plot, "Updated plot");
+        assert_eq!(tagline, "Updated tagline");
+        assert_eq!(genres, "Sci-Fi");
+        assert_eq!(id_set, Some(7));
+
+        let play_count: Option<i64> = check
+            .query_row(
+                "SELECT playCount FROM files WHERE idFile=?1",
+                params![id_file],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(play_count, Some(1));
+        let bm_secs: f64 = check
+            .query_row(
+                "SELECT timeInSeconds FROM bookmark WHERE idFile=?1 AND type=1",
+                params![id_file],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bm_secs, 900.0);
     }
 }
