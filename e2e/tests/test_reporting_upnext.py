@@ -460,9 +460,14 @@ def test_upnext_play_action_hex_base64_and_sender_filter(service_runner, recorde
     ]
 
 
-def test_transcode_play_method_and_active_encodings_cleanup(service_runner, recorder, fake_jellyfin):
+def test_transcode_play_method_and_active_encodings_cleanup(
+    service_runner, recorder, fake_jellyfin, ipc
+):
     runner = service_runner
-    _set_session(recorder)
+    play = ipc(f"PLAY {ITEM}")
+    session_id = play["play_session_id"]
+    assert session_id
+    _set_session(recorder, session=session_id)
     recorder.window_props["jellykodi.play_method"] = "Transcode"
     recorder.player_values.update({
         "isPlayingVideo": True,
@@ -497,6 +502,6 @@ def test_transcode_play_method_and_active_encodings_cleanup(service_runner, reco
         return None
 
     delete_req = _poll(find_delete, what="DELETE /Videos/ActiveEncodings on transcode stop")
-    assert delete_req["query"].get("playSessionId") == SESSION
+    assert delete_req["query"].get("playSessionId") == session_id
     assert delete_req["query"].get("deviceId")
     assert "jellykodi.play_method" not in recorder.window_props
