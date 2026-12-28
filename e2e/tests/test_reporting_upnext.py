@@ -458,3 +458,45 @@ def test_upnext_play_action_hex_base64_and_sender_filter(service_runner, recorde
         f"PlayMedia({HEX_PLAY_URL})",
         f"PlayMedia({B64_PLAY_URL})",
     ]
+
+
+def test_transcode_play_method_and_active_encodings_cleanup(service_runner, recorder, fake_jellyfin):
+    runner = service_runner
+    _set_session(recorder)
+    recorder.window_props["jellykodi.play_method"] = "Transcode"
+    recorder.player_values.update({
+        "isPlayingVideo": True,
+        "getPlayingFile": "",
+        "getTotalTime": DURATION,
+        "getTime": 0.0,
+    })
+
+    runner.player.onAVStarted()
+    started = _wait_report(fake_jellyfin, "/Sessions/Playing", ITEM)
+    assert started["PlayMethod"] == "Transcode"
+
+    recorder.player_values["getTime"] = 25.0
+    runner.player.onPlayBackPaused()
+    paused = _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Progress", ITEM,
+        EventName="Pause", PositionTicks=25 * TICKS,
+    )
+    assert paused["PlayMethod"] == "Transcode"
+
+    recorder.player_values["getTime"] = 40.0
+    runner.player.onPlayBackStopped()
+    stopped = _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Stopped", ITEM, PositionTicks=40 * TICKS,
+    )
+    assert stopped["PlayMethod"] == "Transcode"
+
+    def find_delete():
+        for req in fake_jellyfin.requests:
+            if req["method"] == "DELETE" and req["path"] == "/Videos/ActiveEncodings":
+                return req
+        return None
+
+    delete_req = _poll(find_delete, what="DELETE /Videos/ActiveEncodings on transcode stop")
+    assert delete_req["query"].get("playSessionId") == SESSION
+    assert delete_req["query"].get("deviceId")
+    assert "jellykodi.play_method" not in recorder.window_props

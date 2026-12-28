@@ -101,7 +101,7 @@ pub async fn resolve_play(
 ) -> Result<PlayResolve> {
     let started = std::time::Instant::now();
     let (info_res, item_res, intro_res) = tokio::join!(
-        client.playback_info(item_id),
+        client.playback_info(item_id, source_id),
         client.get_item(item_id),
         client.media_intro(item_id),
     );

@@ -312,6 +312,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
+        self.play_method = "DirectPlay"
         self.intro_skipped = False
 
     def _capture_ids(self) -> None:
@@ -320,6 +321,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             self.item_id = win.getProperty("jellykodi.item_id")
             self.media_source_id = win.getProperty("jellykodi.media_source_id")
             self.play_session_id = win.getProperty("jellykodi.play_session_id")
+            self.play_method = win.getProperty("jellykodi.play_method") or "DirectPlay"
             self.duration = float(win.getProperty("jellykodi.duration") or 0.0)
         except Exception:
             pass
@@ -335,7 +337,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             except Exception:
                 pass
         xbmc.log(
-            f"[jellykodi] captured ids: item_id={self.item_id} session={self.play_session_id} dur={self.duration}",
+            f"[jellykodi] captured ids: item_id={self.item_id} session={self.play_session_id} method={self.play_method} dur={self.duration}",
             xbmc.LOGINFO,
         )
 
@@ -373,6 +375,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                         "item_id": self.item_id,
                         "media_source_id": self.media_source_id,
                         "play_session_id": self.play_session_id,
+                        "play_method": self.play_method,
                         "pos": self.current_pos,
                         "duration": self.duration,
                     }
@@ -440,6 +443,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
                 }
@@ -460,6 +464,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
                 }
@@ -480,6 +485,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
                 }
@@ -490,12 +496,17 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         if self.item_id:
+            try:
+                self.current_pos = self.getTime()
+            except RuntimeError:
+                pass
             notify_daemon(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
                 }
@@ -550,6 +561,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": report_pos,
                     "duration": self.duration,
                 }
@@ -591,12 +603,17 @@ class UnifiedJellyPlayer(xbmc.Player):
         if not self.item_id:
             self._capture_ids()
         if self.item_id:
+            try:
+                self.current_pos = self.getTime()
+            except RuntimeError:
+                pass
             notify_daemon(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
                     "media_source_id": self.media_source_id,
                     "play_session_id": self.play_session_id,
+                    "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
                 }
@@ -614,6 +631,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.item_id = ""
         self.media_source_id = ""
         self.play_session_id = ""
+        self.play_method = "DirectPlay"
         self.duration = 0.0
         try:
             win = xbmcgui.Window(10000)
@@ -625,9 +643,9 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.item_id")
             win.clearProperty("jellykodi.media_source_id")
             win.clearProperty("jellykodi.play_session_id")
+            win.clearProperty("jellykodi.play_method")
             win.clearProperty("jellykodi.duration")
             win.clearProperty("jellykodi.start_offset")
-            win.clearProperty("jellykodi.stream_url")
             win.clearProperty("jellykodi.intro_start")
             win.clearProperty("jellykodi.intro_end")
             win.clearProperty("jellykodi.series_id")
@@ -808,6 +826,7 @@ def run_service() -> None:
                                 "item_id": player.item_id,
                                 "media_source_id": player.media_source_id,
                                 "play_session_id": player.play_session_id,
+                                "play_method": player.play_method,
                                 "pos": player.current_pos,
                                 "duration": player.duration,
                             }
