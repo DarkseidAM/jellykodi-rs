@@ -329,6 +329,8 @@ def _apply_source(play: dict, selected: dict) -> None:
         play["subtitles"] = selected["subtitles"]
     if "streams" in selected:
         play["streams"] = selected["streams"]
+    if selected.get("play_method"):
+        play["play_method"] = selected["play_method"]
 
 
 def _episode_art(obj: dict) -> dict:

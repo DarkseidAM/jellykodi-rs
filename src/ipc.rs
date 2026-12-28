@@ -268,7 +268,9 @@ pub async fn handle_event(
                             false
                         }
                     };
-                    if pm == "Transcode" && !psid.is_empty()
+                    if pm == "Transcode"
+                        && !psid.is_empty()
+                        && s.take_transcode_session(&psid)
                         && let Err(e) = c.stop_transcode(&psid).await
                     {
                         warn!("stop_transcode failed for {iid} psid={psid}: {e}");

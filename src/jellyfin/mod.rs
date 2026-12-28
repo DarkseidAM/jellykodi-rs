@@ -140,6 +140,14 @@ fn is_retryable_error(err: &JellyError) -> bool {
     }
 }
 
+fn is_retryable_no_timeout(err: &JellyError) -> bool {
+    match err {
+        JellyError::Http(e) => !e.is_timeout() && (e.is_connect() || e.is_request()),
+        JellyError::Api(msg) => matches!(api_status_code(msg), Some(502..=504)),
+        _ => false,
+    }
+}
+
 fn is_not_found_or_method_error(err: &JellyError) -> bool {
     match err {
         JellyError::Api(msg) => matches!(api_status_code(msg), Some(404 | 405)),
@@ -867,16 +875,37 @@ impl JellyfinClient {
             body["MediaSourceId"] = serde_json::json!(msid);
         }
         let path = format!("/Items/{}/PlaybackInfo", urlencoding(item_id));
-        match self.post_json(&path, &body, Some(self.playback_timeout)).await {
+        let resp = self.post_playback_info(item_id, &path, &body).await?;
+        if resp.media_sources.is_empty() && media_source_id.is_some_and(|s| !s.is_empty()) {
+            warn!(
+                item_id,
+                media_source_id = media_source_id.unwrap_or(""),
+                "PlaybackInfo returned no MediaSources for requested source; retrying without MediaSourceId"
+            );
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("MediaSourceId");
+            }
+            return self.post_playback_info(item_id, &path, &body).await;
+        }
+        Ok(resp)
+    }
+
+    async fn post_playback_info(
+        &self,
+        item_id: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<PlaybackInfoResponse> {
+        match self.post_json(path, body, Some(self.playback_timeout)).await {
             Ok(v) => Ok(v),
-            Err(e) if is_retryable_error(&e) => {
+            Err(e) if is_retryable_no_timeout(&e) => {
                 warn!(
                     item_id,
                     error = %e,
                     "transient PlaybackInfo error; retrying once"
                 );
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                self.post_json(&path, &body, Some(self.playback_timeout)).await
+                self.post_json(path, body, Some(self.playback_timeout)).await
             }
             Err(e) => Err(e),
         }
@@ -912,7 +941,7 @@ impl JellyfinClient {
         if !play_session_id.is_empty() {
             body["PlaySessionId"] = serde_json::json!(play_session_id);
         }
-        self.post_empty_retry("/Sessions/Playing", &body).await
+        self.post_empty("/Sessions/Playing", &body).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -949,8 +978,7 @@ impl JellyfinClient {
         if runtime_ticks > 0 {
             body["RunTimeTicks"] = serde_json::json!(runtime_ticks);
         }
-        self.post_empty_retry("/Sessions/Playing/Progress", &body)
-            .await
+        self.post_empty("/Sessions/Playing/Progress", &body).await
     }
 
     pub async fn reporting_stopped(

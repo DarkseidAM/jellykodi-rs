@@ -36,6 +36,8 @@ pub struct SourceOption {
     pub streams: PlaybackStreams,
     pub tier: i32,
     pub hdr: String,
+    #[serde(default)]
+    pub play_method: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -178,7 +180,7 @@ pub async fn resolve_play(
         .media_sources
         .iter()
         .filter_map(|s| {
-            let (url, _) = stream_url_for(client, item_id, s).ok()?;
+            let (url, method) = stream_url_for(client, item_id, s).ok()?;
             let subs = external_subs(client, item_id, s);
             let strms = extract_playback_streams(s.media_streams.as_deref().unwrap_or(&[]));
             let name = s.version_label();
@@ -190,9 +192,17 @@ pub async fn resolve_play(
                 streams: strms,
                 tier: s.resolution_tier(),
                 hdr: s.hdr_label(),
+                play_method: method,
             })
         })
         .collect();
+
+    if let Some(s) = state
+        && !play_session_id.is_empty()
+        && available_sources.iter().any(|opt| opt.play_method == "Transcode")
+    {
+        s.record_transcode_session(&play_session_id);
+    }
 
     available_sources.sort_by_key(|s| {
         let rank = info

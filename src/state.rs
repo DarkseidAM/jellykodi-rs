@@ -222,6 +222,9 @@ pub struct AppState {
     /// Item and playback session from the latest `started` event. A stop from a
     /// superseded session must not take over the widget cache.
     active_playback: StdMutex<Option<(String, String)>>,
+    /// PlaySessionIds issued by `resolve_play` with a Transcode source.
+    /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
+    transcode_sessions: StdMutex<std::collections::HashSet<String>>,
     pub delta_notify: Notify,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
@@ -305,6 +308,7 @@ impl AppState {
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
+            transcode_sessions: StdMutex::new(std::collections::HashSet::new()),
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
@@ -341,6 +345,31 @@ impl AppState {
             tuning,
             started_at: Instant::now(),
         })
+    }
+
+    pub fn record_transcode_session(&self, play_session_id: &str) {
+        if play_session_id.is_empty() {
+            return;
+        }
+        let mut set = self
+            .transcode_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() >= 128 {
+            set.clear();
+        }
+        set.insert(play_session_id.to_string());
+    }
+
+    pub fn take_transcode_session(&self, play_session_id: &str) -> bool {
+        if play_session_id.is_empty() {
+            return false;
+        }
+        let mut set = self
+            .transcode_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(play_session_id)
     }
 
     pub async fn set_last_error(&self, msg: String) -> u64 {
