@@ -1568,31 +1568,29 @@ async fn apply_kodisync(
             .map(|(it, _)| it.id.clone())
             .collect();
         let items_u: Vec<JellyfinItem> = to_update.into_iter().map(|(it, _)| it).collect();
-        let res = tokio::task::spawn_blocking(move || -> Result<(Vec<(String, JellyError)>, Vec<(String, JellyError)>)> {
-            let update_errs =
-                schema::update_mapped_items(&videos_u, &map_u, &client_u, &items_u, cast_limit)?;
-            let mut version_errs = Vec::new();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut msgs = Vec::new();
+            for (id, e) in
+                schema::update_mapped_items(&videos_u, &map_u, &client_u, &items_u, cast_limit)?
+            {
+                msgs.push(format!("delta update {id} failed: {e}"));
+            }
             for item_u in &items_u {
                 if version_ids.contains(&item_u.id)
                     && let Err(e) = refresh_item_versions(&videos_u, &map_u, item_u)
                 {
-                    version_errs.push((item_u.id.clone(), e));
+                    msgs.push(format!("delta refresh_item_versions {} failed: {e}", item_u.id));
                 }
             }
-            Ok((update_errs, version_errs))
+            Ok(msgs)
         })
         .await
         .map_err(|e| JellyError::Other(format!("update join: {e}")))
         .and_then(|r| r);
         match res {
-            Ok((update_errs, version_errs)) => {
-                for (id, e) in update_errs {
-                    record_err(JellyError::Other(format!("delta update {id} failed: {e}")));
-                }
-                for (id, e) in version_errs {
-                    record_err(JellyError::Other(format!(
-                        "delta refresh_item_versions {id} failed: {e}"
-                    )));
+            Ok(msgs) => {
+                for msg in msgs {
+                    record_err(JellyError::Other(msg));
                 }
             }
             Err(e) => record_err(JellyError::Other(format!("delta update batch failed: {e}"))),

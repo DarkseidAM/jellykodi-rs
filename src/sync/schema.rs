@@ -2748,7 +2748,7 @@ fn update_mapped_item_with_cache(
             )?;
             let rating_id = insert_rating(tx, cache, ep_id, "episode", item)?;
             let uniqueid_text = if providers_present || cache.show_imdb.contains_key(&show_id) {
-                let ep_pairs = episode_provider_pairs(&cache, show_id, item);
+                let ep_pairs = episode_provider_pairs(cache, show_id, item);
                 insert_uniqueid_pairs(tx, cache, ep_id, "episode", &ep_pairs)?
                     .map(|id| id.to_string())
                     .unwrap_or_default()
