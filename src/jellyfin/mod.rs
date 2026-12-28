@@ -530,14 +530,24 @@ impl JellyfinClient {
     /// Paginated library items (Movie/Series/Season/Episode/BoxSet).
     /// Only page 0 requests `TotalRecordCount` (avoids a full-table COUNT on every page).
     pub async fn get_item(&self, item_id: &str) -> Result<JellyfinItem> {
+        let q = self.item_query(item_id);
+        self.get_json_retry(&q).await
+    }
+
+    /// Single-attempt item fetch for latency-bounded optional lookups (PLAY metadata).
+    pub async fn get_item_once(&self, item_id: &str) -> Result<JellyfinItem> {
+        let q = self.item_query(item_id);
+        self.get_json(&q).await
+    }
+
+    fn item_query(&self, item_id: &str) -> String {
         let fields = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,VoteCount";
-        let q = format!(
+        format!(
             "/Users/{}/Items/{}?Fields={}",
             self.user_id,
             urlencoding(item_id),
             urlencoding(fields)
-        );
-        self.get_json_retry(&q).await
+        )
     }
 
     pub async fn media_intro(&self, item_id: &str) -> Result<(i64, i64)> {
@@ -1542,5 +1552,33 @@ mod tests {
             status: 401,
             body: "expired".into(),
         }));
+    }
+
+    #[tokio::test]
+    async fn get_item_once_skips_retry_while_get_item_retries() {
+        let mock = crate::testutil::spawn_mock_failing(Some("/Users/u1/Items/retry-item"));
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        assert!(client.get_item_once("retry-item").await.is_err());
+        let once = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Items/retry-item"))
+            .count();
+        assert_eq!(once, 1, "optional item lookup must make a single attempt");
+
+        assert!(client.get_item("retry-item").await.is_err());
+        let total = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Items/retry-item"))
+            .count();
+        assert_eq!(total, 4, "sync get_item must keep its three attempts");
     }
 }

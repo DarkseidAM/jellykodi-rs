@@ -95,6 +95,8 @@ pub struct NextEpisode {
     pub thumb: String,
 }
 
+const PLAYBACK_OPTIONAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(24);
+
 pub async fn resolve_play(
     client: &JellyfinClient,
     state: Option<&std::sync::Arc<crate::state::AppState>>,
@@ -102,15 +104,16 @@ pub async fn resolve_play(
     source_id: Option<&str>,
 ) -> Result<PlayResolve> {
     let started = std::time::Instant::now();
-    let (info_res, item_res, intro_res) = tokio::join!(
+    let metadata_budget =
+        optional_episode_budget(started.elapsed(), PLAYBACK_OPTIONAL_BUDGET, PLAYBACK_OPTIONAL_BUDGET);
+    let (info_res, item, intro_lookup) = tokio::join!(
         client.playback_info(item_id, source_id),
-        client.get_item(item_id),
-        client.media_intro(item_id),
+        bounded_optional(metadata_budget, client.get_item_once(item_id)),
+        bounded_optional(metadata_budget, client.media_intro(item_id)),
     );
 
     let info = info_res?;
-    let item = item_res.ok();
-    let (intro_start_secs, intro_end_secs) = intro_res.unwrap_or((0, 0));
+    let (intro_start_secs, intro_end_secs) = intro_lookup.unwrap_or((0, 0));
 
     let play_session_id = info.play_session_id.unwrap_or_default();
 
@@ -163,7 +166,7 @@ pub async fn resolve_play(
     let (series_item, next_item) = if is_episode && !series_id.is_empty() {
         let budget = optional_episode_budget(
             started.elapsed(),
-            std::time::Duration::from_secs(24),
+            PLAYBACK_OPTIONAL_BUDGET,
             std::time::Duration::from_secs(5),
         );
         resolve_optional_episode_context(
@@ -266,6 +269,16 @@ fn optional_episode_budget(
     per_step_cap: std::time::Duration,
 ) -> std::time::Duration {
     caller_budget.saturating_sub(elapsed).min(per_step_cap)
+}
+
+async fn bounded_optional<T, F>(budget: std::time::Duration, fut: F) -> Option<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    if budget.is_zero() {
+        return None;
+    }
+    tokio::time::timeout(budget, fut).await.ok().and_then(Result::ok)
 }
 
 async fn resolve_optional_episode_context<FSeries, FNext>(
@@ -1044,5 +1057,29 @@ mod tests {
         .await;
         assert_eq!(s_fast.unwrap().id, "show");
         assert_eq!(n_fast.unwrap().id, "next-ep");
+    }
+
+    #[tokio::test]
+    async fn bounded_optional_drops_late_or_expired_lookups() {
+        use std::time::Duration;
+
+        let fast = bounded_optional(Duration::from_millis(50), async {
+            Ok::<_, JellyError>(7)
+        })
+        .await;
+        assert_eq!(fast, Some(7));
+
+        let slow = bounded_optional(Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<_, JellyError>(7)
+        })
+        .await;
+        assert!(slow.is_none());
+
+        let expired = bounded_optional(Duration::ZERO, async {
+            Ok::<_, JellyError>(7)
+        })
+        .await;
+        assert!(expired.is_none());
     }
 }

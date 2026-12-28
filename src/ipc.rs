@@ -268,12 +268,15 @@ pub async fn handle_event(
                             false
                         }
                     };
-                    if pm == "Transcode"
-                        && !psid.is_empty()
-                        && s.take_transcode_session(&psid)
-                        && let Err(e) = c.stop_transcode(&psid).await
-                    {
-                        warn!("stop_transcode failed for {iid} psid={psid}: {e}");
+                    let tracked_transcode = s.take_transcode_session(&psid);
+                    if pm == "Transcode" && tracked_transcode {
+                        let cc = c.clone();
+                        let log_id = iid.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = cc.stop_transcode(&psid).await {
+                                warn!("stop_transcode failed for {log_id} psid={psid}: {e}");
+                            }
+                        });
                     }
                     // Generic Next Up must not wait for the detail fetch.
                     if stopped_ok {

@@ -464,6 +464,10 @@ def test_transcode_play_method_and_active_encodings_cleanup(
     service_runner, recorder, fake_jellyfin, ipc
 ):
     runner = service_runner
+    _poll(
+        lambda: [m for _, m in recorder.logs if "primed widgets + ReloadSkin" in m],
+        what="initial widget prime",
+    )
     play = ipc(f"PLAY {ITEM}")
     session_id = play["play_session_id"]
     assert session_id
@@ -479,6 +483,10 @@ def test_transcode_play_method_and_active_encodings_cleanup(
     runner.player.onAVStarted()
     started = _wait_report(fake_jellyfin, "/Sessions/Playing", ITEM)
     assert started["PlayMethod"] == "Transcode"
+    _poll(
+        lambda: session_id in fake_jellyfin.active_encodings,
+        what="tracked Transcode active encoding",
+    )
 
     recorder.player_values["getTime"] = 25.0
     runner.player.onPlayBackPaused()
@@ -489,19 +497,42 @@ def test_transcode_play_method_and_active_encodings_cleanup(
     assert paused["PlayMethod"] == "Transcode"
 
     recorder.player_values["getTime"] = 40.0
-    runner.player.onPlayBackStopped()
-    stopped = _wait_report(
-        fake_jellyfin, "/Sessions/Playing/Stopped", ITEM, PositionTicks=40 * TICKS,
+    requests_before_stop = len(fake_jellyfin.requests)
+    fake_jellyfin.set_fault("/Videos/ActiveEncodings", gate=True)
+    try:
+        runner.player.onPlayBackStopped()
+        stopped = _wait_report(
+            fake_jellyfin, "/Sessions/Playing/Stopped", ITEM, PositionTicks=40 * TICKS,
+        )
+        assert stopped["PlayMethod"] == "Transcode"
+
+        def find_delete():
+            for req in fake_jellyfin.requests:
+                if req["method"] == "DELETE" and req["path"] == "/Videos/ActiveEncodings":
+                    return req
+            return None
+
+        delete_req = _poll(find_delete, what="DELETE /Videos/ActiveEncodings on transcode stop")
+        assert delete_req["query"].get("playSessionId") == session_id
+        assert delete_req["query"].get("deviceId")
+        assert session_id in fake_jellyfin.active_encodings
+
+        def fast_path_refreshed():
+            return any(
+                req["method"] == "GET"
+                and req["path"] in ("/UserItems/Resume", "/Shows/NextUp")
+                for req in fake_jellyfin.requests[requests_before_stop:]
+            )
+
+        _poll(
+            fast_path_refreshed,
+            what="stop widget publication while transcode cleanup is gated",
+        )
+    finally:
+        _admin_post(fake_jellyfin.base_url, "/__admin/faults/clear")
+
+    _poll(
+        lambda: session_id not in fake_jellyfin.active_encodings,
+        what="ActiveEncodings DELETE applied by fake handler",
     )
-    assert stopped["PlayMethod"] == "Transcode"
-
-    def find_delete():
-        for req in fake_jellyfin.requests:
-            if req["method"] == "DELETE" and req["path"] == "/Videos/ActiveEncodings":
-                return req
-        return None
-
-    delete_req = _poll(find_delete, what="DELETE /Videos/ActiveEncodings on transcode stop")
-    assert delete_req["query"].get("playSessionId") == session_id
-    assert delete_req["query"].get("deviceId")
     assert "jellykodi.play_method" not in recorder.window_props

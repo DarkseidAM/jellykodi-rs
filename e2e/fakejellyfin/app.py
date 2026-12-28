@@ -76,6 +76,7 @@ class FakeJellyfin:
         self.requests: list[dict] = []
         self.ws_messages: list[dict] = []
         self.session_reports: list[dict] = []
+        self.active_encodings: dict[str, dict] = {}
         self.library = library
         self.faults = FaultModel()
         self._runner: web.AppRunner | None = None
@@ -165,6 +166,7 @@ class FakeJellyfin:
         self.requests.clear()
         self.ws_messages.clear()
         self.session_reports.clear()
+        self.active_encodings.clear()
         self.auth_enforced = False
         self.auth_username = ""
         self.auth_app_password = ""
@@ -276,6 +278,12 @@ async def start_fake(library: Library, bind_host: str = "127.0.0.1",
 
 def _fake(request: web.Request) -> FakeJellyfin:
     return request.app[FAKE_KEY]
+
+
+def _extract_device_id(request: web.Request) -> str:
+    auth = request.headers.get("Authorization") or ""
+    match = re.search(r'DeviceId="([^"]+)"', auth)
+    return match.group(1) if match else ""
 
 
 def _extract_token(request: web.Request) -> str | None:
@@ -590,7 +598,27 @@ def _transcode_source(item: dict, direct_sources: list[dict], play_session_id: s
 
 async def session_playing(request: web.Request) -> web.Response:
     fake = _fake(request)
-    fake.session_reports.append({"path": request.path, "body": await _json_body(request)})
+    body = await _json_body(request)
+    fake.session_reports.append({"path": request.path, "body": body})
+    if isinstance(body, dict) and body.get("PlayMethod") == "Transcode":
+        play_session_id = body.get("PlaySessionId")
+        if play_session_id:
+            fake.active_encodings[play_session_id] = {
+                "item_id": body.get("ItemId"),
+                "device_id": _extract_device_id(request),
+            }
+    return web.Response(status=204)
+
+
+async def stop_active_encoding(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    play_session_id = request.query.get("playSessionId", "")
+    device_id = request.query.get("deviceId", "")
+    if not play_session_id or not device_id:
+        return web.json_response({"Error": "missing deviceId or playSessionId"}, status=400)
+    if play_session_id not in fake.active_encodings:
+        return web.json_response({"Error": "active encoding not found"}, status=404)
+    fake.active_encodings.pop(play_session_id)
     return web.Response(status=204)
 
 
@@ -713,6 +741,7 @@ def _routes() -> list:
         web.post("/Sessions/Playing", session_playing),
         web.post("/Sessions/Playing/Progress", session_progress),
         web.post("/Sessions/Playing/Stopped", session_stopped),
+        web.delete("/Videos/ActiveEncodings", stop_active_encoding),
         web.get("/Jellyfin.Plugin.KodiSyncQueue/{uid}/GetItems", kodisync_get_items),
         web.get("/Jellyfin.Plugin.KodiSyncQueue/{uid}/getItems", kodisync_get_items),
         web.get("/Items/{id}/Images/{type}", item_image),
