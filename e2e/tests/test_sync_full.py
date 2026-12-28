@@ -433,7 +433,7 @@ def test_shrink_guard_aborts_swap(repo_root, kodi_home, fake_jellyfin):
     assert table_counts(db) == pre_counts
     # The aborted staging build is cleaned up (StagingCleanup) and the map DB
     # still holds the pre-shrink 13 rows.
-    assert not any(kodi_home.temp.glob("*_jellykodi_staging.db"))
+    assert not any(kodi_home.temp.glob("*_jellykodi_staging*.db"))
     assert scalar(map_db(kodi_home), "SELECT COUNT(*) FROM map") == 13
 
 

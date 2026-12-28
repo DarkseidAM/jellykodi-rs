@@ -164,24 +164,34 @@ def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: boo
         xbmc.log(f"[jellykodi] library refresh notify failed: {exc}", xbmc.LOGWARNING)
 
 
+def _daemon_process_pids(bin_path: str) -> list[int]:
+    """Running daemon PIDs matching this addon's binary path (excluding ourselves)."""
+    try:
+        out = subprocess.check_output(["pgrep", "-f", bin_path], text=True)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return []
+    pids = []
+    for pid_s in out.split():
+        try:
+            pid = int(pid_s.strip())
+        except ValueError:
+            continue
+        if pid != os.getpid():
+            pids.append(pid)
+    return pids
+
+
 def stop_stale_daemon() -> None:
     """Kill leftover jellykodi-rs only if it is unhealthy (never interrupt a live sync)."""
     if daemon_healthy():
         xbmc.log("[jellykodi] existing daemon healthy — not restarting", xbmc.LOGINFO)
         return
     bin_path = binary_path()
-    try:
-        out = subprocess.check_output(["pgrep", "-f", bin_path], text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        out = ""
-    for pid_s in out.split():
+    for pid in _daemon_process_pids(bin_path):
         try:
-            pid = int(pid_s.strip())
-            if pid == os.getpid():
-                continue
             os.kill(pid, signal.SIGTERM)
             xbmc.log(f"[jellykodi] stopped stale daemon pid={pid}", xbmc.LOGINFO)
-        except (ValueError, ProcessLookupError, PermissionError):
+        except (ProcessLookupError, PermissionError):
             pass
     time.sleep(0.5)
     sock = sock_path()
@@ -731,14 +741,10 @@ def run_service() -> None:
                     proc.terminate()
                     xbmc.log("[jellykodi] restarting daemon after settings apply", xbmc.LOGINFO)
                 else:
-                    try:
-                        out = subprocess.check_output(["pgrep", "-f", bin_path], text=True)
-                    except (subprocess.CalledProcessError, FileNotFoundError):
-                        out = ""
-                    for pid_s in out.split():
+                    for pid in _daemon_process_pids(bin_path):
                         try:
-                            os.kill(int(pid_s.strip()), signal.SIGTERM)
-                        except (ValueError, ProcessLookupError, PermissionError):
+                            os.kill(pid, signal.SIGTERM)
+                        except (ProcessLookupError, PermissionError):
                             pass
             if proc is not None and proc.poll() is not None:
                 xbmc.log(
@@ -757,7 +763,14 @@ def run_service() -> None:
                 force_widget_refresh = True
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
-                if os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+                # Wait for the previous process to exit so a replacement never
+                # overlaps its staging build or live-DB swap.
+                if _daemon_process_pids(bin_path):
+                    xbmc.log(
+                        "[jellykodi] previous daemon still exiting; deferring replacement",
+                        xbmc.LOGDEBUG,
+                    )
+                elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
                     _close_daemon_log(log_fh)
                     log_fh = open(daemon_log_path(), "ab", buffering=0)
                     proc = subprocess.Popen(

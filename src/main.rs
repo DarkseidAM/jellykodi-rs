@@ -113,15 +113,20 @@ async fn main() {
 
     state.request_shutdown();
     ws_task.abort();
-    // Keep IPC alive while sync_task drains so STATUS stays responsive during
-    // an in-flight DB swap; idle workers exit immediately via shutdown_notify.
-    if args.ipc_only
-        || (!sync_task.is_finished()
+    // Keep IPC alive while sync_task drains and while a blocking DB swap finishes
+    // so STATUS stays responsive until the process exits.
+    if args.ipc_only {
+        sync_task.abort();
+    } else {
+        if !sync_task.is_finished()
             && tokio::time::timeout(std::time::Duration::from_secs(3), &mut sync_task)
                 .await
-                .is_err())
-    {
-        sync_task.abort();
+                .is_err()
+        {
+            sync_task.abort();
+            let _ = (&mut sync_task).await;
+        }
+        state.wait_for_db_swap().await;
     }
     ipc_task.abort();
 }
