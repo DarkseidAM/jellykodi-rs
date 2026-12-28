@@ -59,12 +59,36 @@ fn distinct_map_item_count(rows: &[schema::MapEntry]) -> u64 {
 }
 
 /// Removes a partial staging DB on any exit path, including cancellation and a future
-/// dropped during shutdown. Only the staging file is touched; the live DB is untouched.
-struct StagingCleanup(std::path::PathBuf);
+/// dropped during shutdown. Only this run's staging file is touched; the live DB is untouched.
+struct StagingCleanup {
+    path: PathBuf,
+    lock_path: PathBuf,
+    lock: std::fs::File,
+}
+
+impl StagingCleanup {
+    fn create(path: PathBuf) -> Result<Self> {
+        let lock_path = staging_lock_path(&path);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock()?;
+        Ok(Self {
+            path,
+            lock_path,
+            lock,
+        })
+    }
+}
 
 impl Drop for StagingCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
+        let _ = self.lock.unlock();
+        let _ = std::fs::remove_file(&self.lock_path);
     }
 }
 
@@ -74,6 +98,41 @@ fn staging_db_path(staging_dir: &Path, target_stem: &str) -> PathBuf {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ))
+}
+
+fn staging_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("db.lock")
+}
+
+fn reclaim_abandoned_staging_files(staging_dir: &Path, target_stem: &str) {
+    let prefix = format!("{target_stem}_jellykodi_staging_");
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".db") {
+            continue;
+        }
+        let lock_path = staging_lock_path(&path);
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            let _ = std::fs::remove_file(&path);
+            let _ = lock.unlock();
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
 }
 
 fn acquire_swap_lock(path: &Path) -> Result<std::fs::File> {
@@ -384,10 +443,10 @@ async fn full_sync_inner(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("MyVideos149");
+    reclaim_abandoned_staging_files(&cfg.staging_dir, target_stem);
     let staging = staging_db_path(&cfg.staging_dir, target_stem);
     // Declared before `conn` so the connection closes before the file is removed on exit.
-    let staging_cleanup = StagingCleanup(staging.clone());
-    let _ = std::fs::remove_file(&staging);
+    let staging_cleanup = StagingCleanup::create(staging.clone())?;
     let conn = open_fresh_db(&staging)?;
     let cache = FkCache::init(&conn)?;
 
@@ -482,6 +541,9 @@ async fn full_sync_inner(
         warn!("full sync left sibling_map_v unset; media source coverage was incomplete");
     }
     let state_swap = Arc::clone(state);
+    if state.is_shutting_down() {
+        return Err(JellyError::Cancelled);
+    }
     let swap_guard = BlockingSwapGuard::new(Arc::clone(state));
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
@@ -1829,10 +1891,11 @@ mod tests {
         let staging = temp.path().join("MyVideos150_jellykodi_staging.db");
         std::fs::write(&staging, b"partial").unwrap();
         {
-            let _guard = StagingCleanup(staging.clone());
+            let _guard = StagingCleanup::create(staging.clone()).unwrap();
             assert!(staging.exists());
         }
         assert!(!staging.exists());
+        assert!(!staging_lock_path(&staging).exists());
     }
 
     #[test]
@@ -1843,10 +1906,34 @@ mod tests {
         std::fs::write(&first, b"first").unwrap();
         std::fs::write(&second, b"second").unwrap();
         {
-            let _guard = StagingCleanup(first.clone());
+            let _guard = StagingCleanup::create(first.clone()).unwrap();
         }
         assert!(!first.exists());
         assert!(second.exists());
+    }
+
+    #[test]
+    fn reclaim_removes_abandoned_staging_and_preserves_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let abandoned = staging_db_path(temp.path(), "MyVideos150");
+        let abandoned_lock = staging_lock_path(&abandoned);
+        std::fs::write(&abandoned, b"partial").unwrap();
+        std::fs::write(&abandoned_lock, b"").unwrap();
+
+        let live = staging_db_path(temp.path(), "MyVideos150");
+        let live_guard = StagingCleanup::create(live.clone()).unwrap();
+        std::fs::write(&live, b"live").unwrap();
+
+        reclaim_abandoned_staging_files(temp.path(), "MyVideos150");
+
+        assert!(!abandoned.exists());
+        assert!(!abandoned_lock.exists());
+        assert!(live.exists());
+        assert!(staging_lock_path(&live).exists());
+
+        drop(live_guard);
+        assert!(!live.exists());
+        assert!(!staging_lock_path(&live).exists());
     }
 
     #[test]
