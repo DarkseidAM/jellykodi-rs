@@ -122,6 +122,39 @@ fn map_status(status: reqwest::StatusCode, url: &str, body: String) -> JellyErro
     }
 }
 
+fn api_status_code(msg: &str) -> Option<u16> {
+    let digits = msg.split(|c: char| !c.is_ascii_digit()).next()?;
+    if digits.len() == 3 {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn is_retryable_error(err: &JellyError) -> bool {
+    match err {
+        JellyError::Unauthorized { .. } => false,
+        JellyError::Http(e) => e.is_timeout() || e.is_connect() || e.is_request(),
+        JellyError::Api(msg) => matches!(api_status_code(msg), Some(502..=504)),
+        _ => false,
+    }
+}
+
+fn is_retryable_no_timeout(err: &JellyError) -> bool {
+    match err {
+        JellyError::Http(e) => !e.is_timeout() && (e.is_connect() || e.is_request()),
+        JellyError::Api(msg) => matches!(api_status_code(msg), Some(502..=504)),
+        _ => false,
+    }
+}
+
+fn is_not_found_or_method_error(err: &JellyError) -> bool {
+    match err {
+        JellyError::Api(msg) => matches!(api_status_code(msg), Some(404 | 405)),
+        _ => false,
+    }
+}
+
 impl JellyfinClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         // CoreELEC disables HTTP/2 (`<disablehttp2>true</disablehttp2>`) to avoid
@@ -396,6 +429,94 @@ impl JellyfinClient {
         }
     }
 
+    async fn delete_empty_once(&self, path_and_query: &str, token: &str) -> Result<()> {
+        let url = format!("{}{}", self.base, path_and_query);
+        let resp = self
+            .http
+            .delete(&url)
+            .headers(self.headers_with_token(token)?)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(map_status(status, &url, text));
+        }
+        Ok(())
+    }
+
+    async fn delete_empty(&self, path_and_query: &str) -> Result<()> {
+        let token_used = self.token();
+        match self.delete_empty_once(path_and_query, &token_used).await {
+            Err(JellyError::Unauthorized { status, body: err_body }) if self.auth.can_reauth() => {
+                if !self.reauth_after_unauthorized(&token_used).await? {
+                    return Err(JellyError::Unauthorized {
+                        status,
+                        body: err_body,
+                    });
+                }
+                let retry_token = self.token();
+                match self.delete_empty_once(path_and_query, &retry_token).await {
+                    Err(e @ JellyError::Unauthorized { status, .. }) => {
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
+                        Err(e)
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn get_json_retry<T: serde::de::DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+    ) -> Result<T> {
+        const BACKOFF_MS: [u64; 2] = [300, 900];
+        let mut attempt = 0;
+        loop {
+            match self.get_json(path_and_query).await {
+                Ok(v) => return Ok(v),
+                Err(e) if attempt < BACKOFF_MS.len() && is_retryable_error(&e) => {
+                    let delay_ms = BACKOFF_MS[attempt];
+                    attempt += 1;
+                    warn!(
+                        path = path_and_query,
+                        attempt,
+                        delay_ms,
+                        error = %e,
+                        "transient GET error; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn post_empty_retry(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+        const BACKOFF_MS: [u64; 2] = [300, 900];
+        let mut attempt = 0;
+        loop {
+            match self.post_empty(path, body).await {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < BACKOFF_MS.len() && is_retryable_error(&e) => {
+                    let delay_ms = BACKOFF_MS[attempt];
+                    attempt += 1;
+                    warn!(
+                        path,
+                        attempt,
+                        delay_ms,
+                        error = %e,
+                        "transient POST error; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub async fn ping(&self) -> Result<()> {
         match self.get_json::<serde_json::Value>("/System/Info/Public").await {
             Ok(_) => Ok(()),
@@ -409,14 +530,24 @@ impl JellyfinClient {
     /// Paginated library items (Movie/Series/Season/Episode/BoxSet).
     /// Only page 0 requests `TotalRecordCount` (avoids a full-table COUNT on every page).
     pub async fn get_item(&self, item_id: &str) -> Result<JellyfinItem> {
+        let q = self.item_query(item_id);
+        self.get_json_retry(&q).await
+    }
+
+    /// Single-attempt item fetch for latency-bounded optional lookups (PLAY metadata).
+    pub async fn get_item_once(&self, item_id: &str) -> Result<JellyfinItem> {
+        let q = self.item_query(item_id);
+        self.get_json(&q).await
+    }
+
+    fn item_query(&self, item_id: &str) -> String {
         let fields = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSources,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,VoteCount";
-        let q = format!(
+        format!(
             "/Users/{}/Items/{}?Fields={}",
             self.user_id,
             urlencoding(item_id),
             urlencoding(fields)
-        );
-        self.get_json(&q).await
+        )
     }
 
     pub async fn media_intro(&self, item_id: &str) -> Result<(i64, i64)> {
@@ -734,9 +865,13 @@ impl JellyfinClient {
             .collect())
     }
 
-    pub async fn playback_info(&self, item_id: &str) -> Result<PlaybackInfoResponse> {
+    pub async fn playback_info(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+    ) -> Result<PlaybackInfoResponse> {
         // JF 12: prefer POST body; query params are obsolete.
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "UserId": self.user_id,
             "EnableDirectPlay": true,
             "EnableDirectStream": true,
@@ -746,12 +881,44 @@ impl JellyfinClient {
             "AutoOpenLiveStream": false,
             "DeviceProfile": device_profile_coreelec(),
         });
-        self.post_json(
-            &format!("/Items/{item_id}/PlaybackInfo"),
-            &body,
-            Some(self.playback_timeout),
-        )
-        .await
+        if let Some(msid) = media_source_id.filter(|s| !s.is_empty()) {
+            body["MediaSourceId"] = serde_json::json!(msid);
+        }
+        let path = format!("/Items/{}/PlaybackInfo", urlencoding(item_id));
+        let resp = self.post_playback_info(item_id, &path, &body).await?;
+        if resp.media_sources.is_empty() && media_source_id.is_some_and(|s| !s.is_empty()) {
+            warn!(
+                item_id,
+                media_source_id = media_source_id.unwrap_or(""),
+                "PlaybackInfo returned no MediaSources for requested source; retrying without MediaSourceId"
+            );
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("MediaSourceId");
+            }
+            return self.post_playback_info(item_id, &path, &body).await;
+        }
+        Ok(resp)
+    }
+
+    async fn post_playback_info(
+        &self,
+        item_id: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<PlaybackInfoResponse> {
+        match self.post_json(path, body, Some(self.playback_timeout)).await {
+            Ok(v) => Ok(v),
+            Err(e) if is_retryable_no_timeout(&e) => {
+                warn!(
+                    item_id,
+                    error = %e,
+                    "transient PlaybackInfo error; retrying once"
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.post_json(path, body, Some(self.playback_timeout)).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn reporting_started(
@@ -760,13 +927,19 @@ impl JellyfinClient {
         media_source_id: &str,
         play_session_id: &str,
         position_ticks: i64,
+        play_method: &str,
     ) -> Result<()> {
+        let method = if play_method.is_empty() {
+            "DirectPlay"
+        } else {
+            play_method
+        };
         let mut body = serde_json::json!({
             "ItemId": item_id,
             "CanSeek": true,
             "IsPaused": false,
             "IsMuted": false,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": method,
             "QueueableMediaTypes": "Video",
         });
         if position_ticks > 0 {
@@ -781,6 +954,7 @@ impl JellyfinClient {
         self.post_empty("/Sessions/Playing", &body).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn reporting_progress(
         &self,
         item_id: &str,
@@ -789,14 +963,20 @@ impl JellyfinClient {
         position_ticks: i64,
         runtime_ticks: i64,
         is_paused: bool,
+        play_method: &str,
     ) -> Result<()> {
+        let method = if play_method.is_empty() {
+            "DirectPlay"
+        } else {
+            play_method
+        };
         let mut body = serde_json::json!({
             "ItemId": item_id,
             "PositionTicks": position_ticks,
             "IsPaused": is_paused,
             "CanSeek": true,
             "IsMuted": false,
-            "PlayMethod": "DirectPlay",
+            "PlayMethod": method,
             "EventName": if is_paused { "Pause" } else { "TimeUpdate" },
         });
         if !media_source_id.is_empty() {
@@ -818,10 +998,17 @@ impl JellyfinClient {
         play_session_id: &str,
         position_ticks: i64,
         runtime_ticks: i64,
+        play_method: &str,
     ) -> Result<()> {
+        let method = if play_method.is_empty() {
+            "DirectPlay"
+        } else {
+            play_method
+        };
         let mut body = serde_json::json!({
             "ItemId": item_id,
             "PositionTicks": position_ticks,
+            "PlayMethod": method,
         });
         if !media_source_id.is_empty() {
             body["MediaSourceId"] = serde_json::json!(media_source_id);
@@ -832,7 +1019,17 @@ impl JellyfinClient {
         if runtime_ticks > 0 {
             body["RunTimeTicks"] = serde_json::json!(runtime_ticks);
         }
-        self.post_empty("/Sessions/Playing/Stopped", &body).await
+        self.post_empty_retry("/Sessions/Playing/Stopped", &body)
+            .await
+    }
+
+    pub async fn stop_transcode(&self, play_session_id: &str) -> Result<()> {
+        let q = format!(
+            "/Videos/ActiveEncodings?deviceId={}&playSessionId={}",
+            urlencoding(&self.device_id),
+            urlencoding(play_session_id)
+        );
+        self.delete_empty(&q).await
     }
 
     /// Kodi Sync Queue plugin delta (server already has plugin 16.x).
@@ -844,7 +1041,7 @@ impl JellyfinClient {
         );
         match self.get_json(&q).await {
             Ok(v) => Ok(v),
-            Err(e) if !matches!(e, JellyError::Unauthorized { .. }) => {
+            Err(e) if is_not_found_or_method_error(&e) => {
                 // Some builds expose lowercase plugin route variants.
                 let q2 = format!(
                     "/Jellyfin.Plugin.KodiSyncQueue/{}/getItems?LastUpdateDT={}",
@@ -1308,5 +1505,80 @@ mod tests {
 
         let untagged = client.image_url("a b/c", "Primary", 600);
         assert_eq!(untagged, none_tag);
+    }
+
+    #[test]
+    fn kodisync_fallback_only_on_404_or_405() {
+        assert!(is_not_found_or_method_error(&JellyError::Api(
+            "404 Not Found http://jf/x: missing".into()
+        )));
+        assert!(is_not_found_or_method_error(&JellyError::Api(
+            "405 Method Not Allowed http://jf/x: nope".into()
+        )));
+        assert!(!is_not_found_or_method_error(&JellyError::Api(
+            "401 Unauthorized http://jf/x: denied".into()
+        )));
+        assert!(!is_not_found_or_method_error(&JellyError::Api(
+            "500 Internal Server Error http://jf/x: boom".into()
+        )));
+        assert!(!is_not_found_or_method_error(&JellyError::Offline));
+        assert!(!is_not_found_or_method_error(&JellyError::Unauthorized {
+            status: 401,
+            body: "expired".into(),
+        }));
+    }
+
+    #[test]
+    fn retryable_error_classification() {
+        assert!(is_retryable_error(&JellyError::Api(
+            "502 Bad Gateway http://jf/x: proxy".into()
+        )));
+        assert!(is_retryable_error(&JellyError::Api(
+            "503 Service Unavailable http://jf/x: busy".into()
+        )));
+        assert!(is_retryable_error(&JellyError::Api(
+            "504 Gateway Timeout http://jf/x: slow".into()
+        )));
+        assert!(!is_retryable_error(&JellyError::Api(
+            "400 Bad Request http://jf/x: bad".into()
+        )));
+        assert!(!is_retryable_error(&JellyError::Api(
+            "401 Unauthorized http://jf/x: no".into()
+        )));
+        assert!(!is_retryable_error(&JellyError::Api(
+            "404 Not Found http://jf/x: missing".into()
+        )));
+        assert!(!is_retryable_error(&JellyError::Unauthorized {
+            status: 401,
+            body: "expired".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn get_item_once_skips_retry_while_get_item_retries() {
+        let mock = crate::testutil::spawn_mock_failing(Some("/Users/u1/Items/retry-item"));
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        assert!(client.get_item_once("retry-item").await.is_err());
+        let once = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Items/retry-item"))
+            .count();
+        assert_eq!(once, 1, "optional item lookup must make a single attempt");
+
+        assert!(client.get_item("retry-item").await.is_err());
+        let total = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Items/retry-item"))
+            .count();
+        assert_eq!(total, 4, "sync get_item must keep its three attempts");
     }
 }

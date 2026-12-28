@@ -174,6 +174,13 @@ class ResolvePlaybackTest(KodiTest):
             {"tmdb": "33", "tvdb": "44"}, defaultuniqueid="tvdb"
         )
 
+    def test_resolve_play_sets_play_method_and_omits_stream_url(self):
+        self.argv[2] = "?source=uhd"
+        self.play["play_method"] = "DirectStream"
+        self.default.resolve_play("current")
+        self.assertEqual(self.properties["jellykodi.play_method"], "DirectStream")
+        self.assertNotIn("jellykodi.stream_url", self.properties)
+
 
 class UpNextServiceTest(KodiTest):
     def setUp(self):
@@ -315,6 +322,7 @@ class UpNextServiceTest(KodiTest):
                     "item_id": "current",
                     "media_source_id": "",
                     "play_session_id": "",
+                    "play_method": "DirectPlay",
                     "pos": pos,
                     "duration": duration,
                 })
@@ -348,6 +356,7 @@ class UpNextServiceTest(KodiTest):
                     "item_id": "current",
                     "media_source_id": "",
                     "play_session_id": "",
+                    "play_method": "DirectPlay",
                     "pos": duration,
                     "duration": duration,
                 })
@@ -381,6 +390,7 @@ class UpNextServiceTest(KodiTest):
             "item_id": "current",
             "media_source_id": "",
             "play_session_id": "",
+            "play_method": "DirectPlay",
             "pos": 100.0,
             "duration": 100.0,
         })
@@ -414,6 +424,7 @@ class UpNextServiceTest(KodiTest):
             "item_id": "current",
             "media_source_id": "",
             "play_session_id": "",
+            "play_method": "DirectPlay",
             "pos": 90.0,
             "duration": 90.0,
         })
@@ -447,6 +458,7 @@ class UpNextServiceTest(KodiTest):
             "item_id": "current",
             "media_source_id": "",
             "play_session_id": "",
+            "play_method": "DirectPlay",
             "pos": 90.0,
             "duration": 90.0,
         })
@@ -500,6 +512,7 @@ class UpNextServiceTest(KodiTest):
             "item_id": "current",
             "media_source_id": "",
             "play_session_id": "",
+            "play_method": "DirectPlay",
             "pos": 10.0,
             "duration": 60.0,
         })
@@ -529,6 +542,7 @@ class UpNextServiceTest(KodiTest):
             "item_id": "current",
             "media_source_id": "",
             "play_session_id": "",
+            "play_method": "DirectPlay",
             "pos": 40.0,
             "duration": 100.0,
         })
@@ -570,6 +584,36 @@ class UpNextServiceTest(KodiTest):
             "jellykodi.play_session_id": "sess-new",
             "jellykodi.upnext_payload": "7b7d",
         })
+
+    def test_playback_stopped_and_error_refresh_live_position(self):
+        self.service.notify_daemon = Mock()
+        for callback in ("onPlayBackStopped", "onPlayBackError"):
+            with self.subTest(callback=callback):
+                self.properties.clear()
+                self.properties.update({
+                    "jellykodi.item_id": "current",
+                    "jellykodi.play_session_id": "sess-1",
+                    "jellykodi.play_method": "Transcode",
+                })
+                self.service.notify_daemon.reset_mock()
+                player = self.service.UnifiedJellyPlayer()
+                player.item_id = "current"
+                player.play_session_id = "sess-1"
+                player.play_method = "Transcode"
+                player.current_pos = 10.0
+                player.duration = 100.0
+                player.getTime = Mock(return_value=42.5)
+                getattr(player, callback)()
+                self.service.notify_daemon.assert_called_once_with({
+                    "event": "stopped",
+                    "item_id": "current",
+                    "media_source_id": "",
+                    "play_session_id": "sess-1",
+                    "play_method": "Transcode",
+                    "pos": 42.5,
+                    "duration": 100.0,
+                })
+                self.assertNotIn("jellykodi.play_method", self.properties)
 
 
 class ContextIpcTest(KodiTest):

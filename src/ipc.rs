@@ -175,13 +175,19 @@ pub async fn handle_event(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let play_method = v
+        .get("play_method")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("DirectPlay")
+        .to_string();
     let pos = v.get("pos").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let duration = v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
 
     info!(
-        "ipc event={event} item={item_id} psid={play_session_id} pos={pos:.1}s dur={duration:.1}s"
+        "ipc event={event} item={item_id} psid={play_session_id} method={play_method} pos={pos:.1}s dur={duration:.1}s"
     );
 
     match event {
@@ -191,15 +197,24 @@ pub async fn handle_event(
                 // Playback restarted: server reports become authoritative again
                 // and a stop from the previous session is no longer current.
                 state.begin_playback(&item_id, &play_session_id);
-                let _ = client
-                    .reporting_started(&item_id, &media_source_id, &play_session_id, position_ticks)
-                    .await;
+                if let Err(e) = client
+                    .reporting_started(
+                        &item_id,
+                        &media_source_id,
+                        &play_session_id,
+                        position_ticks,
+                        &play_method,
+                    )
+                    .await
+                {
+                    warn!("reporting_started failed for {item_id}: {e}");
+                }
             }
         }
         "paused" | "progress" => {
             let paused = event == "paused";
-            if !item_id.is_empty() {
-                let _ = client
+            if !item_id.is_empty()
+                && let Err(e) = client
                     .reporting_progress(
                         &item_id,
                         &media_source_id,
@@ -207,8 +222,11 @@ pub async fn handle_event(
                         position_ticks,
                         duration_ticks,
                         paused,
+                        &play_method,
                     )
-                    .await;
+                    .await
+            {
+                warn!("reporting_progress failed for {item_id}: {e}");
             }
         }
         "stopped" | "ended" => {
@@ -227,6 +245,7 @@ pub async fn handle_event(
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
+                let pm = play_method.clone();
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -235,7 +254,7 @@ pub async fn handle_event(
                     let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
                     let stopped_ok = match c
-                        .reporting_stopped(&iid, &msid, &psid, position_ticks, duration_ticks)
+                        .reporting_stopped(&iid, &msid, &psid, position_ticks, duration_ticks, &pm)
                         .await
                     {
                         Ok(()) => {
@@ -249,6 +268,16 @@ pub async fn handle_event(
                             false
                         }
                     };
+                    let tracked_transcode = s.take_transcode_session(&psid);
+                    if pm == "Transcode" && tracked_transcode {
+                        let cc = c.clone();
+                        let log_id = iid.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = cc.stop_transcode(&psid).await {
+                                warn!("stop_transcode failed for {log_id} psid={psid}: {e}");
+                            }
+                        });
+                    }
                     // Generic Next Up must not wait for the detail fetch.
                     if stopped_ok {
                         let fc = c.clone();

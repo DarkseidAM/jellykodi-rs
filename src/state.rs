@@ -222,6 +222,9 @@ pub struct AppState {
     /// Item and playback session from the latest `started` event. A stop from a
     /// superseded session must not take over the widget cache.
     active_playback: StdMutex<Option<(String, String)>>,
+    /// PlaySessionIds issued by `resolve_play` with a Transcode source.
+    /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
+    transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
     pub delta_notify: Notify,
     /// Set when a full resync is requested; consumed once playback is idle and no sync runs.
     pub pending_resync: AtomicBool,
@@ -305,6 +308,7 @@ impl AppState {
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
+            transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             pending_resync: AtomicBool::new(false),
             cancel_sync: AtomicBool::new(false),
@@ -341,6 +345,53 @@ impl AppState {
             tuning,
             started_at: Instant::now(),
         })
+    }
+
+    pub fn record_transcode_session(&self, play_session_id: &str) {
+        if play_session_id.is_empty() {
+            return;
+        }
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, session)| session.clone());
+        let mut sessions = self
+            .transcode_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sessions.iter().any(|s| s == play_session_id) {
+            return;
+        }
+        if sessions.len() >= 128 {
+            let evict = sessions
+                .iter()
+                .position(|s| Some(s.as_str()) != active.as_deref());
+            if let Some(idx) = evict {
+                sessions.remove(idx);
+            }
+            if sessions.len() >= 128 {
+                return;
+            }
+        }
+        sessions.push_back(play_session_id.to_string());
+    }
+
+    pub fn take_transcode_session(&self, play_session_id: &str) -> bool {
+        if play_session_id.is_empty() {
+            return false;
+        }
+        let mut sessions = self
+            .transcode_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = sessions.iter().position(|s| s == play_session_id) {
+            sessions.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn set_last_error(&self, msg: String) -> u64 {
@@ -1489,6 +1540,22 @@ mod tests {
             state.is_cancelled(),
             "cancellation must include the shutdown flag"
         );
+    }
+
+    #[test]
+    fn transcode_session_limit_preserves_active_session() {
+        let state = AppState::new();
+        state.begin_playback("item-active", "active-ps");
+        state.record_transcode_session("active-ps");
+        for i in 0..127 {
+            state.record_transcode_session(&format!("stale-{i}"));
+        }
+        state.record_transcode_session("newest");
+
+        assert!(state.take_transcode_session("active-ps"));
+        assert!(state.take_transcode_session("newest"));
+        assert!(!state.take_transcode_session("stale-0"));
+        assert!(state.take_transcode_session("stale-1"));
     }
 
     #[tokio::test]

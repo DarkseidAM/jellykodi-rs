@@ -329,6 +329,8 @@ def _apply_source(play: dict, selected: dict) -> None:
         play["subtitles"] = selected["subtitles"]
     if "streams" in selected:
         play["streams"] = selected["streams"]
+    if selected.get("play_method"):
+        play["play_method"] = selected["play_method"]
 
 
 def _episode_art(obj: dict) -> dict:
@@ -608,7 +610,7 @@ def resolve_play(item_id: str) -> None:
         win.setProperty("jellykodi.item_id", play.get("item_id") or item_id)
         win.setProperty("jellykodi.media_source_id", play.get("media_source_id") or "")
         win.setProperty("jellykodi.play_session_id", play.get("play_session_id") or "")
-        win.setProperty("jellykodi.stream_url", play["stream_url"])
+        win.setProperty("jellykodi.play_method", play.get("play_method") or "DirectPlay")
         win.setProperty("jellykodi.duration", str(duration))
         win.setProperty("jellykodi.start_offset", str(start_offset))
         win.setProperty("jellykodi.intro_start", str(play.get("intro_start_secs") or 0))
