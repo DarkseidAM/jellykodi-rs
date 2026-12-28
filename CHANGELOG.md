@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.8.0](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.7.4...v0.8.0) (2026-12-28)
+
+
+### Features
+
+* **auth:** self-healing 2FA re-auth via app password and token cache ([c0dcc08](https://github.com/DarkseidAM/jellykodi-rs/commit/c0dcc080cf6cd3c6d495baeff520840eb28c845f))
+* **auth:** self-healing 2FA re-auth via app password and token cache ([ee30fca](https://github.com/DarkseidAM/jellykodi-rs/commit/ee30fcaafb0ccb5dbcdc59f7f2e39bd4b9da659a))
+
+
+### Bug Fixes
+
+* **auth,sync:** address CodeRabbit review findings (fake stream ApiKey, WS 403 HTTP probe, last_error_gen) ([184bcaf](https://github.com/DarkseidAM/jellykodi-rs/commit/184bcaf123fe9e296bae0597fe14cc41a3d12886))
+* **auth:** address CodeRabbit review findings (atomic 0600 config, cancel guard, HTTPS/no-redirect, cache identity, WS 403/retry) ([0a543fd](https://github.com/DarkseidAM/jellykodi-rs/commit/0a543fdc5cb877f77020f40a21f34e6f597c2881))
+* **auth:** address PR review findings (0600 config, O_EXCL temp, 403 challenge check, user_id normalization) ([52872aa](https://github.com/DarkseidAM/jellykodi-rs/commit/52872aa4521b6f12f39a8bb00bcbc4bf0cc6f67d))
+* **auth:** avoid substring fallback on valid JSON 403 bodies ([898fd1c](https://github.com/DarkseidAM/jellykodi-rs/commit/898fd1c658320f124119000283612338954ca399))
+* **auth:** pass captured token directly into HTTP request headers ([ae6e1db](https://github.com/DarkseidAM/jellykodi-rs/commit/ae6e1db79657a9ff2d27ed3ea62069b4f850615b))
+* **review:** strict post-sync widget retry and split WS 403 reauth test ([f78feae](https://github.com/DarkseidAM/jellykodi-rs/commit/f78feaec76008e94b6a9251c139eeae7a382bcaf))
+* **security:** avoid user_id in probe URL and enforce transport check in is_token_auth_challenge ([0fbb624](https://github.com/DarkseidAM/jellykodi-rs/commit/0fbb624645af7a3898f8470d527ff241c26a83d7))
+* **sync,ws:** use refresh_widgets_prime for post-sync retry, set_last_error on manual resync, and add WS 403 & error-gen tests ([953cc5a](https://github.com/DarkseidAM/jellykodi-rs/commit/953cc5abab63f3ad206eb2a628470d370fe756c8))
+* **sync:** record post-sync widget refresh failure in last_error ([f995d13](https://github.com/DarkseidAM/jellykodi-rs/commit/f995d137a171babbd6dd54cc780193e5941a6794))
+
 ## [0.7.4](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.7.3...v0.7.4) (2026-12-27)
 
 
