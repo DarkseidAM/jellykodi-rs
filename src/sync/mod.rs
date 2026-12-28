@@ -11,7 +11,7 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
     FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
     insert_live_items, open_staging_db, refresh_item_versions, replace_boxset_membership,
-    swap_into_place, update_mapped_item,
+    swap_into_place,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1116,8 +1116,9 @@ async fn delta_sync(
                 state.mark_library_changed();
             }
             if applied {
-                let result = apply_kodisync(client, cfg, state, &items).await?;
+                let res = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
+                let result = res?;
                 structural |= result;
             }
             Ok(DeltaChanges {
@@ -1209,6 +1210,8 @@ async fn apply_kodisync(
     let batch_epoch = state.userdata_epoch();
     let mut structural = false;
     let mut to_insert = Vec::new();
+    let mut to_update: Vec<(JellyfinItem, bool)> = Vec::new();
+    let mut pending_boxsets: Vec<String> = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
     let mut queued_ids = std::collections::HashSet::new();
     let mut sibling_queue = SiblingQueue::default();
@@ -1344,57 +1347,11 @@ async fn apply_kodisync(
                 let kind = item.item_type.as_str();
                 let keep = matches!(kind, "Movie" | "Series" | "Season" | "Episode" | "BoxSet");
                 if known && keep {
-                    let videos_u = videos.clone();
-                    let map_u = map_path.clone();
-                    let client_u = client.clone();
-                    let item_u = item.clone();
-                    let cast_limit = cfg.cast_limit;
                     let needs_versions =
                         matches!(kind, "Movie" | "Episode") && !rebuilt.contains(id);
-                    let res = tokio::task::spawn_blocking(move || -> Result<()> {
-                        update_mapped_item(&videos_u, &map_u, &client_u, &item_u, cast_limit)?;
-                        if needs_versions {
-                            refresh_item_versions(&videos_u, &map_u, &item_u)?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| JellyError::Other(format!("update join: {e}")))
-                    .and_then(|r| r);
-                    match res {
-                        Ok(()) => {
-                            if needs_versions {
-                                rebuilt.insert(id.to_string());
-                            }
-                        }
-                        Err(e) => record_err(JellyError::Other(format!(
-                            "delta update {id} failed: {e}"
-                        ))),
-                    }
+                    to_update.push((item.clone(), needs_versions));
                     if kind == "BoxSet" {
-                        match client.boxset_movie_ids(id).await {
-                            Ok(movie_ids) => {
-                                let videos_b = videos.clone();
-                                let map_b = map_path.clone();
-                                let id_b = id.to_string();
-                                let res = tokio::task::spawn_blocking(move || {
-                                    replace_boxset_membership(&videos_b, &map_b, &id_b, &movie_ids)
-                                })
-                                .await
-                                .map_err(|e| JellyError::Other(format!("boxset join: {e}")))
-                                .and_then(|r| r);
-                                if let Err(e) = res {
-                                    record_err(JellyError::Other(format!(
-                                        "delta boxset membership {id} failed: {e}"
-                                    )));
-                                }
-                            }
-                            Err(e) => {
-                                record_err(JellyError::Other(format!(
-                                    "delta boxset_movie_ids {id} failed: {e}"
-                                )));
-                            }
-                        }
+                        pending_boxsets.push(id.to_string());
                     }
                 }
                 if !known && keep && it.change_type.as_deref() != Some("Removed") {
@@ -1535,6 +1492,7 @@ async fn apply_kodisync(
         }
     }
     // Ensure parent seasons exist before inserting new episodes in a delta batch.
+    let mut parent_fetch_failed = false;
     if let Err(e) = ensure_parent_seasons(
         &mut to_insert,
         &mut queued_ids,
@@ -1543,6 +1501,7 @@ async fn apply_kodisync(
     )
     .await
     {
+        parent_fetch_failed = true;
         record_err(e);
     }
     loop {
@@ -1561,8 +1520,82 @@ async fn apply_kodisync(
         )
         .await
         {
+            parent_fetch_failed = true;
             record_err(e);
             break;
+        }
+    }
+    if parent_fetch_failed {
+        let batch_ids: std::collections::HashSet<String> =
+            to_insert.iter().map(|it| it.id.clone()).collect();
+        let mut kept = Vec::with_capacity(to_insert.len());
+        for it in to_insert {
+            if it.item_type == "Episode" {
+                let season_ok = match it.season_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(sid) => {
+                        batch_ids.contains(sid)
+                            || map_lookup(&map_path, sid).await.ok().flatten().is_some()
+                    }
+                    None => true,
+                };
+                let series_ok = match it.series_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(sid) => {
+                        batch_ids.contains(sid)
+                            || map_lookup(&map_path, sid).await.ok().flatten().is_some()
+                    }
+                    None => true,
+                };
+                if !season_ok || !series_ok {
+                    warn!(
+                        "skipping episode {} because parent season/series could not be resolved",
+                        it.id
+                    );
+                    continue;
+                }
+            }
+            kept.push(it);
+        }
+        to_insert = kept;
+    }
+    if !to_update.is_empty() {
+        let videos_u = videos.clone();
+        let map_u = map_path.clone();
+        let client_u = client.clone();
+        let cast_limit = cfg.cast_limit;
+        let version_ids: std::collections::HashSet<String> = to_update
+            .iter()
+            .filter(|(_, needs)| *needs)
+            .map(|(it, _)| it.id.clone())
+            .collect();
+        let items_u: Vec<JellyfinItem> = to_update.into_iter().map(|(it, _)| it).collect();
+        let res = tokio::task::spawn_blocking(move || -> Result<(Vec<(String, JellyError)>, Vec<(String, JellyError)>)> {
+            let update_errs =
+                schema::update_mapped_items(&videos_u, &map_u, &client_u, &items_u, cast_limit)?;
+            let mut version_errs = Vec::new();
+            for item_u in &items_u {
+                if version_ids.contains(&item_u.id)
+                    && let Err(e) = refresh_item_versions(&videos_u, &map_u, item_u)
+                {
+                    version_errs.push((item_u.id.clone(), e));
+                }
+            }
+            Ok((update_errs, version_errs))
+        })
+        .await
+        .map_err(|e| JellyError::Other(format!("update join: {e}")))
+        .and_then(|r| r);
+        match res {
+            Ok((update_errs, version_errs)) => {
+                for (id, e) in update_errs {
+                    record_err(JellyError::Other(format!("delta update {id} failed: {e}")));
+                }
+                for (id, e) in version_errs {
+                    record_err(JellyError::Other(format!(
+                        "delta refresh_item_versions {id} failed: {e}"
+                    )));
+                }
+            }
+            Err(e) => record_err(JellyError::Other(format!("delta update batch failed: {e}"))),
         }
     }
     to_insert.sort_by_key(|it| match it.item_type.as_str() {
@@ -1587,6 +1620,32 @@ async fn apply_kodisync(
         .await
         {
             record_err(e);
+        }
+    }
+    // Refresh BoxSet memberships after new movies in this batch have been inserted and mapped.
+    for id in pending_boxsets {
+        match client.boxset_movie_ids(&id).await {
+            Ok(movie_ids) => {
+                let videos_b = videos.clone();
+                let map_b = map_path.clone();
+                let id_b = id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    replace_boxset_membership(&videos_b, &map_b, &id_b, &movie_ids)
+                })
+                .await
+                .map_err(|e| JellyError::Other(format!("boxset join: {e}")))
+                .and_then(|r| r);
+                if let Err(e) = res {
+                    record_err(JellyError::Other(format!(
+                        "delta boxset membership {id} failed: {e}"
+                    )));
+                }
+            }
+            Err(e) => {
+                record_err(JellyError::Other(format!(
+                    "delta boxset_movie_ids {id} failed: {e}"
+                )));
+            }
         }
     }
     if let Some(err) = first_err {

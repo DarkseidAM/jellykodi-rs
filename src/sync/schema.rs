@@ -2325,6 +2325,19 @@ fn delete_episode_row(
     for fid in file_ids {
         delete_file_rows(tx, fid)?;
     }
+    tx.execute(
+        "DELETE FROM art WHERE media_id=?1 AND media_type='episode'",
+        params![ep_id],
+    )?;
+    tx.execute(
+        "DELETE FROM rating WHERE media_id=?1 AND media_type='episode'",
+        params![ep_id],
+    )?;
+    tx.execute(
+        "DELETE FROM uniqueid WHERE media_id=?1 AND media_type='episode'",
+        params![ep_id],
+    )?;
+    clear_links(tx, ep_id, "episode")?;
     tx.execute("DELETE FROM episode WHERE idEpisode=?1", params![ep_id])?;
     Ok(())
 }
@@ -2333,6 +2346,7 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
     let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
         return Ok(());
     };
+    let mut child_removals: Vec<(&'static str, i64)> = Vec::new();
     if videos.exists() {
         let mut conn = Connection::open(videos)?;
         conn.busy_timeout(std::time::Duration::from_secs(8))?;
@@ -2361,6 +2375,15 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
                 };
                 for (ep_id, ep_file_id) in episodes {
                     delete_episode_row(&tx, ep_id, ep_file_id)?;
+                    child_removals.push(("episode", ep_id));
+                }
+                let seasons: Vec<i64> = {
+                    let mut stmt = tx.prepare("SELECT idSeason FROM seasons WHERE idShow=?1")?;
+                    let rows = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()?
+                };
+                for season_id in seasons {
+                    child_removals.push(("season", season_id));
                 }
                 tx.execute("DELETE FROM seasons WHERE idShow=?1", params![row.kodi_id])?;
                 tx.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
@@ -2376,6 +2399,7 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
                 };
                 for (ep_id, ep_file_id) in episodes {
                     delete_episode_row(&tx, ep_id, ep_file_id)?;
+                    child_removals.push(("episode", ep_id));
                 }
                 tx.execute("DELETE FROM seasons WHERE idSeason=?1", params![row.kodi_id])?;
             }
@@ -2393,12 +2417,50 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
         }
         tx.commit()?;
     }
+    if !child_removals.is_empty() {
+        MapDb::remove_many_by_kodi(map_path, &child_removals)?;
+    }
     MapDb::remove(map_path, jellyfin_id)?;
     Ok(())
 }
 
-/// Update metadata, art, ratings, uniqueids, and link tables for an already-mapped item.
+/// Update metadata, art, ratings, uniqueids, and link tables for already-mapped items.
+/// Reuses a single `FkCache::resume` across the whole batch to avoid repeated library scans.
 /// Preserves `files.playCount`, `files.lastPlayed`, `files.dateAdded`, `bookmark`, and `movie.idSet`.
+pub fn update_mapped_items(
+    videos: &Path,
+    map_path: &Path,
+    client: &JellyfinClient,
+    items: &[JellyfinItem],
+    cast_limit: usize,
+) -> Result<Vec<(String, crate::error::JellyError)>> {
+    if items.is_empty() || !videos.exists() {
+        return Ok(Vec::new());
+    }
+    let mut mapped: Vec<(MappedRow, &JellyfinItem)> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(row) = MapDb::lookup(map_path, &item.id)? {
+            mapped.push((row, item));
+        }
+    }
+    if mapped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conn = Connection::open(videos)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
+    let mut cache = FkCache::resume(&tx)?;
+    let mut errors = Vec::new();
+    for (row, item) in mapped {
+        if let Err(e) = update_mapped_item_with_cache(&tx, &mut cache, client, &row, item, cast_limit)
+        {
+            errors.push((item.id.clone(), e));
+        }
+    }
+    tx.commit()?;
+    Ok(errors)
+}
+
 pub fn update_mapped_item(
     videos: &Path,
     map_path: &Path,
@@ -2406,16 +2468,21 @@ pub fn update_mapped_item(
     item: &JellyfinItem,
     cast_limit: usize,
 ) -> Result<()> {
-    let Some(row) = MapDb::lookup(map_path, &item.id)? else {
-        return Ok(());
-    };
-    if !videos.exists() {
-        return Ok(());
+    let errors = update_mapped_items(videos, map_path, client, std::slice::from_ref(item), cast_limit)?;
+    if let Some((_, err)) = errors.into_iter().next() {
+        return Err(err);
     }
-    let mut conn = Connection::open(videos)?;
-    conn.busy_timeout(std::time::Duration::from_secs(8))?;
-    let tx = conn.transaction()?;
-    let mut cache = FkCache::resume(&tx)?;
+    Ok(())
+}
+
+fn update_mapped_item_with_cache(
+    tx: &rusqlite::Transaction<'_>,
+    cache: &mut FkCache,
+    client: &JellyfinClient,
+    row: &MappedRow,
+    item: &JellyfinItem,
+    cast_limit: usize,
+) -> Result<()> {
     let providers_present = item
         .provider_ids
         .as_ref()
@@ -2429,9 +2496,9 @@ pub fn update_mapped_item(
                 "DELETE FROM rating WHERE media_id=?1 AND media_type='movie'",
                 params![movie_id],
             )?;
-            let rating_id = insert_rating(&tx, &mut cache, movie_id, "movie", item)?;
+            let rating_id = insert_rating(tx, cache, movie_id, "movie", item)?;
             let uniqueid_text = if providers_present {
-                insert_uniqueid(&tx, &mut cache, movie_id, "movie", item)?
+                insert_uniqueid(tx, cache, movie_id, "movie", item)?
                     .map(|id| id.to_string())
                     .unwrap_or_default()
             } else {
@@ -2512,13 +2579,13 @@ pub fn update_mapped_item(
                 "DELETE FROM art WHERE media_id=?1 AND media_type='movie'",
                 params![movie_id],
             )?;
-            insert_art(&tx, movie_id, "movie", client, item)?;
-            clear_links(&tx, movie_id, "movie")?;
-            insert_cast(&tx, &mut cache, item, movie_id, "movie", cast_limit)?;
-            link_crew(&tx, &mut cache, item, movie_id, "movie")?;
+            insert_art(tx, movie_id, "movie", client, item)?;
+            clear_links(tx, movie_id, "movie")?;
+            insert_cast(tx, cache, item, movie_id, "movie", cast_limit)?;
+            link_crew(tx, cache, item, movie_id, "movie")?;
             link_names(
-                &tx,
-                &mut cache,
+                tx,
+                cache,
                 item.genres.as_deref().unwrap_or(&[]),
                 "genre",
                 "genre_id",
@@ -2526,10 +2593,10 @@ pub fn update_mapped_item(
                 movie_id,
                 "movie",
             )?;
-            link_named_rows(&tx, &mut cache, item.studios.as_deref(), movie_id, "movie")?;
+            link_named_rows(tx, cache, item.studios.as_deref(), movie_id, "movie")?;
             link_names(
-                &tx,
-                &mut cache,
+                tx,
+                cache,
                 item.tags.as_deref().unwrap_or(&[]),
                 "tag",
                 "tag_id",
@@ -2538,8 +2605,8 @@ pub fn update_mapped_item(
                 "movie",
             )?;
             link_names(
-                &tx,
-                &mut cache,
+                tx,
+                cache,
                 item.production_locations.as_deref().unwrap_or(&[]),
                 "country",
                 "country_id",
@@ -2556,19 +2623,19 @@ pub fn update_mapped_item(
                 "DELETE FROM rating WHERE media_id=?1 AND media_type='tvshow'",
                 params![show_id],
             )?;
-            let rating_id = insert_rating(&tx, &mut cache, show_id, "tvshow", item)?;
+            let rating_id = insert_rating(tx, cache, show_id, "tvshow", item)?;
             let (guide, uniqueid_text) = if providers_present {
                 let pairs = provider_pairs(item);
                 let guide = episode_guide_json(&pairs);
                 let uniqueid_id =
-                    insert_uniqueid_pairs(&tx, &mut cache, show_id, "tvshow", &pairs)?;
+                    insert_uniqueid_pairs(tx, cache, show_id, "tvshow", &pairs)?;
                 if let Some(imdb) = pairs
                     .iter()
                     .find(|(k, _)| k == "imdb")
                     .map(|(_, v)| v.clone())
                 {
                     cache.show_imdb.insert(show_id, imdb.clone());
-                    backfill_episode_imdb(&tx, &mut cache, show_id, &imdb)?;
+                    backfill_episode_imdb(tx, cache, show_id, &imdb)?;
                 } else {
                     cache.show_imdb.remove(&show_id);
                 }
@@ -2637,9 +2704,9 @@ pub fn update_mapped_item(
                 "DELETE FROM art WHERE media_id=?1 AND media_type='tvshow'",
                 params![show_id],
             )?;
-            insert_art(&tx, show_id, "tvshow", client, item)?;
-            clear_links(&tx, show_id, "tvshow")?;
-            link_show_meta(&tx, &mut cache, item, show_id, cast_limit)?;
+            insert_art(tx, show_id, "tvshow", client, item)?;
+            clear_links(tx, show_id, "tvshow")?;
+            link_show_meta(tx, cache, item, show_id, cast_limit)?;
         }
         ("season", "Season") => {
             let season_id = row.kodi_id;
@@ -2664,7 +2731,7 @@ pub fn update_mapped_item(
                 "DELETE FROM art WHERE media_id=?1 AND media_type='season'",
                 params![season_id],
             )?;
-            insert_art(&tx, season_id, "season", client, item)?;
+            insert_art(tx, season_id, "season", client, item)?;
         }
         ("episode", "Episode") => {
             let ep_id = row.kodi_id;
@@ -2679,10 +2746,10 @@ pub fn update_mapped_item(
                 "DELETE FROM rating WHERE media_id=?1 AND media_type='episode'",
                 params![ep_id],
             )?;
-            let rating_id = insert_rating(&tx, &mut cache, ep_id, "episode", item)?;
+            let rating_id = insert_rating(tx, cache, ep_id, "episode", item)?;
             let uniqueid_text = if providers_present || cache.show_imdb.contains_key(&show_id) {
                 let ep_pairs = episode_provider_pairs(&cache, show_id, item);
-                insert_uniqueid_pairs(&tx, &mut cache, ep_id, "episode", &ep_pairs)?
+                insert_uniqueid_pairs(tx, cache, ep_id, "episode", &ep_pairs)?
                     .map(|id| id.to_string())
                     .unwrap_or_default()
             } else {
@@ -2718,12 +2785,12 @@ pub fn update_mapped_item(
                 "DELETE FROM art WHERE media_id=?1 AND media_type='episode'",
                 params![ep_id],
             )?;
-            insert_art(&tx, ep_id, "episode", client, item)?;
-            clear_links(&tx, ep_id, "episode")?;
+            insert_art(tx, ep_id, "episode", client, item)?;
+            clear_links(tx, ep_id, "episode")?;
             if cast_limit > 0 {
-                insert_cast(&tx, &mut cache, item, ep_id, "episode", cast_limit)?;
+                insert_cast(tx, cache, item, ep_id, "episode", cast_limit)?;
             }
-            link_crew(&tx, &mut cache, item, ep_id, "episode")?;
+            link_crew(tx, cache, item, ep_id, "episode")?;
         }
         ("set", "BoxSet") => {
             let set_id = row.kodi_id;
@@ -2735,11 +2802,10 @@ pub fn update_mapped_item(
                 "DELETE FROM art WHERE media_id=?1 AND media_type='set'",
                 params![set_id],
             )?;
-            insert_art(&tx, set_id, "set", client, item)?;
+            insert_art(tx, set_id, "set", client, item)?;
         }
         _ => {}
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -3490,6 +3556,34 @@ impl MapDb {
             "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
             params![jellyfin_id],
         );
+        Ok(())
+    }
+
+    pub fn remove_many_by_kodi(path: &Path, targets: &[(&str, i64)]) -> Result<()> {
+        if targets.is_empty() || !path.exists() {
+            return Ok(());
+        }
+        let mut conn = open_map_db(path)?;
+        let tx = conn.transaction()?;
+        for (kind, kodi_id) in targets {
+            let jf_ids: Vec<String> = {
+                let mut stmt =
+                    tx.prepare_cached("SELECT jellyfin_id FROM map WHERE kind=?1 AND kodi_id=?2")?;
+                let rows = stmt.query_map(params![kind, kodi_id], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for jf_id in jf_ids {
+                let _ = tx.execute(
+                    "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
+                    params![jf_id],
+                );
+            }
+            tx.execute(
+                "DELETE FROM map WHERE kind=?1 AND kodi_id=?2",
+                params![kind, kodi_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 }
