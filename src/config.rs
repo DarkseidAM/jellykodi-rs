@@ -131,6 +131,15 @@ impl Config {
             .map_err(|e| JellyError::Config(format!("parse {}: {e}", path.display())))?;
         cfg.config_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         cfg.server_url = cfg.server_url.trim_end_matches('/').to_string();
+        let parsed_url = url::Url::parse(&cfg.server_url)
+            .map_err(|e| JellyError::Config(format!("invalid server_url: {e}")))?;
+        if !matches!(parsed_url.scheme(), "http" | "https")
+            || !parsed_url.host_str().is_some_and(|h| !h.is_empty())
+        {
+            return Err(JellyError::Config(
+                "server_url must use http or https scheme with a non-empty host".into(),
+            ));
+        }
         if cfg.token_cache_path.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
             let dir = path
                 .parent()
@@ -152,6 +161,18 @@ impl Config {
             return Err(JellyError::Config(
                 "access_token or (username and app_password) is required".into(),
             ));
+        }
+        for (field, is_zero) in [
+            ("sync_page_size", cfg.sync_page_size == 0),
+            ("sync_concurrency", cfg.sync_concurrency == 0),
+            ("http_timeout_secs", cfg.http_timeout_secs == 0),
+            ("playback_timeout_secs", cfg.playback_timeout_secs == 0),
+            ("widget_now_timeout_secs", cfg.widget_now_timeout_secs == 0),
+            ("widget_prime_timeout_secs", cfg.widget_prime_timeout_secs == 0),
+        ] {
+            if is_zero {
+                return Err(JellyError::Config(format!("{field} must be > 0")));
+            }
         }
         if cfg.kodisync_publish_delay_secs < 0
             || cfg.kodisync_publish_delay_secs > MAX_KODISYNC_PUBLISH_DELAY_SECS
@@ -416,6 +437,47 @@ mod tests {
             std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
             let err = Config::load(&path).unwrap_err().to_string();
             assert!(err.contains("reauth_"), "{err}");
+        }
+    }
+
+    #[test]
+    fn invalid_server_url_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for bad in ["", "ftp://example.test", "not-a-url", "https://"] {
+            let cfg = Config {
+                user_id: "user".into(),
+                access_token: "token".into(),
+                server_url: bad.into(),
+                ..Config::default()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains("server_url"), "expected server_url error for {bad:?}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn zero_positive_bounds_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = Config {
+            user_id: "user".into(),
+            access_token: "token".into(),
+            ..Config::default()
+        };
+        let cases: Vec<(&str, Config)> = vec![
+            ("sync_page_size", Config { sync_page_size: 0, ..base.clone() }),
+            ("sync_concurrency", Config { sync_concurrency: 0, ..base.clone() }),
+            ("http_timeout_secs", Config { http_timeout_secs: 0, ..base.clone() }),
+            ("playback_timeout_secs", Config { playback_timeout_secs: 0, ..base.clone() }),
+            ("widget_now_timeout_secs", Config { widget_now_timeout_secs: 0, ..base.clone() }),
+            ("widget_prime_timeout_secs", Config { widget_prime_timeout_secs: 0, ..base.clone() }),
+        ];
+        for (field, cfg) in cases {
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains(field), "expected {field} error, got: {err}");
         }
     }
 }
