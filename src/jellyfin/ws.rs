@@ -36,10 +36,9 @@ pub async fn run_websocket_loop(client: JellyfinClient, state: Arc<AppState>) {
         match connect_and_serve(&client, &state, had_disconnect).await {
             Ok((elapsed, saw_message)) => {
                 had_disconnect = true;
+                state.set_online(false);
                 if should_reset_backoff(elapsed, saw_message) {
                     backoff = initial;
-                } else {
-                    state.set_online(false);
                 }
             }
             Err(e) => {

@@ -360,10 +360,16 @@ async fn full_sync_inner(
     if !sibling_sources_complete {
         warn!("full sync left sibling_map_v unset; media source coverage was incomplete");
     }
+    let state_swap = Arc::clone(state);
     let (live_updated, map_result) =
         tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
             let _staging_cleanup = staging_cleanup;
             let live = swap_into_place(&staging_swap, &target_swap)?;
+            if !live {
+                // Record immediately inside the blocking writer so the flag is
+                // set even if the async owner is cancelled during shutdown.
+                state_swap.needs_restart.store(true, Ordering::SeqCst);
+            }
             drop(_staging_cleanup);
             let map_result = MapDb::rebuild_and_finalize(
                 &map_path,

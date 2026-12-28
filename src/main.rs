@@ -114,7 +114,14 @@ async fn main() {
     state.request_cancel();
     ipc_task.abort();
     ws_task.abort();
-    sync_task.abort();
+    if args.ipc_only
+        || (!sync_task.is_finished()
+            && tokio::time::timeout(std::time::Duration::from_secs(10), &mut sync_task)
+                .await
+                .is_err())
+    {
+        sync_task.abort();
+    }
 }
 
 async fn shutdown_signal() {
