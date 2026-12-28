@@ -825,7 +825,14 @@ fn insert_episode(
     cache.next_file += 1;
     let ep_id = cache.next_episode;
     cache.next_episode += 1;
-    let filename = format!("plugin://plugin.video.jellykodi/?mode=play&id={}", item.id);
+    let sources = item.media_sources.clone().unwrap_or_default();
+    let default_source = sources.iter().max_by_key(|s| s.playback_rank());
+    let filename = play_url(
+        &item.id,
+        default_source
+            .filter(|_| sources.len() > 1)
+            .map(|s| s.id.as_str()),
+    );
     let (play_count, last_played, pos) = userdata(item);
     let duration = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let date_added = item_date_added(item);
@@ -896,8 +903,6 @@ fn insert_episode(
         ])?;
     }
     insert_art(tx, ep_id, "episode", client, item)?;
-    let sources = item.media_sources.clone().unwrap_or_default();
-    let default_source = sources.iter().max_by_key(|s| s.playback_rank());
     let default_streams = default_source
         .and_then(|s| s.media_streams.clone())
         .or_else(|| item.media_streams.clone());
@@ -1243,20 +1248,24 @@ fn insert_art(
     client: &JellyfinClient,
     item: &JellyfinItem,
 ) -> Result<()> {
-    let poster = client.image_url(&item.id, "Primary", 720);
-    let fanart = client.image_url(&item.id, "Backdrop", 1920);
-    write_art(tx, media_id, media_type, "poster", &poster)?;
-    write_art(tx, media_id, media_type, "thumb", &poster)?;
-    write_art(tx, media_id, media_type, "fanart", &fanart)?;
-    for (tag, kind) in [
+    if let Some(tag) = image_tag(item, "Primary") {
+        let poster = client.image_url_tagged(&item.id, "Primary", 720, Some(tag));
+        write_art(tx, media_id, media_type, "poster", &poster)?;
+        write_art(tx, media_id, media_type, "thumb", &poster)?;
+    }
+    if let Some(tag) = backdrop_tag(item) {
+        let fanart = client.image_url_tagged(&item.id, "Backdrop", 1920, Some(tag));
+        write_art(tx, media_id, media_type, "fanart", &fanart)?;
+    }
+    for (img_type, kind) in [
         ("Logo", "clearlogo"),
         ("Banner", "banner"),
         ("Disc", "discart"),
         ("Thumb", "landscape"),
         ("Art", "clearart"),
     ] {
-        if has_image(item, tag) {
-            let url = client.image_url(&item.id, tag, 800);
+        if let Some(tag) = image_tag(item, img_type) {
+            let url = client.image_url_tagged(&item.id, img_type, 800, Some(tag));
             write_art(tx, media_id, media_type, kind, &url)?;
         }
     }
@@ -1276,12 +1285,19 @@ fn write_art(
     Ok(())
 }
 
-fn has_image(item: &JellyfinItem, key: &str) -> bool {
+fn image_tag<'a>(item: &'a JellyfinItem, key: &str) -> Option<&'a str> {
     item.image_tags
         .as_ref()
         .and_then(|m| m.get(key))
-        .map(|v| !v.is_null())
-        .unwrap_or(false)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn backdrop_tag(item: &JellyfinItem) -> Option<&str> {
+    item.backdrop_image_tags
+        .as_ref()
+        .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()))
+        .or_else(|| image_tag(item, "Backdrop"))
 }
 
 fn join_list(values: Option<&[String]>) -> String {
@@ -3374,7 +3390,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(!primary.contains("source="), "{primary}");
+        assert_eq!(
+            primary,
+            "plugin://plugin.video.jellykodi/?mode=play&id=ep&source=remux"
+        );
         let versions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM videoversion WHERE media_type='episode'",
@@ -4349,4 +4368,166 @@ mod tests {
         MapDb::rebuild_from_pass(&map_path, 1, &[], "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(MapDb::get_meta(&map_path, "sibling_map_v").unwrap(), None);
     }
+
+    #[test]
+    fn insert_art_skips_missing_primary_and_backdrop_and_appends_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("test_art.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let cfg = Config {
+            server_url: "http://example.invalid:8096".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        let no_art_item = JellyfinItem {
+            id: "no-art".into(),
+            name: "No Art".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        let with_art_item = JellyfinItem {
+            id: "with-art".into(),
+            name: "With Art".into(),
+            item_type: "Movie".into(),
+            image_tags: Some(serde_json::Map::from_iter([
+                ("Primary".into(), serde_json::json!("p-tag")),
+                ("Logo".into(), serde_json::json!("l-tag")),
+            ])),
+            backdrop_image_tags: Some(vec!["b-tag".into()]),
+            ..Default::default()
+        };
+
+        let tx = conn.transaction().unwrap();
+        insert_art(&tx, 1, "movie", &client, &no_art_item).unwrap();
+        insert_art(&tx, 2, "movie", &client, &with_art_item).unwrap();
+        tx.commit().unwrap();
+
+        let no_art_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM art WHERE media_id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(no_art_count, 0);
+
+        let mut stmt = conn
+            .prepare("SELECT type, url FROM art WHERE media_id=2 ORDER BY type")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "clearlogo".into(),
+                    "http://example.invalid:8096/Items/with-art/Images/Logo?maxWidth=800&quality=90&tag=l-tag".into()
+                ),
+                (
+                    "fanart".into(),
+                    "http://example.invalid:8096/Items/with-art/Images/Backdrop?maxWidth=1920&quality=90&tag=b-tag".into()
+                ),
+                (
+                    "poster".into(),
+                    "http://example.invalid:8096/Items/with-art/Images/Primary?maxWidth=720&quality=90&tag=p-tag".into()
+                ),
+                (
+                    "thumb".into(),
+                    "http://example.invalid:8096/Items/with-art/Images/Primary?maxWidth=720&quality=90&tag=p-tag".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn insert_episode_sets_source_on_multiversion_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("test_ep_mv.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let cfg = Config::default();
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        let show = JellyfinItem {
+            id: "show-1".into(),
+            name: "Show".into(),
+            item_type: "Series".into(),
+            ..Default::default()
+        };
+        let season = JellyfinItem {
+            id: "season-1".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-1".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let ep = JellyfinItem {
+            id: "ep-mv".into(),
+            name: "Pilot".into(),
+            item_type: "Episode".into(),
+            series_id: Some("show-1".into()),
+            season_id: Some("season-1".into()),
+            parent_index: Some(1),
+            index_number: Some(1),
+            media_sources: Some(vec![
+                MediaSource {
+                    id: "src-1080".into(),
+                    path: Some("/media/ep.1080p.mkv".into()),
+                    container: Some("mkv".into()),
+                    size: Some(1_000_000),
+                    bitrate: Some(5_000_000),
+                    name: Some("1080p".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![MediaStream {
+                        stream_type: "Video".into(),
+                        width: Some(1920),
+                        height: Some(1080),
+                        codec: Some("h264".into()),
+                        ..Default::default()
+                    }]),
+                },
+                MediaSource {
+                    id: "src-4k".into(),
+                    path: Some("/media/ep.2160p.mkv".into()),
+                    container: Some("mkv".into()),
+                    size: Some(4_000_000),
+                    bitrate: Some(20_000_000),
+                    name: Some("4K".into()),
+                    supports_direct_play: true,
+                    supports_direct_stream: true,
+                    direct_stream_url: None,
+                    transcoding_url: None,
+                    media_streams: Some(vec![MediaStream {
+                        stream_type: "Video".into(),
+                        width: Some(3840),
+                        height: Some(2160),
+                        codec: Some("hevc".into()),
+                        ..Default::default()
+                    }]),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        bulk_insert_items(&mut conn, &mut cache, &client, &[show, season, ep], 0).unwrap();
+
+        let filename: String = conn
+            .query_row(
+                "SELECT f.strFilename FROM episode e JOIN files f ON f.idFile = e.idFile WHERE e.c00 = 'Pilot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            filename,
+            "plugin://plugin.video.jellykodi/?mode=play&id=ep-mv&source=src-4k"
+        );
+    }
 }
+

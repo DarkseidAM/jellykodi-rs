@@ -193,7 +193,7 @@ def render_items(items, content: str = "videos") -> None:
                     tag.setMpaa(mpaa)
                 rating = float(it.get("community_rating") or 0.0)
                 if rating > 0.0:
-                    tag.setRating(rating, 0, "imdb", True)
+                    tag.setRating(rating, 0, "default", True)
                 sort_title = it.get("sort_title") or ""
                 if sort_title:
                     tag.setSortTitle(sort_title)

@@ -419,13 +419,27 @@ impl MediaStream {
     }
 
     pub fn hdr_type(&self) -> String {
-        if self.dv_profile.is_some() {
+        let has_dv_profile = match self.dv_profile.as_ref() {
+            Some(serde_json::Value::Number(n)) => n.as_i64().is_some_and(|v| v > 0),
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("0")
+                    && !trimmed.eq_ignore_ascii_case("none")
+                    && trimmed.parse::<i64>().map_or(true, |v| v > 0)
+            }
+            _ => false,
+        };
+        if has_dv_profile {
             return "dolbyvision".to_string();
         }
         if let Some(ref vrt) = self.video_range_type {
             let u = vrt.to_ascii_uppercase();
             if u.contains("DOVI") {
                 return "dolbyvision".to_string();
+            }
+            if u.contains("HDR10PLUS") || u.contains("HDR10+") {
+                return "hdr10plus".to_string();
             }
             if u.contains("HDR10") {
                 return "hdr10".to_string();
@@ -533,3 +547,55 @@ pub struct KodiSyncQueueItem {
     #[serde(rename = "Type")]
     pub change_type: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hdr_type_ignores_zero_and_null_dv_profile() {
+        for dv in [Some(json!(0)), Some(json!("0")), Some(json!(null))] {
+            let stream = MediaStream {
+                video_range_type: Some("SDR".into()),
+                dv_profile: dv,
+                ..Default::default()
+            };
+            assert_eq!(stream.hdr_type(), "");
+        }
+        let none_str = MediaStream {
+            video_range_type: Some("SDR".into()),
+            dv_profile: Some(json!("none")),
+            ..Default::default()
+        };
+        assert_eq!(none_str.hdr_type(), "");
+    }
+
+    #[test]
+    fn hdr_type_distinguishes_hdr10plus() {
+        let hdr10_plus_word = MediaStream {
+            video_range_type: Some("HDR10Plus".into()),
+            ..Default::default()
+        };
+        assert_eq!(hdr10_plus_word.hdr_type(), "hdr10plus");
+
+        let hdr10_plus_sym = MediaStream {
+            video_range_type: Some("HDR10+".into()),
+            ..Default::default()
+        };
+        assert_eq!(hdr10_plus_sym.hdr_type(), "hdr10plus");
+
+        let hdr10 = MediaStream {
+            video_range_type: Some("HDR10".into()),
+            ..Default::default()
+        };
+        assert_eq!(hdr10.hdr_type(), "hdr10");
+
+        let dv = MediaStream {
+            dv_profile: Some(json!(7)),
+            ..Default::default()
+        };
+        assert_eq!(dv.hdr_type(), "dolbyvision");
+    }
+}
+

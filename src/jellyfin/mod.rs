@@ -857,11 +857,31 @@ impl JellyfinClient {
         }
     }
 
-    pub fn image_url(&self, item_id: &str, image_type: &str, max_width: u32) -> String {
-        format!(
+    pub fn image_url_tagged(
+        &self,
+        item_id: &str,
+        image_type: &str,
+        max_width: u32,
+        tag: Option<&str>,
+    ) -> String {
+        let mut url = format!(
             "{}/Items/{}/Images/{}?maxWidth={}&quality=90",
-            self.base, item_id, image_type, max_width
-        )
+            self.base,
+            urlencoding(item_id),
+            urlencoding(image_type),
+            max_width
+        );
+        if let Some(t) = tag
+            && !t.is_empty()
+        {
+            url.push_str("&tag=");
+            url.push_str(&urlencoding(t));
+        }
+        url
+    }
+
+    pub fn image_url(&self, item_id: &str, image_type: &str, max_width: u32) -> String {
+        self.image_url_tagged(item_id, image_type, max_width, None)
     }
 
     pub fn websocket_url_with_token(&self, token: &str) -> String {
@@ -1249,5 +1269,32 @@ mod tests {
                 ("ep5".into(), "Removed".into()),
             ]
         );
+    }
+
+    #[test]
+    fn image_url_encodes_and_appends_tag() {
+        let cfg = Config {
+            server_url: "http://example.invalid:8096".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+
+        let tagged = client.image_url_tagged("a b/c", "Primary", 600, Some("abc 123"));
+        assert_eq!(
+            tagged,
+            "http://example.invalid:8096/Items/a+b%2Fc/Images/Primary?maxWidth=600&quality=90&tag=abc+123"
+        );
+
+        let none_tag = client.image_url_tagged("a b/c", "Primary", 600, None);
+        assert_eq!(
+            none_tag,
+            "http://example.invalid:8096/Items/a+b%2Fc/Images/Primary?maxWidth=600&quality=90"
+        );
+
+        let empty_tag = client.image_url_tagged("a b/c", "Primary", 600, Some(""));
+        assert_eq!(empty_tag, none_tag);
+
+        let untagged = client.image_url("a b/c", "Primary", 600);
+        assert_eq!(untagged, none_tag);
     }
 }

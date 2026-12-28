@@ -122,12 +122,6 @@ pub async fn resolve_play(
     let duration_secs = item
         .as_ref()
         .and_then(|i| i.runtime_ticks)
-        .or_else(|| source.media_streams.as_ref().and_then(|ms| {
-            ms.iter()
-                .filter(|m| m.stream_type == "Video")
-                .find_map(|m| m.aspect_ratio.as_ref())
-                .map(|_| 0)
-        }))
         .unwrap_or(0)
         / 10_000_000;
 
@@ -250,7 +244,7 @@ pub async fn resolve_play(
         show_landscape: art_if(client, &series_id, series_item.as_ref(), "Thumb", "Thumb", 800),
         show_clearart: art_if(client, &series_id, series_item.as_ref(), "Art", "Art", 800),
         show_clearlogo: art_if(client, &series_id, series_item.as_ref(), "Logo", "Logo", 800),
-        thumb: client.image_url(item_id, "Primary", 640),
+        thumb: art_if(client, item_id, item.as_ref(), "Primary", "Primary", 640),
         next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
@@ -319,7 +313,32 @@ fn next_episode_info(
         show_landscape: art_if(client, &series_id, series, "Thumb", "Thumb", 800),
         show_clearart: art_if(client, &series_id, series, "Art", "Art", 800),
         show_clearlogo: art_if(client, &series_id, series, "Logo", "Logo", 800),
-        thumb: client.image_url(&item.id, "Primary", 640),
+        thumb: art_if(client, &item.id, Some(item), "Primary", "Primary", 640),
+    }
+}
+
+fn item_image_tag<'a>(
+    item: Option<&'a crate::jellyfin::types::JellyfinItem>,
+    tag: &str,
+) -> Option<&'a str> {
+    let it = item?;
+    if tag == "Backdrop" {
+        it.backdrop_image_tags
+            .as_ref()
+            .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()))
+            .or_else(|| {
+                it.image_tags
+                    .as_ref()
+                    .and_then(|m| m.get("Backdrop"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        it.image_tags
+            .as_ref()
+            .and_then(|m| m.get(tag))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -334,18 +353,9 @@ fn art_if(
     if item_id.is_empty() {
         return String::new();
     }
-    let present = item.is_some_and(|it| {
-        if tag == "Backdrop" {
-            it.backdrop_image_tags.as_ref().is_some_and(|t| !t.is_empty())
-                || it.image_tags.as_ref().is_some_and(|m| m.contains_key("Backdrop"))
-        } else {
-            it.image_tags.as_ref().is_some_and(|m| m.contains_key(tag))
-        }
-    });
-    if present {
-        client.image_url(item_id, image_type, width)
-    } else {
-        String::new()
+    match item_image_tag(item, tag) {
+        Some(img_tag) => client.image_url_tagged(item_id, image_type, width, Some(img_tag)),
+        None => String::new(),
     }
 }
 
@@ -932,10 +942,24 @@ mod tests {
         assert_eq!((info.season, info.episode), (Some(0), Some(2)));
         assert_eq!(info.premiered, "2026-08-01");
         assert_eq!((info.runtime, info.play_count, info.rating), (90, 1, 8.5));
-        assert_eq!(info.show_fanart, client.image_url("show", "Backdrop", 1280));
-        assert_eq!(info.show_clearlogo, client.image_url("show", "Logo", 800));
+        assert_eq!(
+            info.show_fanart,
+            client.image_url_tagged("show", "Backdrop", 1280, Some("backdrop"))
+        );
+        assert_eq!(
+            info.show_clearlogo,
+            client.image_url_tagged("show", "Logo", 800, Some("logo"))
+        );
         assert!(info.show_poster.is_empty());
-        assert_eq!(info.thumb, client.image_url("ep-2", "Primary", 640));
+        assert!(info.thumb.is_empty());
+
+        let mut tagged_episode = episode;
+        tagged_episode.image_tags = Some(serde_json::Map::from_iter([("Primary".into(), "ep-p".into())]));
+        let tagged_info = next_episode_info(&client, &tagged_episode, Some(&series));
+        assert_eq!(
+            tagged_info.thumb,
+            client.image_url_tagged("ep-2", "Primary", 640, Some("ep-p"))
+        );
     }
 
     #[test]

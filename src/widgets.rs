@@ -1179,10 +1179,46 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         is_folder,
         is_playable,
         sort_ts,
-        art: KodiArt {
-            poster: client.image_url(poster_id, "Primary", 600),
-            fanart: client.image_url(poster_id, "Backdrop", 1280),
-            thumb: client.image_url(&raw.id, "Primary", 640),
+        art: {
+            let primary_tag = raw
+                .image_tags
+                .as_ref()
+                .and_then(|m| m.get("Primary"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let backdrop_tag = raw
+                .backdrop_image_tags
+                .as_ref()
+                .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()))
+                .or_else(|| {
+                    raw.image_tags
+                        .as_ref()
+                        .and_then(|m| m.get("Backdrop"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                });
+            let (poster, fanart) = if poster_id == raw.id {
+                (
+                    primary_tag
+                        .map(|t| client.image_url_tagged(poster_id, "Primary", 600, Some(t)))
+                        .unwrap_or_default(),
+                    backdrop_tag
+                        .map(|t| client.image_url_tagged(poster_id, "Backdrop", 1280, Some(t)))
+                        .unwrap_or_default(),
+                )
+            } else {
+                (
+                    client.image_url(poster_id, "Primary", 600),
+                    client.image_url(poster_id, "Backdrop", 1280),
+                )
+            };
+            KodiArt {
+                poster,
+                fanart,
+                thumb: primary_tag
+                    .map(|t| client.image_url_tagged(&raw.id, "Primary", 640, Some(t)))
+                    .unwrap_or_default(),
+            }
         },
         streams,
         genres,

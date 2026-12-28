@@ -426,21 +426,18 @@ def test_upnext_art_included_only_when_image_tag_exists(
     recorder.settings["version_prompt"] = "false"
     base = fake_jellyfin.base_url
 
-    # 1) The fixture has no item under the episodes' SeriesId "jf-show-alt",
-    #    so no series art can be resolved: the art dict omits
-    #    poster/fanart/clearlogo and keeps only the always-built thumb.
+    # 1) The fixture has no item under the episodes' SeriesId "jf-show-alt" and
+    #    jf-ep-b carries no Primary ImageTag, so no art URLs are emitted.
     run_plugin({"mode": "play", "id": "jf-ep-b"}, argv3="resume:true")
     current = _decoded_upnext(recorder)["current_episode"]
-    assert current["art"] == {
-        "thumb": f"{base}/Items/jf-ep-b/Images/Primary?maxWidth=640&quality=90",
-    }
+    assert current["art"] == {}
     assert "tvshow.poster" not in current["art"]
     assert "tvshow.fanart" not in current["art"]
     assert "tvshow.clearlogo" not in current["art"]
+    assert "thumb" not in current["art"]
 
-    # 2) With the series item present AND carrying the ImageTags, the same art
-    #    keys appear (playback.rs art_if gates on the tags; default.py
-    #    _episode_art drops only empty values).
+    # 2) With the series item present AND carrying the ImageTags, the tagged
+    #    series art keys appear while thumb stays omitted (jf-ep-b lacks Primary).
     fake_admin.mutate(
         "add_item",
         item={
@@ -469,12 +466,11 @@ def test_upnext_art_included_only_when_image_tag_exists(
     run_plugin({"mode": "play", "id": "jf-ep-b"}, argv3="resume:true")
     current = _decoded_upnext(recorder)["current_episode"]
     assert current["art"] == {
-        "tvshow.poster": f"{base}/Items/jf-show-alt/Images/Primary?maxWidth=600&quality=90",
-        "thumb": f"{base}/Items/jf-ep-b/Images/Primary?maxWidth=640&quality=90",
-        "tvshow.fanart": f"{base}/Items/jf-show-alt/Images/Backdrop?maxWidth=1280&quality=90",
-        "tvshow.landscape": f"{base}/Items/jf-show-alt/Images/Thumb?maxWidth=800&quality=90",
-        "tvshow.clearart": f"{base}/Items/jf-show-alt/Images/Art?maxWidth=800&quality=90",
-        "tvshow.clearlogo": f"{base}/Items/jf-show-alt/Images/Logo?maxWidth=800&quality=90",
+        "tvshow.poster": f"{base}/Items/jf-show-alt/Images/Primary?maxWidth=600&quality=90&tag=jf-img-alt-p",
+        "tvshow.fanart": f"{base}/Items/jf-show-alt/Images/Backdrop?maxWidth=1280&quality=90&tag=jf-img-alt-b",
+        "tvshow.landscape": f"{base}/Items/jf-show-alt/Images/Thumb?maxWidth=800&quality=90&tag=jf-img-alt-t",
+        "tvshow.clearart": f"{base}/Items/jf-show-alt/Images/Art?maxWidth=800&quality=90&tag=jf-img-alt-a",
+        "tvshow.clearlogo": f"{base}/Items/jf-show-alt/Images/Logo?maxWidth=800&quality=90&tag=jf-img-alt-l",
     }
 
 
