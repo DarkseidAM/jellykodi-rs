@@ -211,6 +211,7 @@ pub struct AppState {
     pub kodi_pid: AtomicU64,
     pub library_gen: AtomicU64,
     pub last_error: RwLock<Option<String>>,
+    last_error_gen: AtomicU64,
     pub last_full_sync: RwLock<Option<String>>,
     pub library_items: RwLock<u64>,
     /// Pre-serialized JSON arrays keyed by widget name.
@@ -292,6 +293,7 @@ impl AppState {
             kodi_pid: AtomicU64::new(0),
             library_gen: AtomicU64::new(0),
             last_error: RwLock::new(None),
+            last_error_gen: AtomicU64::new(0),
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
             widgets: RwLock::new(HashMap::new()),
@@ -329,6 +331,25 @@ impl AppState {
             tuning,
             started_at: Instant::now(),
         })
+    }
+
+    pub async fn set_last_error(&self, msg: String) -> u64 {
+        let mut guard = self.last_error.write().await;
+        *guard = Some(msg);
+        self.last_error_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub async fn clear_last_error(&self) {
+        let mut guard = self.last_error.write().await;
+        *guard = None;
+        self.last_error_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub async fn clear_last_error_if_gen(&self, expected_gen: u64) {
+        let mut guard = self.last_error.write().await;
+        if self.last_error_gen.load(Ordering::SeqCst) == expected_gen {
+            *guard = None;
+        }
     }
 
     /// Timing knobs fixed at construction.
@@ -1576,5 +1597,21 @@ mod tests {
 
         drop(guard);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn last_error_gen_prevents_stale_retry_from_clearing_newer_identical_error() {
+        let state = AppState::new();
+        let gen1 = state.set_last_error("timeout".into()).await;
+        let gen2 = state.set_last_error("timeout".into()).await;
+        assert_ne!(gen1, gen2);
+
+        // Older retry must not clear the newer error even with identical text.
+        state.clear_last_error_if_gen(gen1).await;
+        assert_eq!(state.last_error.read().await.as_deref(), Some("timeout"));
+
+        // Matching generation clears it.
+        state.clear_last_error_if_gen(gen2).await;
+        assert!(state.last_error.read().await.is_none());
     }
 }

@@ -89,6 +89,26 @@ class FakeJellyfin:
         self._server_loop: asyncio.AbstractEventLoop | None = None
         self._ready = threading.Event()
         self._startup_error: BaseException | None = None
+        self.auth_enforced: bool = False
+        self.auth_username: str = ""
+        self.auth_app_password: str = ""
+        self.auth_user_id: str = "u1"
+        self.valid_tokens: set[str] = set()
+        self._token_counter: int = 0
+
+    def mint_token(self) -> str:
+        self._token_counter += 1
+        token = f"e2e-minted-{self._token_counter}"
+        self.valid_tokens.add(token)
+        return token
+
+    def auth_state(self) -> dict:
+        return {
+            "enforced": self.auth_enforced,
+            "username": self.auth_username,
+            "user_id": self.auth_user_id,
+            "valid_tokens": sorted(self.valid_tokens),
+        }
 
     @property
     def ws_client_count(self) -> int:
@@ -145,6 +165,12 @@ class FakeJellyfin:
         self.requests.clear()
         self.ws_messages.clear()
         self.session_reports.clear()
+        self.auth_enforced = False
+        self.auth_username = ""
+        self.auth_app_password = ""
+        self.auth_user_id = "u1"
+        self.valid_tokens.clear()
+        self._token_counter = 0
 
     def next_play_session_id(self, item_id: str) -> str:
         self._ps_counter += 1
@@ -252,6 +278,16 @@ def _fake(request: web.Request) -> FakeJellyfin:
     return request.app[FAKE_KEY]
 
 
+def _extract_token(request: web.Request) -> str | None:
+    auth = request.headers.get("Authorization")
+    if auth:
+        tokens = [t.strip() for t in _TOKEN_RE.findall(auth) if t.strip()]
+        if tokens:
+            return tokens[0]
+    api_key = request.query.get("ApiKey", "").strip()
+    return api_key or None
+
+
 def _middleware(fake: FakeJellyfin):
     @web.middleware
     async def middleware(request: web.Request, handler):
@@ -260,17 +296,29 @@ def _middleware(fake: FakeJellyfin):
         admin = request.path.startswith("/__admin/")
         if not admin:
             body = await request.read() if request.can_read_body else b""
+            auth = request.headers.get("Authorization")
             fake.requests.append(
                 {
                     "method": request.method,
                     "path": request.path,
                     "query": dict(request.query),
                     "body": _parse_body(body),
+                    "authorization": auth,
                 }
             )
-            auth = request.headers.get("Authorization")
-            if auth is not None and not _valid_auth(auth):
-                return web.json_response({"Error": "invalid Authorization header"}, status=401)
+            if auth is not None:
+                if request.path == "/Users/AuthenticateByName":
+                    if not _MEDIA_BROWSER_RE.match(auth):
+                        return web.json_response({"Error": "invalid Authorization header"}, status=401)
+                elif not _valid_auth(auth):
+                    return web.json_response({"Error": "invalid Authorization header"}, status=401)
+            if fake.auth_enforced and request.path not in (
+                "/System/Info/Public",
+                "/Users/AuthenticateByName",
+            ):
+                token = _extract_token(request)
+                if not token or token not in fake.valid_tokens:
+                    return web.json_response({"twoFactorRequired": True}, status=403)
             status = None
             faults, release_generation = fake.faults.matching_snapshot(request.path)
             for fault in faults:
@@ -392,6 +440,17 @@ async def playback_info(request: web.Request) -> web.Response:
 
     sources = [copy.deepcopy(s) for s in item.get("MediaSources") or []]
     sources.append(_transcode_source(item, sources, play_session_id))
+    if fake.auth_enforced:
+        token = _extract_token(request) or ""
+        if token:
+            from urllib.parse import quote
+            q = f"ApiKey={quote(token, safe='')}"
+            for src in sources:
+                for key in ("DirectStreamUrl", "TranscodingUrl"):
+                    url = src.get(key)
+                    if isinstance(url, str) and url and "ApiKey=" not in url:
+                        sep = "&" if "?" in url else "?"
+                        src[key] = f"{url}{sep}{q}"
     return web.json_response({"MediaSources": sources, "PlaySessionId": play_session_id})
 
 
@@ -579,10 +638,36 @@ async def subtitle_stream(request: web.Request) -> web.Response:
     return web.Response(body=b"\x00jf", content_type="application/octet-stream")
 
 
+async def authenticate_by_name(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    body = (await _json_body(request)) or {}
+    username = body.get("Username")
+    pw = body.get("Pw")
+    if (
+        not fake.auth_username
+        or not fake.auth_app_password
+        or username != fake.auth_username
+        or pw != fake.auth_app_password
+    ):
+        return web.json_response({"Error": "Invalid username or password"}, status=401)
+    token = fake.mint_token()
+    return web.json_response(
+        {
+            "User": {"Id": fake.auth_user_id, "Name": fake.auth_username},
+            "AccessToken": token,
+            "ServerId": "jf-server",
+            "SessionInfo": {},
+        }
+    )
+
+
 async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     fake = _fake(request)
     # JF 12: capital-A ApiKey= only.
-    if not request.query.get("ApiKey", ""):
+    api_key = request.query.get("ApiKey", "")
+    if fake.auth_enforced and api_key not in fake.valid_tokens:
+        return web.json_response({"twoFactorRequired": True}, status=403)
+    if not api_key:
         return web.Response(status=400, text="missing ApiKey")
     ws = web.WebSocketResponse(autoping=True)
     await ws.prepare(request)
@@ -611,6 +696,8 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
 def _routes() -> list:
     return [
         web.get("/System/Info/Public", system_info),
+        web.get("/System/Info", system_info),
+        web.post("/Users/AuthenticateByName", authenticate_by_name),
         web.get("/Users/{uid}/Items", user_items),
         # Latest must be registered before the {id} route.
         web.get("/Users/{uid}/Items/Latest", user_items_latest),

@@ -7,10 +7,12 @@
 pub mod types;
 pub mod ws;
 
+use crate::auth::{AuthStatus, DeviceInfo, TokenStore};
 use crate::config::Config;
 use crate::error::{JellyError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::Client;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 use types::*;
@@ -95,12 +97,29 @@ pub fn sibling_version_ids(
 #[derive(Clone)]
 pub struct JellyfinClient {
     http: Client,
+    auth_http: Client,
     base: String,
     user_id: String,
-    token: String,
+    auth: Arc<TokenStore>,
     device_id: String,
     device_name: String,
     playback_timeout: Duration,
+}
+
+pub(crate) fn is_two_factor_challenge(body: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => v.get("twoFactorRequired").and_then(|b| b.as_bool()) == Some(true),
+        Err(_) => body.contains("twoFactorRequired"),
+    }
+}
+
+fn map_status(status: reqwest::StatusCode, url: &str, body: String) -> JellyError {
+    let code = status.as_u16();
+    if code == 401 || (code == 403 && is_two_factor_challenge(&body)) {
+        JellyError::Unauthorized { status: code, body }
+    } else {
+        JellyError::Api(format!("{status} {url}: {body}"))
+    }
 }
 
 impl JellyfinClient {
@@ -112,19 +131,35 @@ impl JellyfinClient {
             .http1_only()
             .use_rustls_tls()
             .build()?;
+        let auth_http = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
+            .use_rustls_tls()
+            .build()?;
         Ok(Self {
             http,
+            auth_http,
             base: cfg.base_url().to_string(),
             user_id: cfg.user_id.clone(),
-            token: cfg.access_token.clone(),
+            auth: Arc::new(TokenStore::new(cfg)),
             device_id: cfg.device_id.clone(),
             device_name: cfg.device_name.clone(),
             playback_timeout: Duration::from_secs(cfg.playback_timeout_secs),
         })
     }
 
+    fn device_info(&self) -> DeviceInfo {
+        DeviceInfo {
+            client_name: CLIENT_NAME.to_string(),
+            device_name: self.device_name.clone(),
+            device_id: self.device_id.clone(),
+            client_version: CLIENT_VERSION.to_string(),
+        }
+    }
+
     /// Jellyfin 12 MediaBrowser Authorization header (values URL-encoded).
-    pub fn authorization_header(&self) -> String {
+    pub fn authorization_header_with_token(&self, token: &str) -> String {
         let enc = |s: &str| form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
         format!(
             "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
@@ -132,40 +167,156 @@ impl JellyfinClient {
             enc(&self.device_name),
             enc(&self.device_id),
             enc(CLIENT_VERSION),
-            enc(&self.token),
+            enc(token),
         )
     }
 
-    fn headers(&self) -> Result<HeaderMap> {
+    pub fn authorization_header(&self) -> String {
+        let token = self.token();
+        self.authorization_header_with_token(&token)
+    }
+
+    fn headers_with_token(&self, token: &str) -> Result<HeaderMap> {
         let mut h = HeaderMap::new();
         h.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&self.authorization_header())
+            HeaderValue::from_str(&self.authorization_header_with_token(token))
                 .map_err(|e| JellyError::Other(format!("auth header: {e}")))?,
         );
         Ok(h)
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn token(&self) -> String {
+        self.auth.token()
+    }
+
+    pub fn auth_status(&self) -> AuthStatus {
+        self.auth.status()
+    }
+
+    pub(crate) fn can_reauth(&self) -> bool {
+        self.auth.can_reauth()
+    }
+
+    pub(crate) async fn note_rejected_after_refresh(&self, rejected_token: &str, status_code: u16) {
+        self.auth
+            .note_rejected_after_refresh(rejected_token, status_code)
+            .await;
+    }
+
+    pub(crate) async fn is_token_auth_challenge(&self, token: &str) -> bool {
+        if crate::auth::validate_credential_transport(&self.base).is_err() {
+            return false;
+        }
+        let Ok(headers) = self.headers_with_token(token) else {
+            return false;
+        };
+        let url = format!("{}/System/Info", self.base);
+        let Ok(resp) = self
+            .auth_http
+            .get(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        else {
+            return false;
+        };
+        let code = resp.status().as_u16();
+        if code == 401 {
+            return true;
+        }
+        if code == 403 {
+            let body = resp.text().await.unwrap_or_default();
+            return is_two_factor_challenge(&body);
+        }
+        false
+    }
+
+    pub async fn ensure_token(&self) -> Result<()> {
+        if self.token().is_empty() && self.auth.can_reauth() {
+            let dev = self.device_info();
+            self.auth
+                .reauthenticate("", &self.auth_http, &self.base, &dev)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn reauth_after_unauthorized(&self, failed_token: &str) -> Result<bool> {
+        let dev = self.device_info();
+        self.auth
+            .reauthenticate(failed_token, &self.auth_http, &self.base, &dev)
+            .await
     }
 
     pub fn base_url(&self) -> &str {
         &self.base
     }
 
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
+    async fn get_json_once<T: serde::de::DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        token: &str,
+    ) -> Result<T> {
         let url = format!("{}{}", self.base, path_and_query);
         let resp = self
             .http
             .get(&url)
-            .headers(self.headers()?)
+            .headers(self.headers_with_token(token)?)
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(JellyError::Api(format!("{status} {url}: {body}")));
+            return Err(map_status(status, &url, body));
+        }
+        let bytes = resp.bytes().await?;
+        let parsed = serde_json::from_slice(&bytes)?;
+        Ok(parsed)
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path_and_query: &str) -> Result<T> {
+        let token_used = self.token();
+        match self.get_json_once(path_and_query, &token_used).await {
+            Err(JellyError::Unauthorized { status, body }) if self.auth.can_reauth() => {
+                if !self.reauth_after_unauthorized(&token_used).await? {
+                    return Err(JellyError::Unauthorized { status, body });
+                }
+                let retry_token = self.token();
+                match self.get_json_once(path_and_query, &retry_token).await {
+                    Err(e @ JellyError::Unauthorized { status, .. }) => {
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
+                        Err(e)
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    async fn post_json_once<T: serde::de::DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        timeout: Option<Duration>,
+        token: &str,
+    ) -> Result<T> {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self
+            .http
+            .post(&url)
+            .headers(self.headers_with_token(token)?)
+            .json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_status(status, &url, body));
         }
         let bytes = resp.bytes().await?;
         let parsed = serde_json::from_slice(&bytes)?;
@@ -178,37 +329,71 @@ impl JellyfinClient {
         body: &B,
         timeout: Option<Duration>,
     ) -> Result<T> {
-        let url = format!("{}{}", self.base, path);
-        let mut req = self.http.post(&url).headers(self.headers()?).json(body);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
+        let token_used = self.token();
+        match self.post_json_once(path, body, timeout, &token_used).await {
+            Err(JellyError::Unauthorized { status, body: err_body }) if self.auth.can_reauth() => {
+                if !self.reauth_after_unauthorized(&token_used).await? {
+                    return Err(JellyError::Unauthorized {
+                        status,
+                        body: err_body,
+                    });
+                }
+                let retry_token = self.token();
+                match self.post_json_once(path, body, timeout, &retry_token).await {
+                    Err(e @ JellyError::Unauthorized { status, .. }) => {
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
+                        Err(e)
+                    }
+                    other => other,
+                }
+            }
+            other => other,
         }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(JellyError::Api(format!("{status} {url}: {body}")));
-        }
-        let bytes = resp.bytes().await?;
-        let parsed = serde_json::from_slice(&bytes)?;
-        Ok(parsed)
     }
 
-    async fn post_empty(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+    async fn post_empty_once(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        token: &str,
+    ) -> Result<()> {
         let url = format!("{}{}", self.base, path);
         let resp = self
             .http
             .post(&url)
-            .headers(self.headers()?)
+            .headers(self.headers_with_token(token)?)
             .json(body)
             .send()
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(JellyError::Api(format!("{status} {url}: {text}")));
+            return Err(map_status(status, &url, text));
         }
         Ok(())
+    }
+
+    async fn post_empty(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+        let token_used = self.token();
+        match self.post_empty_once(path, body, &token_used).await {
+            Err(JellyError::Unauthorized { status, body: err_body }) if self.auth.can_reauth() => {
+                if !self.reauth_after_unauthorized(&token_used).await? {
+                    return Err(JellyError::Unauthorized {
+                        status,
+                        body: err_body,
+                    });
+                }
+                let retry_token = self.token();
+                match self.post_empty_once(path, body, &retry_token).await {
+                    Err(e @ JellyError::Unauthorized { status, .. }) => {
+                        self.auth.note_rejected_after_refresh(&retry_token, status).await;
+                        Err(e)
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -360,7 +545,7 @@ impl JellyfinClient {
             attempts += 1;
             match self.get_json(&q).await {
                 Ok(env) => return Ok(env),
-                Err(e) if attempts < 4 => {
+                Err(e) if attempts < 4 && !matches!(e, JellyError::Unauthorized { .. }) => {
                     warn!(
                         attempt = attempts,
                         error = %e,
@@ -659,7 +844,7 @@ impl JellyfinClient {
         );
         match self.get_json(&q).await {
             Ok(v) => Ok(v),
-            Err(_) => {
+            Err(e) if !matches!(e, JellyError::Unauthorized { .. }) => {
                 // Some builds expose lowercase plugin route variants.
                 let q2 = format!(
                     "/Jellyfin.Plugin.KodiSyncQueue/{}/getItems?LastUpdateDT={}",
@@ -668,6 +853,7 @@ impl JellyfinClient {
                 );
                 self.get_json(&q2).await
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -678,7 +864,7 @@ impl JellyfinClient {
         )
     }
 
-    pub fn websocket_url(&self) -> String {
+    pub fn websocket_url_with_token(&self, token: &str) -> String {
         let ws_base = if self.base.starts_with("https://") {
             self.base.replacen("https://", "wss://", 1)
         } else {
@@ -688,9 +874,14 @@ impl JellyfinClient {
         format!(
             "{}/socket?ApiKey={}&DeviceId={}",
             ws_base.trim_end_matches('/'),
-            urlencoding(&self.token),
+            urlencoding(token),
             urlencoding(&self.device_id)
         )
+    }
+
+    pub fn websocket_url(&self) -> String {
+        let token = self.token();
+        self.websocket_url_with_token(&token)
     }
 }
 
@@ -791,6 +982,104 @@ mod tests {
         assert!(u.starts_with("wss://"));
         assert!(u.contains("ApiKey=abc"));
         assert!(!u.contains("api_key="));
+    }
+
+    #[test]
+    fn map_status_maps_401_and_403_challenge_to_unauthorized() {
+        let e401 = map_status(reqwest::StatusCode::UNAUTHORIZED, "http://jf/x", "no".into());
+        assert!(matches!(e401, JellyError::Unauthorized { status: 401, .. }));
+
+        let e403_2fa = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"twoFactorRequired":true}"#.into(),
+        );
+        assert!(matches!(e403_2fa, JellyError::Unauthorized { status: 403, .. }));
+
+        let e403_perm = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"Error":"Forbidden"}"#.into(),
+        );
+        assert!(matches!(e403_perm, JellyError::Api(_)));
+
+        let e403_false = map_status(
+            reqwest::StatusCode::FORBIDDEN,
+            "http://jf/x",
+            r#"{"twoFactorRequired":false}"#.into(),
+        );
+        assert!(matches!(e403_false, JellyError::Api(_)));
+
+        let e500 = map_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "http://jf/x", "err".into());
+        assert!(matches!(e500, JellyError::Api(_)));
+    }
+
+    #[tokio::test]
+    async fn once_helpers_send_captured_token_when_store_rotates_concurrently() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut seen_auths = Vec::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                seen_auths.push(auth_line);
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen_auths
+        });
+
+        let cfg = Config {
+            access_token: "live-tok".into(),
+            user_id: "uid".into(),
+            server_url: format!("http://{addr}"),
+            device_id: "d1".into(),
+            ..Config::default()
+        };
+        let c = JellyfinClient::new(&cfg).unwrap();
+
+        // Even though store currently holds "live-tok", passing "captured-tok"
+        // into get_json_once / post_json_once / post_empty_once must send "captured-tok".
+        let _ = c.get_json_once::<serde_json::Value>("/x", "captured-tok").await;
+        let _ = c
+            .post_json_once::<serde_json::Value, _>("/y", &serde_json::json!({}), None, "captured-tok")
+            .await;
+        let _ = c
+            .post_empty_once("/z", &serde_json::json!({}), "captured-tok")
+            .await;
+
+        let seen = srv.await.unwrap();
+        assert_eq!(seen.len(), 3);
+        for hdr in seen {
+            assert!(hdr.contains("Token=\"captured-tok\""), "{hdr}");
+            assert!(!hdr.contains("Token=\"live-tok\""), "{hdr}");
+        }
+    }
+
+    #[test]
+    fn websocket_url_with_token_uses_given_token() {
+        let cfg = Config {
+            access_token: "old".into(),
+            user_id: "uid".into(),
+            server_url: "https://jellyfin.example".into(),
+            device_id: "d1".into(),
+            ..Config::default()
+        };
+        let c = JellyfinClient::new(&cfg).unwrap();
+        let u = c.websocket_url_with_token("rotated");
+        assert!(u.contains("ApiKey=rotated"));
+        assert!(!u.contains("ApiKey=old"));
     }
 
     #[test]

@@ -3,13 +3,21 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const MAX_WS_RECONNECT_MS: u64 = 3_600_000;
+const MAX_REAUTH_BACKOFF_MS: u64 = 3_600_000;
 const MAX_KODISYNC_PUBLISH_DELAY_SECS: i64 = 3_600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
     pub user_id: String,
+    #[serde(default)]
     pub access_token: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub app_password: Option<String>,
+    #[serde(default)]
+    pub token_cache_path: Option<PathBuf>,
     pub device_id: String,
     pub device_name: String,
     /// Unix socket for IPC with the Kodi Python shim.
@@ -39,9 +47,17 @@ pub struct Config {
     /// Maximum WebSocket reconnect backoff.
     #[serde(default = "default_ws_reconnect_max_ms")]
     pub ws_reconnect_max_ms: u64,
+    /// Initial failed re-auth retry delay.
+    #[serde(default = "default_reauth_initial_backoff_ms")]
+    pub reauth_initial_backoff_ms: u64,
+    /// Maximum re-auth retry delay.
+    #[serde(default = "default_reauth_max_backoff_ms")]
+    pub reauth_max_backoff_ms: u64,
     /// KodiSyncQueue publish delay subtracted from delta checkpoints.
     #[serde(default = "default_kodisync_publish_delay_secs")]
     pub kodisync_publish_delay_secs: i64,
+    #[serde(skip)]
+    pub config_mtime: Option<std::time::SystemTime>,
 }
 
 fn default_widget_now_timeout_secs() -> u64 {
@@ -60,6 +76,14 @@ fn default_ws_reconnect_max_ms() -> u64 {
     60_000
 }
 
+fn default_reauth_initial_backoff_ms() -> u64 {
+    2000
+}
+
+fn default_reauth_max_backoff_ms() -> u64 {
+    300_000
+}
+
 fn default_kodisync_publish_delay_secs() -> i64 {
     5
 }
@@ -71,6 +95,9 @@ impl Default for Config {
             server_url: "https://jellyfin.example.com".into(),
             user_id: String::new(),
             access_token: String::new(),
+            username: None,
+            app_password: None,
+            token_cache_path: None,
             device_id: uuid::Uuid::new_v4().to_string(),
             device_name: "CoreELEC".into(),
             socket_path: addon_data.join("jellykodi.sock"),
@@ -88,7 +115,10 @@ impl Default for Config {
             widget_prime_timeout_secs: default_widget_prime_timeout_secs(),
             ws_reconnect_initial_ms: default_ws_reconnect_initial_ms(),
             ws_reconnect_max_ms: default_ws_reconnect_max_ms(),
+            reauth_initial_backoff_ms: default_reauth_initial_backoff_ms(),
+            reauth_max_backoff_ms: default_reauth_max_backoff_ms(),
             kodisync_publish_delay_secs: default_kodisync_publish_delay_secs(),
+            config_mtime: None,
         }
     }
 }
@@ -99,10 +129,28 @@ impl Config {
             .map_err(|e| JellyError::Config(format!("read {}: {e}", path.display())))?;
         let mut cfg: Config = serde_json::from_str(&raw)
             .map_err(|e| JellyError::Config(format!("parse {}: {e}", path.display())))?;
+        cfg.config_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         cfg.server_url = cfg.server_url.trim_end_matches('/').to_string();
-        if cfg.access_token.is_empty() || cfg.user_id.is_empty() {
+        if cfg.token_cache_path.as_ref().is_none_or(|p| p.as_os_str().is_empty()) {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            cfg.token_cache_path = Some(dir.join("token_cache.json"));
+        }
+        if cfg.user_id.is_empty() {
+            return Err(JellyError::Config("user_id is required".into()));
+        }
+        let has_user = cfg.username.as_deref().is_some_and(|s| !s.is_empty());
+        let has_pass = cfg.app_password.as_deref().is_some_and(|s| !s.is_empty());
+        if has_user != has_pass {
             return Err(JellyError::Config(
-                "user_id and access_token are required".into(),
+                "username and app_password must be set together".into(),
+            ));
+        }
+        if cfg.access_token.is_empty() && !(has_user && has_pass) {
+            return Err(JellyError::Config(
+                "access_token or (username and app_password) is required".into(),
             ));
         }
         if cfg.kodisync_publish_delay_secs < 0
@@ -122,6 +170,15 @@ impl Config {
         {
             return Err(JellyError::Config(format!(
                 "ws_reconnect_initial_ms and ws_reconnect_max_ms must be <= {MAX_WS_RECONNECT_MS}"
+            )));
+        }
+        if cfg.reauth_initial_backoff_ms == 0
+            || cfg.reauth_max_backoff_ms == 0
+            || cfg.reauth_initial_backoff_ms > cfg.reauth_max_backoff_ms
+            || cfg.reauth_max_backoff_ms > MAX_REAUTH_BACKOFF_MS
+        {
+            return Err(JellyError::Config(format!(
+                "reauth_initial_backoff_ms and reauth_max_backoff_ms must satisfy 1 <= initial <= max <= {MAX_REAUTH_BACKOFF_MS}"
             )));
         }
         Ok(cfg)
@@ -283,5 +340,82 @@ mod tests {
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"server_url":"https://x","user_id":"u","access_token":"t"}"#).unwrap();
         assert!(Config::load(&path).is_err());
+    }
+
+    #[test]
+    fn auth_fields_parse_and_derive_token_cache_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            user_id: "user".into(),
+            username: Some("alice".into()),
+            app_password: Some("app-pw".into()),
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.username.as_deref(), Some("alice"));
+        assert_eq!(loaded.app_password.as_deref(), Some("app-pw"));
+        assert_eq!(loaded.token_cache_path, Some(dir.path().join("token_cache.json")));
+        assert_eq!(loaded.reauth_initial_backoff_ms, 2000);
+        assert_eq!(loaded.reauth_max_backoff_ms, 300_000);
+        assert!(loaded.config_mtime.is_some());
+    }
+
+    #[test]
+    fn missing_both_token_and_credentials_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            user_id: "user".into(),
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(err.contains("access_token"), "{err}");
+    }
+
+    #[test]
+    fn partial_credentials_are_rejected() {
+        for (u, p) in [(Some("alice"), None), (None, Some("pw")), (Some("alice"), Some(""))] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let cfg = Config {
+                user_id: "user".into(),
+                access_token: "tok".into(),
+                username: u.map(str::to_string),
+                app_password: p.map(str::to_string),
+                ..Config::default()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains("username and app_password"), "{err}");
+        }
+    }
+
+    #[test]
+    fn reauth_backoff_bounds_are_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let base = Config {
+            user_id: "user".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        for (initial, max) in [
+            (0, 1000),
+            (1000, 0),
+            (5000, 1000),
+            (1000, MAX_REAUTH_BACKOFF_MS + 1),
+        ] {
+            let cfg = Config {
+                reauth_initial_backoff_ms: initial,
+                reauth_max_backoff_ms: max,
+                ..base.clone()
+            };
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let err = Config::load(&path).unwrap_err().to_string();
+            assert!(err.contains("reauth_"), "{err}");
+        }
     }
 }

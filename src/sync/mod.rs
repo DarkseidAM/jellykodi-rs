@@ -71,21 +71,15 @@ impl Drop for StagingCleanup<'_> {
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
-        let recorded = e.to_string();
-        *state.last_error.write().await = Some(recorded.clone());
+        let err_gen = state.set_last_error(e.to_string()).await;
         // A cold cache on a slow server can exceed the interactive 25s budget.
         // Retry with the startup budget and clear only the error recorded by
-        // this attempt, so unrelated failures survive.
+        // this attempt, so unrelated or newer failures survive.
         let client = client.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             match widgets::refresh_widgets_prime(&client, &state, WidgetScope::Full).await {
-                Ok(()) => {
-                    let mut last = state.last_error.write().await;
-                    if last.as_deref() == Some(recorded.as_str()) {
-                        *last = None;
-                    }
-                }
+                Ok(()) => state.clear_last_error_if_gen(err_gen).await,
                 Err(e) => warn!("initial widget retry failed: {e}"),
             }
         });
@@ -99,7 +93,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             state.request_resync();
         } else if let Err(e) = full_sync(&client, &cfg, &state).await {
             warn!("initial full sync failed: {e}");
-            *state.last_error.write().await = Some(e.to_string());
+            state.set_last_error(e.to_string()).await;
         }
     }
 
@@ -173,7 +167,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                         Err(e) => {
                             warn!("manual full sync failed: {e}");
-                            *state.last_error.write().await = Some(e.to_string());
+                            state.set_last_error(e.to_string()).await;
                         }
                     }
                 }
@@ -391,7 +385,7 @@ async fn full_sync_inner(
     map_result?;
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
-    *state.last_error.write().await = None;
+    state.clear_last_error().await;
     info!(
         live_updated,
         "full sync complete items≈{total_seen} (roots={n1} seasons={n2} episodes={n3}) -> {}",
@@ -401,10 +395,14 @@ async fn full_sync_inner(
         // A slow widget endpoint must not leave the cache stale after a
         // successful sync; retry once in the background without the IPC deadline.
         warn!("post-sync widget refresh failed: {e}; queuing background retry");
+        let err_gen = state.set_last_error(e.to_string()).await;
         let client = client.clone();
         let state = Arc::clone(state);
         tokio::spawn(async move {
-            widgets::request_widget_refresh(&client, &state, WidgetScope::Full).await;
+            match widgets::refresh_widgets_background(&client, &state, WidgetScope::Full).await {
+                Ok(()) => state.clear_last_error_if_gen(err_gen).await,
+                Err(e) => warn!("post-sync widget retry failed: {e}"),
+            }
         });
     }
     Ok(())

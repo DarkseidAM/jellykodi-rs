@@ -678,10 +678,32 @@ def _apply_server_settings() -> None:
     server = addon.getSetting("server_url") or "https://jellyfin.example.com"
     cfg["server_url"] = server.rstrip("/")
     cfg["user_id"] = addon.getSetting("user_id") or ""
+    cfg["username"] = addon.getSetting("username") or ""
+    cfg["app_password"] = addon.getSetting("app_password") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
+    tmp = os.path.join(addon_data_path(), f".config.json.tmp.{os.getpid()}")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    cache_path = os.path.join(addon_data_path(), "token_cache.json")
+    try:
+        os.remove(cache_path)
+    except OSError:
+        pass
     open(os.path.join(addon_data_path(), ".restart_daemon"), "w").close()
     xbmcgui.Dialog().notification(
         "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000

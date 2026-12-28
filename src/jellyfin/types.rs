@@ -1,5 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthenticationUser {
+    #[serde(rename = "Id")]
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthenticationResult {
+    #[serde(rename = "AccessToken")]
+    pub access_token: String,
+    #[serde(rename = "User")]
+    pub user: AuthenticationUser,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ItemsEnvelope {
     #[serde(rename = "Items", default)]

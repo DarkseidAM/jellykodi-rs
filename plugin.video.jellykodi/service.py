@@ -52,11 +52,15 @@ def ensure_config() -> str:
 
     server = ADDON.getSetting("server_url") or "https://jellyfin.example.com"
     user_id = ADDON.getSetting("user_id") or ""
+    username = ADDON.getSetting("username") or ""
+    app_password = ADDON.getSetting("app_password") or ""
     token = ADDON.getSetting("access_token") or ""
     device_id = ADDON.getSetting("device_id") or "jellykodi-coreelec"
     cfg = {
         "server_url": server.rstrip("/"),
         "user_id": user_id,
+        "username": username,
+        "app_password": app_password,
         "access_token": token,
         "device_id": device_id,
         "device_name": "CoreELEC",
@@ -72,8 +76,23 @@ def ensure_config() -> str:
         "cast_limit": 15,
         "kodisync_poll_secs": 300,
     }
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
+    tmp = os.path.join(profile(), f".config.json.tmp.{os.getpid()}")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 

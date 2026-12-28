@@ -25,6 +25,7 @@ def setup_admin(app: web.Application, fake) -> None:
     app.router.add_post("/__admin/ws/close", _ws_close)
     app.router.add_post("/__admin/fault", _fault)
     app.router.add_post("/__admin/faults/clear", _faults_clear)
+    app.router.add_post("/__admin/auth", _auth)
     app.router.add_get("/__admin/requests", _requests)
     app.router.add_get("/__admin/state", _state)
 
@@ -88,6 +89,35 @@ async def _faults_clear(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "faults": []})
 
 
+async def _auth(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    try:
+        body = await _json_body(request)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    if body.get("clear"):
+        fake.auth_enforced = False
+        fake.auth_username = ""
+        fake.auth_app_password = ""
+        fake.auth_user_id = "u1"
+        fake.valid_tokens.clear()
+        fake._token_counter = 0
+    else:
+        if "enforced" in body:
+            fake.auth_enforced = bool(body["enforced"])
+        if "username" in body:
+            fake.auth_username = str(body["username"])
+        if "app_password" in body:
+            fake.auth_app_password = str(body["app_password"])
+        if "user_id" in body:
+            fake.auth_user_id = str(body["user_id"])
+        if "valid_tokens" in body:
+            fake.valid_tokens = {str(t) for t in body["valid_tokens"]}
+        if body.get("revoke"):
+            fake.valid_tokens.clear()
+    return web.json_response({"ok": True, "auth": fake.auth_state()})
+
+
 async def _requests(request: web.Request) -> web.Response:
     return web.json_response({"requests": _fake(request).requests})
 
@@ -100,6 +130,7 @@ async def _state(request: web.Request) -> web.Response:
             "faults": fake.faults.snapshot(),
             "requests": len(fake.requests),
             "ws_clients": fake.ws_client_count,
+            "auth": fake.auth_state(),
         }
     )
 

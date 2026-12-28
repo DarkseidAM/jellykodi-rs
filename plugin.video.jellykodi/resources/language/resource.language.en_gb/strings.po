@@ -26,6 +26,14 @@ msgctxt "#32006"
 msgid "Save and restart service"
 msgstr "Save and restart service"
 
+msgctxt "#32007"
+msgid "Username"
+msgstr "Username"
+
+msgctxt "#32008"
+msgid "App password"
+msgstr "App password"
+
 msgctxt "#32010"
 msgid "Library"
 msgstr "Library"

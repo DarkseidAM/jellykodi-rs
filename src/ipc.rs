@@ -109,6 +109,7 @@ pub async fn dispatch(
             },
             "server": client.base_url(),
             "jellyfin_api": "12.x",
+            "auth": client.auth_status(),
             "pid": std::process::id(),
             "uptime_secs": state.uptime_secs(),
         }));

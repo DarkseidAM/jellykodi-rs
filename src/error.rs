@@ -8,6 +8,8 @@ pub enum JellyError {
     Http(#[from] reqwest::Error),
     #[error("jellyfin api: {0}")]
     Api(String),
+    #[error("jellyfin unauthorized ({status}): {body}")]
+    Unauthorized { status: u16, body: String },
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io: {0}")]

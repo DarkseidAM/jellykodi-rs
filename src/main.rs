@@ -49,6 +49,10 @@ async fn main() {
         }
     };
 
+    if let Err(e) = client.ensure_token().await {
+        tracing::warn!("initial token acquisition failed: {e}");
+    }
+
     match client.ping().await {
         Ok(()) => {
             info!("jellyfin reachable");

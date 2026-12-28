@@ -417,7 +417,7 @@ fn stream_url_for(
             client.base_url(),
             item_id,
             urlencoding(&source.id),
-            urlencoding(client.token()),
+            urlencoding(&client.token()),
         );
         return Ok((url, "DirectPlay".into()));
     }
@@ -467,7 +467,7 @@ fn external_subs(
                     source.id,
                     s.index,
                     codec,
-                    urlencoding(client.token())
+                    urlencoding(&client.token())
                 )
             };
             SubtitleTrackInfo {

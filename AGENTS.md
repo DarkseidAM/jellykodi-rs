@@ -82,7 +82,14 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | `widget_prime_timeout_secs` | `80` | Startup widget prime (`PRIME_WIDGETS`) timeout. |
 | `ws_reconnect_initial_ms` | `1000` | Initial WebSocket reconnect backoff (1..3600000 ms). |
 | `ws_reconnect_max_ms` | `60000` | Max WebSocket reconnect backoff (1..3600000 ms). |
+| `reauth_initial_backoff_ms` | `2000` | Initial failed re-auth retry delay (1..3600000 ms). |
+| `reauth_max_backoff_ms` | `300000` | Max re-auth retry delay (`initial <= max <= 3600000` ms). |
+| `username` | `None` | Jellyfin username for reactive `AuthenticateByName` re-auth (must be set with `app_password`). |
+| `app_password` | `None` | JellyfinSecurity app password for reactive `AuthenticateByName` re-auth. |
+| `token_cache_path` | `<config dir>/token_cache.json` | Persisted refreshed token (`0600`, used when mtime >= `config.json` mtime; deleted by shim on Apply Settings). |
 | `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
+
+Auth behavior: on `401`/`403`, `JellyfinClient` and `ws` perform single-flight reactive re-auth via `POST /Users/AuthenticateByName` (pinned to `device_id`) and retry once; on failure, the daemon stays up, backs off, and reports `auth` state in `STATUS`.
 
 Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
 `BOX_SSH_USER` (must be root; default root), `JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`,

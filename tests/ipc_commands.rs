@@ -48,7 +48,7 @@ async fn every_documented_command_is_routed() {
             .await
             .unwrap_or_else(|e| panic!("{line} -> {e}"));
         assert!(
-            !reply.to_string().contains("\"error\""),
+            reply.as_object().is_none_or(|o| !o.contains_key("error")),
             "{line} -> {reply}"
         );
     }
