@@ -31,6 +31,7 @@ import urllib.request
 import pytest
 
 from e2e.harness.addon import ServiceRunner, seed_service_config
+from e2e.harness.ipc import ipc_send
 from e2e.harness.sidecar import ensure_binary
 
 TICKS = 10_000_000
@@ -461,14 +462,14 @@ def test_upnext_play_action_hex_base64_and_sender_filter(service_runner, recorde
 
 
 def test_transcode_play_method_and_active_encodings_cleanup(
-    service_runner, recorder, fake_jellyfin, ipc
+    service_runner, recorder, fake_jellyfin
 ):
     runner = service_runner
     _poll(
         lambda: [m for _, m in recorder.logs if "primed widgets + ReloadSkin" in m],
         what="initial widget prime",
     )
-    play = ipc(f"PLAY {ITEM}")
+    play = ipc_send(runner.socket_path, f"PLAY {ITEM}")
     session_id = play["play_session_id"]
     assert session_id
     _set_session(recorder, session=session_id)
