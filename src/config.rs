@@ -56,6 +56,9 @@ pub struct Config {
     /// KodiSyncQueue publish delay subtracted from delta checkpoints.
     #[serde(default = "default_kodisync_publish_delay_secs")]
     pub kodisync_publish_delay_secs: i64,
+    /// Allow other UIDs to connect to the IPC Unix socket (mode 0666 instead of 0600).
+    #[serde(default)]
+    pub ipc_allow_other_uid: bool,
     #[serde(skip)]
     pub config_mtime: Option<std::time::SystemTime>,
 }
@@ -118,6 +121,7 @@ impl Default for Config {
             reauth_initial_backoff_ms: default_reauth_initial_backoff_ms(),
             reauth_max_backoff_ms: default_reauth_max_backoff_ms(),
             kodisync_publish_delay_secs: default_kodisync_publish_delay_secs(),
+            ipc_allow_other_uid: false,
             config_mtime: None,
         }
     }

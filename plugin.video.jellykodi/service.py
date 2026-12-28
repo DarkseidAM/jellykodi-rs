@@ -164,11 +164,41 @@ def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: boo
         xbmc.log(f"[jellykodi] library refresh notify failed: {exc}", xbmc.LOGWARNING)
 
 
+def daemon_pid_path() -> str:
+    return os.path.join(profile(), "jellykodi.pid")
+
+
+def _pid_matches_binary(pid: int, bin_path: str) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmdline = fh.read().decode("utf-8", errors="ignore")
+        return bin_path in cmdline
+    except OSError:
+        return False
+
+
+def _write_pid_file(pid: int) -> None:
+    path = daemon_pid_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{pid}\n")
+    except OSError as exc:
+        xbmc.log(f"[jellykodi] write pid file failed: {exc}", xbmc.LOGWARNING)
+
+
+def _remove_pid_file() -> None:
+    try:
+        os.remove(daemon_pid_path())
+    except OSError:
+        pass
+
+
 def _daemon_process_pids(bin_path: str) -> list[int]:
     """Running daemon PIDs matching this addon's binary path (excluding ourselves)."""
     try:
-        out = subprocess.check_output(["pgrep", "-f", bin_path], text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        out = subprocess.check_output(["pgrep", "-f", bin_path], text=True, timeout=5)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
         return []
     pids = []
     for pid_s in out.split():
@@ -176,9 +206,33 @@ def _daemon_process_pids(bin_path: str) -> list[int]:
             pid = int(pid_s.strip())
         except ValueError:
             continue
-        if pid != os.getpid():
+        if pid != os.getpid() and _pid_matches_binary(pid, bin_path):
             pids.append(pid)
     return pids
+
+
+def _stop_daemon_by_pid_or_pgrep(bin_path: str) -> None:
+    """Terminate daemon identified by jellykodi.pid (verified via /proc/pid/cmdline),
+    falling back to pgrep -f (timeout=5) only if no valid PID file exists."""
+    pid_file = daemon_pid_path()
+    if os.path.isfile(pid_file):
+        try:
+            with open(pid_file, encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+            if pid != os.getpid() and _pid_matches_binary(pid, bin_path):
+                os.kill(pid, signal.SIGTERM)
+                xbmc.log(f"[jellykodi] stopped daemon pid={pid} via pidfile", xbmc.LOGINFO)
+                _remove_pid_file()
+                return
+        except (OSError, ValueError, ProcessLookupError, PermissionError):
+            pass
+    for pid in _daemon_process_pids(bin_path):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            xbmc.log(f"[jellykodi] stopped stale daemon pid={pid}", xbmc.LOGINFO)
+        except (ProcessLookupError, PermissionError):
+            pass
+    _remove_pid_file()
 
 
 def stop_stale_daemon() -> None:
@@ -186,13 +240,7 @@ def stop_stale_daemon() -> None:
     if daemon_healthy():
         xbmc.log("[jellykodi] existing daemon healthy — not restarting", xbmc.LOGINFO)
         return
-    bin_path = binary_path()
-    for pid in _daemon_process_pids(bin_path):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            xbmc.log(f"[jellykodi] stopped stale daemon pid={pid}", xbmc.LOGINFO)
-        except (ProcessLookupError, PermissionError):
-            pass
+    _stop_daemon_by_pid_or_pgrep(binary_path())
     time.sleep(0.5)
     sock = sock_path()
     if os.path.exists(sock):
@@ -657,6 +705,39 @@ class UnifiedJellyPlayer(xbmc.Player):
             pass
 
 
+def _open_daemon_log(path: str, max_bytes: int = 2 * 1024 * 1024):
+    """Open daemon.log in append mode, rotating to .1 when size >= max_bytes."""
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) >= max_bytes:
+            os.replace(path, f"{path}.1")
+    except OSError as exc:
+        xbmc.log(f"[jellykodi] daemon.log rotate failed: {exc}", xbmc.LOGWARNING)
+    return open(path, "ab", buffering=0)
+
+
+def _cleanup_stale_skin_flags() -> None:
+    """Remove /tmp/jellykodi-skin-<pid> flags belonging to dead processes."""
+    prefix = "jellykodi-skin-"
+    try:
+        entries = os.listdir("/tmp")
+    except OSError:
+        return
+    for name in entries:
+        if not name.startswith(prefix):
+            continue
+        pid_s = name[len(prefix) :]
+        try:
+            pid = int(pid_s)
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            try:
+                os.remove(os.path.join("/tmp", name))
+            except OSError:
+                pass
+        except (ValueError, PermissionError, OSError):
+            pass
+
+
 def _close_daemon_log(log_fh) -> None:
     """Close the daemon.log handle quietly. Exactly one handle is live per
     daemon spawn: closed before a respawn reassigns it, and at service exit."""
@@ -669,22 +750,29 @@ def _close_daemon_log(log_fh) -> None:
 
 def run_service() -> None:
     xbmc.log("[jellykodi] run_service enter", xbmc.LOGINFO)
+    _cleanup_stale_skin_flags()
     cfg = ensure_config()
     bin_path = binary_path()
     stop_stale_daemon()
     proc = None
     log_fh = None
+    last_spawn_at = 0.0
+    restart_backoff = 2.0
+    next_spawn_at = 0.0
+    restart_requested = False
     adopted = daemon_healthy()
     if adopted:
         xbmc.log("[jellykodi] adopting already-running daemon", xbmc.LOGINFO)
     elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
-        log_fh = open(daemon_log_path(), "ab", buffering=0)
+        log_fh = _open_daemon_log(daemon_log_path())
         proc = subprocess.Popen(
             [bin_path, "--config", cfg],
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        _write_pid_file(proc.pid)
+        last_spawn_at = time.monotonic()
         xbmc.log(f"[jellykodi] started daemon pid={proc.pid} bin={bin_path}", xbmc.LOGINFO)
     else:
         xbmc.log(f"[jellykodi] missing binary at {bin_path}", xbmc.LOGERROR)
@@ -739,7 +827,7 @@ def run_service() -> None:
                         err = reply.get("error") if isinstance(reply, dict) else reply
                         raise RuntimeError(str(err) if err else "widget prime failed")
                     widgets_primed = True
-                    skin_flag = f"/tmp/jellykodi-skin-{os.getppid()}"
+                    skin_flag = f"/tmp/jellykodi-skin-{os.getpid()}"
                     if not os.path.exists(skin_flag):
                         open(skin_flag, "w").close()
                         xbmc.executebuiltin("ReloadSkin()")
@@ -755,30 +843,47 @@ def run_service() -> None:
                     os.remove(restart_flag)
                 except OSError:
                     pass
+                restart_requested = True
+                next_spawn_at = 0.0
+                restart_backoff = 2.0
                 if proc is not None and proc.poll() is None:
                     proc.terminate()
                     xbmc.log("[jellykodi] restarting daemon after settings apply", xbmc.LOGINFO)
                 else:
-                    for pid in _daemon_process_pids(bin_path):
-                        try:
-                            os.kill(pid, signal.SIGTERM)
-                        except (ProcessLookupError, PermissionError):
-                            pass
+                    _stop_daemon_by_pid_or_pgrep(bin_path)
             if proc is not None and proc.poll() is not None:
-                xbmc.log(
-                    f"[jellykodi] daemon exited code={proc.returncode}; restarting",
-                    xbmc.LOGWARNING,
-                )
-                _close_daemon_log(log_fh)
-                log_fh = open(daemon_log_path(), "ab", buffering=0)
-                proc = subprocess.Popen(
-                    [bin_path, "--config", cfg],
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                pid_registered = False
-                force_widget_refresh = True
+                now = time.monotonic()
+                if not restart_requested:
+                    if last_spawn_at and (now - last_spawn_at) >= 60.0:
+                        restart_backoff = 2.0
+                    if next_spawn_at == 0.0:
+                        next_spawn_at = now + restart_backoff
+                        xbmc.log(
+                            f"[jellykodi] daemon exited code={proc.returncode}; "
+                            f"restarting in {restart_backoff:.0f}s",
+                            xbmc.LOGWARNING,
+                        )
+                        restart_backoff = min(restart_backoff * 2.0, 60.0)
+                if restart_requested or now >= next_spawn_at:
+                    if restart_requested:
+                        xbmc.log(
+                            f"[jellykodi] daemon exited code={proc.returncode}; restarting",
+                            xbmc.LOGWARNING,
+                        )
+                    restart_requested = False
+                    next_spawn_at = 0.0
+                    _close_daemon_log(log_fh)
+                    log_fh = _open_daemon_log(daemon_log_path())
+                    proc = subprocess.Popen(
+                        [bin_path, "--config", cfg],
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    _write_pid_file(proc.pid)
+                    last_spawn_at = time.monotonic()
+                    pid_registered = False
+                    force_widget_refresh = True
             elif proc is None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back.
                 # Wait for the previous process to exit so a replacement never
@@ -789,20 +894,26 @@ def run_service() -> None:
                         xbmc.LOGDEBUG,
                     )
                 elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
-                    _close_daemon_log(log_fh)
-                    log_fh = open(daemon_log_path(), "ab", buffering=0)
-                    proc = subprocess.Popen(
-                        [bin_path, "--config", cfg],
-                        stdout=log_fh,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    pid_registered = False
-                    force_widget_refresh = True
-                    xbmc.log(
-                        f"[jellykodi] restarted missing daemon pid={proc.pid}",
-                        xbmc.LOGWARNING,
-                    )
+                    now = time.monotonic()
+                    if restart_requested or now >= next_spawn_at:
+                        restart_requested = False
+                        next_spawn_at = 0.0
+                        _close_daemon_log(log_fh)
+                        log_fh = _open_daemon_log(daemon_log_path())
+                        proc = subprocess.Popen(
+                            [bin_path, "--config", cfg],
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                        _write_pid_file(proc.pid)
+                        last_spawn_at = now
+                        pid_registered = False
+                        force_widget_refresh = True
+                        xbmc.log(
+                            f"[jellykodi] restarted missing daemon pid={proc.pid}",
+                            xbmc.LOGWARNING,
+                        )
             if player.isPlayingVideo():
                 if not player.item_id:
                     player._capture_ids()
@@ -908,6 +1019,7 @@ def run_service() -> None:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            _remove_pid_file()
         _close_daemon_log(log_fh)
         xbmc.log("[jellykodi] run_service exit", xbmc.LOGINFO)
 

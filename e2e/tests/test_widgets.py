@@ -288,3 +288,18 @@ def test_generation_watermarks_and_ws_library_change(fake_admin, ipc):
     assert after_push["widget_gen"] > after_resync["widget_gen"], "the rebuild must signal widget_gen"
     assert after_push["library_gen"] >= before["library_gen"]
     assert after_push["widget_gen"] >= before["widget_gen"]
+
+
+def test_empty_widget_marks_directory_succeeded(repo_root, recorder):
+    from e2e.harness.addon import load_addon_module
+
+    addon_dir = repo_root / "plugin.video.jellykodi"
+    default = load_addon_module("default", addon_dir, ["default.py"], recorder)
+    default.HANDLE = 7
+    default.render_items([], content="movies")
+
+    assert recorder.end_of_directory, "expected endOfDirectory call"
+    entry = recorder.end_of_directory[-1]
+    assert entry["handle"] == 7
+    assert entry["succeeded"] is True, entry
+

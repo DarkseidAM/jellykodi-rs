@@ -124,11 +124,11 @@ class ServiceRunner:
         self.monitor = None
         self.thread = None
         self.wire = []
-        # service.py's one-shot ReloadSkin flag is keyed on os.getppid(), which
+        # service.py's one-shot ReloadSkin flag is keyed on os.getpid(), which
         # is STABLE within one pytest process: without the setup/teardown reset
         # below, "ReloadSkin recorded exactly once" assertions become
         # order-dependent across tests.
-        self._skin_flag = f"/tmp/jellykodi-skin-{os.getppid()}"
+        self._skin_flag = f"/tmp/jellykodi-skin-{os.getpid()}"
 
     @property
     def socket_path(self) -> str:

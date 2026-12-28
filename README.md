@@ -100,13 +100,13 @@ flowchart LR
     Kodi["Kodi UI / Skin"] -->|"plugin:// calls"| Default["default.py / context.py"]
     Service["service.py (supervises daemon + xbmc.Player)"] <-->|"Unix socket (jellykodi.sock)"| Daemon["jellykodi-rs (Tokio)"]
     Default <-->|"Unix socket (WIDGET, PLAY, BROWSE...)"| Daemon
-    Daemon <-->|"HTTP/2 + WebSocket + KodiSyncQueue"| JF["Jellyfin 12 Server"]
+    Daemon <-->|"HTTP/1.1 + WebSocket + KodiSyncQueue"| JF["Jellyfin 12 Server"]
     Daemon -->|"Atomic stage & swap"| DB["MyVideos149/150.db + jellykodi_map.db"]
 ```
 
 | Component | Role |
 | --- | --- |
-| `jellykodi-rs` (`src/`) | Rust sidecar: HTTP/2 + WebSocket (`MediaBrowser` auth + KeepAlive), `KodiSyncQueue` delta poll, RAM widget cache, staging `MyVideos` builder, `PlaybackInfo` resolver, session progress reporting. |
+| `jellykodi-rs` (`src/`) | Rust sidecar: HTTP/1.1 + WebSocket (`MediaBrowser` auth + KeepAlive), `KodiSyncQueue` delta poll, RAM widget cache, staging `MyVideos` builder, `PlaybackInfo` resolver, session progress reporting. |
 | `plugin.video.jellykodi` (`default.py`, `service.py`, `context.py`, `version_match.py`) | Thin Python shim: renders `ListItem`s, supervises `jellykodi-rs`, owns the single `xbmc.Player` + `UpNextMonitor`, handles intro skip and sticky multi-version playback. |
 | [`systemd/jellykodi-rs.service`](systemd/jellykodi-rs.service) | Optional systemd unit to pre-start the daemon before `kodi.service` (by default `service.py` launches and supervises the binary). |
 

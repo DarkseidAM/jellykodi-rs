@@ -313,6 +313,7 @@ def build_config(remote_temp: str, remote_server_url: str) -> dict:
         "kodi_db_dir": str(temp / "Database"),
         "staging_dir": str(temp / "temp"),
         "map_db_path": str(temp / "jellykodi_map.db"),
+        "ipc_allow_other_uid": True,
     }
 
 
