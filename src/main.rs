@@ -23,7 +23,7 @@ struct Args {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
+        .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
         .init();
 
     let args = Args::parse();
@@ -53,18 +53,20 @@ async fn main() {
         tracing::warn!("initial token acquisition failed: {e}");
     }
 
-    match client.ping().await {
+    let initial_online = match client.ping().await {
         Ok(()) => {
             info!("jellyfin reachable");
+            true
         }
         Err(e) => {
             error!("jellyfin ping failed: {e}");
             // Continue — offline browse still useful once DB exists.
+            false
         }
-    }
+    };
 
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
-    state.set_online(true);
+    state.set_online(initial_online);
     *state.library_paths.write().await = Some(state::LibraryPaths {
         kodi_db_dir: cfg.kodi_db_dir.clone(),
         map_db_path: cfg.map_db_path.clone(),
@@ -73,7 +75,7 @@ async fn main() {
     let sock = cfg.socket_path.clone();
     let ipc_client = client.clone();
     let ipc_state = Arc::clone(&state);
-    let ipc_task = tokio::spawn(async move {
+    let mut ipc_task = tokio::spawn(async move {
         if let Err(e) = ipc::serve_socket(&sock, ipc_client, ipc_state).await {
             error!("ipc server exited: {e}");
         }
@@ -81,11 +83,11 @@ async fn main() {
 
     let ws_client = client.clone();
     let ws_state = Arc::clone(&state);
-    let ws_task = tokio::spawn(async move {
+    let mut ws_task = tokio::spawn(async move {
         jellyfin::ws::run_websocket_loop(ws_client, ws_state).await;
     });
 
-    let sync_task = if args.ipc_only {
+    let mut sync_task = if args.ipc_only {
         tokio::spawn(async {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -101,12 +103,47 @@ async fn main() {
     };
 
     tokio::select! {
-        _ = ipc_task => error!("ipc task ended"),
-        _ = ws_task => error!("ws task ended"),
-        _ = sync_task => error!("sync task ended"),
-        _ = tokio::signal::ctrl_c() => {
-            state.request_cancel();
+        _ = &mut ipc_task => error!("ipc task ended"),
+        _ = &mut ws_task => error!("ws task ended"),
+        _ = &mut sync_task => error!("sync task ended"),
+        _ = shutdown_signal() => {
             info!("shutdown");
         }
+    }
+
+    state.request_cancel();
+    ipc_task.abort();
+    ws_task.abort();
+    sync_task.abort();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            error!("failed to install Ctrl+C handler: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                error!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }

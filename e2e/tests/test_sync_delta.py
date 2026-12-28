@@ -580,3 +580,51 @@ def test_ws_reconnect_after_dropped_socket(fake_jellyfin, sidecar, ipc, fake_adm
     )
     assert status["online"] is True
     assert fake_admin.state()["ws_clients"] == 1
+
+
+def test_ws_reconnect_triggers_catchup_delta(repo_root, kodi_home, fake_jellyfin, fake_admin):
+    sc = build_sidecar(repo_root, kodi_home, fake_jellyfin.base_url, kodisync_poll_secs=60)
+    try:
+        sc.wait_ready()
+        wait_full_synced(sc.send)
+        _poll(lambda: fake_admin.state()["ws_clients"] == 1, timeout=10.0, what="initial ws connection")
+
+        db = live_db(kodi_home)
+        file_ids = rows(db, "SELECT idFile FROM files WHERE strFilename LIKE ?", ("%jf-movie-1080%",))
+        assert len(file_ids) == 1, file_ids
+        file_id = file_ids[0][0]
+        assert _play_count(db, file_id) is None
+
+        # Keep /socket failing so the mutation is guaranteed to happen while disconnected.
+        fake_admin.fault("/socket", status=503)
+        result = fake_admin.ws_close()
+        assert result["closed"] == 1, result
+
+        _poll(
+            lambda: fake_admin.state()["ws_clients"] == 0 and sc.send("STATUS")["online"] is False,
+            timeout=10.0,
+            interval=0.05,
+            what="daemon disconnected and marked offline",
+        )
+
+        # Mutate without pushing a WS event while the socket is down.
+        fake_admin.mutate("set_played", id="jf-movie-1080", played=True)
+
+        # Allow reconnect; catch-up delta must run well before kodisync_poll_secs=60.
+        fake_admin.clear_faults()
+        _poll(
+            lambda: fake_admin.state()["ws_clients"] == 1 and sc.send("STATUS")["online"] is True,
+            timeout=10.0,
+            interval=0.05,
+            what="ws reconnect after clearing 503 fault",
+        )
+        _poll(
+            lambda: (_play_count(db, file_id) or 0) == 1,
+            timeout=10.0,
+            interval=0.05,
+            what="catch-up delta applied playCount after ws reconnect",
+        )
+        assert (_play_count(db, file_id) or 0) == 1
+    finally:
+        fake_admin.clear_faults()
+        sc.stop()
