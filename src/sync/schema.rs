@@ -2163,8 +2163,13 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
                 std::fs::rename(staging, target)?;
                 let _ = std::fs::remove_file(format!("{}-wal", target.display()));
                 let _ = std::fs::remove_file(format!("{}-shm", target.display()));
-                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::File::open(parent)?.sync_all()?;
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+                    && let Err(fsync_err) = std::fs::File::open(parent).and_then(|f| f.sync_all())
+                {
+                    tracing::warn!(
+                        "parent dir fsync after rename swap into {} failed ({fsync_err})",
+                        target.display()
+                    );
                 }
                 return Ok(false);
             }
