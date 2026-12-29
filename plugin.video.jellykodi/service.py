@@ -137,6 +137,19 @@ def daemon_healthy() -> bool:
     return bool(st) and "online" in st
 
 
+def _refresh_visible_container() -> bool:
+    """Refresh the visible container only when media or the home screen is shown."""
+    try:
+        if xbmc.getCondVisibility("Window.IsMedia") or xbmc.getCondVisibility(
+            "Window.IsVisible(home)"
+        ):
+            xbmc.executebuiltin("Container.Refresh")
+            return True
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] container refresh failed: {exc}", xbmc.LOGWARNING)
+    return False
+
+
 def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: bool) -> None:
     """Tell Kodi the video DB changed (matches official Jellyfin for Kodi addon mode)."""
     try:
@@ -151,8 +164,7 @@ def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: boo
             )
             return
         xbmc.executebuiltin("UpdateLibrary(video)")
-        if xbmc.getCondVisibility("Window.IsMedia"):
-            xbmc.executebuiltin("Container.Refresh")
+        _refresh_visible_container()
         if full_sync:
             msg = f"Library synced ({items:,} items)" if items > 0 else "Library sync complete"
             xbmc.log(f"[jellykodi] {msg}; triggered UpdateLibrary(video)", xbmc.LOGINFO)
@@ -561,10 +573,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 }
             )
             # Plezy/Findroid architecture: trigger immediate container refresh
-            try:
-                xbmc.executebuiltin("Container.Refresh")
-            except Exception:
-                pass
+            _refresh_visible_container()
             self._clear_session()
 
     def onPlayBackEnded(self) -> None:
@@ -604,34 +613,34 @@ class UnifiedJellyPlayer(xbmc.Player):
             else:
                 event = "ended"
                 report_pos = self.duration if self.duration > 0.0 else self.current_pos
-            notify_daemon(
-                {
-                    "event": event,
-                    "item_id": self.item_id,
-                    "media_source_id": self.media_source_id,
-                    "play_session_id": self.play_session_id,
-                    "play_method": self.play_method,
-                    "pos": report_pos,
-                    "duration": self.duration,
-                }
-            )
-            try:
-                xbmc.executebuiltin("Container.Refresh")
-            except Exception:
-                pass
             item_id = self.item_id
             series_id = ""
             version_name = ""
             version_tier = ""
             version_hdr = ""
+            next_media_type = ""
             try:
                 win = xbmcgui.Window(10000)
                 series_id = win.getProperty("jellykodi.series_id")
                 version_name = win.getProperty("jellykodi.version_name")
                 version_tier = win.getProperty("jellykodi.version_tier")
                 version_hdr = win.getProperty("jellykodi.version_hdr")
+                next_media_type = win.getProperty("jellykodi.next_media_type")
             except Exception:
                 pass
+            payload = {
+                "event": event,
+                "item_id": self.item_id,
+                "media_source_id": self.media_source_id,
+                "play_session_id": self.play_session_id,
+                "play_method": self.play_method,
+                "pos": report_pos,
+                "duration": self.duration,
+            }
+            if event == "ended" and next_media_type:
+                payload["next_media_type"] = next_media_type
+            notify_daemon(payload)
+            _refresh_visible_container()
             self._clear_session()
             upnext_installed = False
             try:
@@ -665,12 +674,10 @@ class UnifiedJellyPlayer(xbmc.Player):
                     "play_method": self.play_method,
                     "pos": self.current_pos,
                     "duration": self.duration,
+                    "failed": True,
                 }
             )
-            try:
-                xbmc.executebuiltin("Container.Refresh")
-            except Exception:
-                pass
+            _refresh_visible_container()
             self._clear_session()
 
     def _clear_session(self) -> None:
@@ -698,6 +705,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.intro_start")
             win.clearProperty("jellykodi.intro_end")
             win.clearProperty("jellykodi.series_id")
+            win.clearProperty("jellykodi.next_media_type")
             win.clearProperty("jellykodi.version_name")
             win.clearProperty("jellykodi.version_tier")
             win.clearProperty("jellykodi.version_hdr")
@@ -1054,36 +1062,31 @@ def run_service() -> None:
                         # A new daemon starts widget_gen at zero, so comparing
                         # counters cannot prove its cache was read. Force one
                         # re-read for the first status from each daemon.
-                        try:
-                            xbmc.executebuiltin("Container.Refresh")
-                        except Exception as exc:
-                            xbmc.log(
-                                f"[jellykodi] new-daemon widget refresh failed: {exc}",
-                                xbmc.LOGWARNING,
-                            )
-                        else:
+                        if _refresh_visible_container():
                             force_widget_refresh = False
                             seen_widget_gen = cur_widget_gen
                             xbmc.log(
                                 "[jellykodi] new daemon; refreshed containers",
                                 xbmc.LOGINFO,
                             )
+                        else:
+                            xbmc.log(
+                                "[jellykodi] container refresh deferred: no media/home window",
+                                xbmc.LOGDEBUG,
+                            )
                     elif seen_widget_gen is None:
                         seen_widget_gen = cur_widget_gen
                     elif cur_widget_gen != seen_widget_gen:
-                        try:
-                            xbmc.executebuiltin("Container.Refresh")
-                        except Exception as exc:
-                            # Leave the generation unseen so a later poll retries.
-                            xbmc.log(
-                                f"[jellykodi] widget refresh signal failed: {exc}",
-                                xbmc.LOGWARNING,
-                            )
-                        else:
+                        if _refresh_visible_container():
                             seen_widget_gen = cur_widget_gen
                             xbmc.log(
                                 "[jellykodi] widget generation advanced; refreshed container",
                                 xbmc.LOGINFO,
+                            )
+                        else:
+                            xbmc.log(
+                                "[jellykodi] widget refresh deferred: no media/home window",
+                                xbmc.LOGDEBUG,
                             )
             if monitor.waitForAbort(2.0):
                 break

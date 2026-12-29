@@ -68,7 +68,7 @@ class ResolvePlaybackTest(KodiTest):
         ]
         self.play = {
             "item_id": "current", "media_type": "episode", "series_name": "Café",
-            "season": 0, "episode": 2, "rating": 8.5, "duration_secs": 1800,
+            "season": 0, "episode": 2, "rating": 8.5, "votes": 1234, "duration_secs": 1800,
             "resume_pos_secs": 210, "unique_ids": {"tvdb": "123", "imdb": "tt456"},
             "stream_url": self.sources[0]["stream_url"], "media_source_id": "uhd",
             "available_sources": self.sources,
@@ -98,10 +98,11 @@ class ResolvePlaybackTest(KodiTest):
         self.tag.setTvShowTitle.assert_called_once_with("Café")
         self.tag.setSeason.assert_called_once_with(0)
         self.tag.setEpisode.assert_called_once_with(2)
-        self.tag.setRating.assert_called_once_with(8.5, 0, "default", True)
+        self.tag.setRating.assert_called_once_with(8.5, 1234, "default", True)
         self.tag.setUniqueIDs.assert_called_once_with(self.play["unique_ids"], defaultuniqueid="imdb")
         self.assertEqual(self.properties["jellykodi.media_source_id"], "hd")
         self.assertEqual(self.properties["jellykodi.version_tier"], "1080")
+        self.assertEqual(self.properties["jellykodi.next_media_type"], "Video")
 
         self.xbmc.executebuiltin.assert_not_called()
         self.xbmc.executeJSONRPC.assert_not_called()
@@ -135,6 +136,7 @@ class ResolvePlaybackTest(KodiTest):
         self.gui.ListItem.assert_called_once_with(path=self.sources[0]["stream_url"], offscreen=True)
         self.assertEqual(self.properties["jellykodi.version_hdr"], "dolbyvision")
         self.assertNotIn("jellykodi.upnext_payload", self.properties)
+        self.assertNotIn("jellykodi.next_media_type", self.properties)
         self.xbmc.executebuiltin.assert_not_called()
 
     def test_explicit_source_wins_over_sticky_preference(self):
@@ -162,6 +164,7 @@ class ResolvePlaybackTest(KodiTest):
             "plugin_url": "plugin://special", "title": "Special", "media_type": "episode",
             "series_name": "Café", "season": 0, "episode": 1,
             "unique_ids": {"tmdb": "33", "tvdb": "44"}, "is_playable": True,
+            "community_rating": 8.0, "votes": 321,
         }], "episodes")
         self.plugin.addDirectoryItems.assert_called_once_with(
             42, [("plugin://special", self.list_item, False)], 1
@@ -170,6 +173,7 @@ class ResolvePlaybackTest(KodiTest):
         self.tag.setTvShowTitle.assert_called_once_with("Café")
         self.tag.setSeason.assert_called_once_with(0)
         self.tag.setEpisode.assert_called_once_with(1)
+        self.tag.setRating.assert_called_once_with(8.0, 321, "default", True)
         self.tag.setUniqueIDs.assert_called_once_with(
             {"tmdb": "33", "tvdb": "44"}, defaultuniqueid="tvdb"
         )
@@ -585,6 +589,49 @@ class UpNextServiceTest(KodiTest):
             "jellykodi.upnext_payload": "7b7d",
         })
 
+    def test_completed_playback_end_reports_next_media_type(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+            "jellykodi.next_media_type": "Video",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.current_pos = 100.0
+        player.duration = 100.0
+        player.getTime = Mock(return_value=100.0)
+        player.getTotalTime = Mock(return_value=100.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_called_once_with("current", "show", "", "", "")
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "play_method": "DirectPlay",
+            "pos": 100.0,
+            "duration": 100.0,
+            "next_media_type": "Video",
+        })
+        self.assertEqual(self.properties, {})
+
+    def test_refresh_visible_container_gates_on_media_or_home(self):
+        self.xbmc.getCondVisibility.side_effect = lambda _cond: False
+        self.assertFalse(self.service._refresh_visible_container())
+        self.xbmc.executebuiltin.assert_not_called()
+        for visible_cond in ("Window.IsMedia", "Window.IsVisible(home)"):
+            with self.subTest(cond=visible_cond):
+                self.xbmc.getCondVisibility.side_effect = (
+                    lambda cond, c=visible_cond: cond == c
+                )
+                self.assertTrue(self.service._refresh_visible_container())
+        self.assertEqual(self.xbmc.executebuiltin.call_count, 2)
+        self.xbmc.executebuiltin.assert_called_with("Container.Refresh")
+
     def test_playback_stopped_and_error_refresh_live_position(self):
         self.service.notify_daemon = Mock()
         for callback in ("onPlayBackStopped", "onPlayBackError"):
@@ -604,7 +651,7 @@ class UpNextServiceTest(KodiTest):
                 player.duration = 100.0
                 player.getTime = Mock(return_value=42.5)
                 getattr(player, callback)()
-                self.service.notify_daemon.assert_called_once_with({
+                expected = {
                     "event": "stopped",
                     "item_id": "current",
                     "media_source_id": "",
@@ -612,7 +659,10 @@ class UpNextServiceTest(KodiTest):
                     "play_method": "Transcode",
                     "pos": 42.5,
                     "duration": 100.0,
-                })
+                }
+                if callback == "onPlayBackError":
+                    expected["failed"] = True
+                self.service.notify_daemon.assert_called_once_with(expected)
                 self.assertNotIn("jellykodi.play_method", self.properties)
 
 
