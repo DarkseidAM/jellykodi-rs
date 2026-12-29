@@ -452,3 +452,43 @@ def test_daemon_log_rotates_when_exceeding_cap(repo_root, kodi_home, recorder, t
     finally:
         fh.close()
 
+
+def test_daemon_log_writer_rotates_without_losing_appends(
+    repo_root, kodi_home, recorder, tmp_path
+):
+    from e2e.harness.addon import load_addon_module
+
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    svc = load_addon_module("service", kodi_home.addon_dir, ["service.py"], recorder)
+    log_path = tmp_path / "daemon.log"
+    first = b"a" * 700
+    second = b"b" * 700
+    third = b"c" * 100
+    writer = svc._RotatingDaemonLog(str(log_path), max_bytes=1024)
+    try:
+        writer.write(first)
+        writer.write(second)
+        writer.write(third)
+    finally:
+        writer.close()
+    rotated = tmp_path / "daemon.log.1"
+    assert rotated.exists()
+    assert rotated.read_bytes() + log_path.read_bytes() == first + second + third
+
+
+def test_cleanup_stale_skin_flags_ignores_overflow_pids(repo_root, kodi_home, recorder):
+    from e2e.harness.addon import load_addon_module
+
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    svc = load_addon_module("service", kodi_home.addon_dir, ["service.py"], recorder)
+    bad_flag = "/tmp/jellykodi-skin-999999999999"
+    with open(bad_flag, "w", encoding="utf-8"):
+        pass
+    try:
+        svc._cleanup_stale_skin_flags()
+    finally:
+        try:
+            os.remove(bad_flag)
+        except OSError:
+            pass
+

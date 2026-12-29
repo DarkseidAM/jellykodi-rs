@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import subprocess
+import threading
 import time
 from urllib.parse import quote
 
@@ -715,17 +716,89 @@ def _open_daemon_log(path: str, max_bytes: int = 2 * 1024 * 1024):
     return open(path, "ab", buffering=0)
 
 
-def _maybe_rotate_daemon_log(path: str, max_bytes: int = 2 * 1024 * 1024) -> None:
-    """Copy-truncate daemon.log when it reaches max_bytes while a daemon is running."""
-    try:
-        if not os.path.isfile(path) or os.path.getsize(path) < max_bytes:
+class _RotatingDaemonLog:
+    """Service-owned daemon.log writer; rotation is serialized with writes."""
+
+    def __init__(self, path: str, max_bytes: int = 2 * 1024 * 1024):
+        self.path = path
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._fh = None
+        self._size = 0
+        self._closed = False
+
+    def _open_locked(self) -> None:
+        self._fh = _open_daemon_log(self.path, self.max_bytes)
+        try:
+            self._size = os.path.getsize(self.path)
+        except OSError:
+            self._size = 0
+
+    def _rotate_locked(self) -> None:
+        _close_daemon_log(self._fh)
+        self._fh = None
+        try:
+            os.replace(self.path, f"{self.path}.1")
+        except OSError as exc:
+            xbmc.log(f"[jellykodi] daemon.log rotate failed: {exc}", xbmc.LOGWARNING)
+        self._open_locked()
+
+    def write(self, data: bytes) -> None:
+        if not data:
             return
-        with open(path, "rb") as src, open(f"{path}.1", "wb") as dst:
-            dst.write(src.read())
-        with open(path, "r+b") as fh:
-            fh.truncate(0)
-    except OSError as exc:
-        xbmc.log(f"[jellykodi] daemon.log copytruncate failed: {exc}", xbmc.LOGWARNING)
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                if self._fh is None:
+                    self._open_locked()
+                if self._size + len(data) >= self.max_bytes:
+                    self._rotate_locked()
+                self._fh.write(data)
+                self._size += len(data)
+            except OSError as exc:
+                xbmc.log(f"[jellykodi] daemon.log write failed: {exc}", xbmc.LOGWARNING)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            _close_daemon_log(self._fh)
+            self._fh = None
+
+
+def _pump_daemon_output(stream, writer: _RotatingDaemonLog) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            writer.write(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _spawn_daemon(bin_path: str, cfg: str, log_writer: _RotatingDaemonLog):
+    proc = subprocess.Popen(
+        [bin_path, "--config", cfg],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+        start_new_session=True,
+    )
+    if proc.stdout is not None:
+        pump = threading.Thread(
+            target=_pump_daemon_output,
+            args=(proc.stdout, log_writer),
+            daemon=True,
+        )
+        pump.start()
+        proc._log_pump = pump
+    return proc
 
 
 def _cleanup_stale_skin_flags() -> None:
@@ -741,13 +814,15 @@ def _cleanup_stale_skin_flags() -> None:
         pid_s = name[len(prefix) :]
         try:
             pid = int(pid_s)
+            if pid <= 0:
+                continue
             os.kill(pid, 0)
         except ProcessLookupError:
             try:
                 os.remove(os.path.join("/tmp", name))
             except OSError:
                 pass
-        except (ValueError, PermissionError, OSError):
+        except (ValueError, OverflowError, PermissionError, OSError):
             pass
 
 
@@ -768,7 +843,7 @@ def run_service() -> None:
     bin_path = binary_path()
     stop_stale_daemon()
     proc = None
-    log_fh = None
+    log_writer = _RotatingDaemonLog(daemon_log_path())
     last_spawn_at = 0.0
     restart_backoff = 2.0
     next_spawn_at = 0.0
@@ -777,13 +852,7 @@ def run_service() -> None:
     if adopted:
         xbmc.log("[jellykodi] adopting already-running daemon", xbmc.LOGINFO)
     elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
-        log_fh = _open_daemon_log(daemon_log_path())
-        proc = subprocess.Popen(
-            [bin_path, "--config", cfg],
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        proc = _spawn_daemon(bin_path, cfg, log_writer)
         _write_pid_file(proc.pid)
         last_spawn_at = time.monotonic()
         xbmc.log(f"[jellykodi] started daemon pid={proc.pid} bin={bin_path}", xbmc.LOGINFO)
@@ -866,17 +935,16 @@ def run_service() -> None:
                     _stop_daemon_by_pid_or_pgrep(bin_path)
             if proc is not None and proc.poll() is not None:
                 now = time.monotonic()
-                if not restart_requested:
+                if not restart_requested and next_spawn_at == 0.0:
                     if last_spawn_at and (now - last_spawn_at) >= 60.0:
                         restart_backoff = 2.0
-                    if next_spawn_at == 0.0:
-                        next_spawn_at = now + restart_backoff
-                        xbmc.log(
-                            f"[jellykodi] daemon exited code={proc.returncode}; "
-                            f"restarting in {restart_backoff:.0f}s",
-                            xbmc.LOGWARNING,
-                        )
-                        restart_backoff = min(restart_backoff * 2.0, 60.0)
+                    next_spawn_at = now + restart_backoff
+                    xbmc.log(
+                        f"[jellykodi] daemon exited code={proc.returncode}; "
+                        f"restarting in {restart_backoff:.0f}s",
+                        xbmc.LOGWARNING,
+                    )
+                    restart_backoff = min(restart_backoff * 2.0, 60.0)
                 if restart_requested or now >= next_spawn_at:
                     if restart_requested:
                         xbmc.log(
@@ -885,14 +953,7 @@ def run_service() -> None:
                         )
                     restart_requested = False
                     next_spawn_at = 0.0
-                    _close_daemon_log(log_fh)
-                    log_fh = _open_daemon_log(daemon_log_path())
-                    proc = subprocess.Popen(
-                        [bin_path, "--config", cfg],
-                        stdout=log_fh,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
+                    proc = _spawn_daemon(bin_path, cfg, log_writer)
                     _write_pid_file(proc.pid)
                     last_spawn_at = time.monotonic()
                     pid_registered = False
@@ -908,28 +969,20 @@ def run_service() -> None:
                     )
                 elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
                     now = time.monotonic()
-                    if not restart_requested:
+                    if not restart_requested and next_spawn_at == 0.0:
                         if last_spawn_at and (now - last_spawn_at) >= 60.0:
                             restart_backoff = 2.0
-                        if next_spawn_at == 0.0:
-                            next_spawn_at = now + restart_backoff
-                            xbmc.log(
-                                f"[jellykodi] missing daemon detected; "
-                                f"restarting in {restart_backoff:.0f}s",
-                                xbmc.LOGWARNING,
-                            )
-                            restart_backoff = min(restart_backoff * 2.0, 60.0)
+                        next_spawn_at = now + restart_backoff
+                        xbmc.log(
+                            f"[jellykodi] missing daemon detected; "
+                            f"restarting in {restart_backoff:.0f}s",
+                            xbmc.LOGWARNING,
+                        )
+                        restart_backoff = min(restart_backoff * 2.0, 60.0)
                     if restart_requested or now >= next_spawn_at:
                         restart_requested = False
                         next_spawn_at = 0.0
-                        _close_daemon_log(log_fh)
-                        log_fh = _open_daemon_log(daemon_log_path())
-                        proc = subprocess.Popen(
-                            [bin_path, "--config", cfg],
-                            stdout=log_fh,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
+                        proc = _spawn_daemon(bin_path, cfg, log_writer)
                         _write_pid_file(proc.pid)
                         last_spawn_at = now
                         pid_registered = False
@@ -938,8 +991,6 @@ def run_service() -> None:
                             f"[jellykodi] restarted missing daemon pid={proc.pid}",
                             xbmc.LOGWARNING,
                         )
-            if _tick % 30 == 0:
-                _maybe_rotate_daemon_log(daemon_log_path())
             if player.isPlayingVideo():
                 if not player.item_id:
                     player._capture_ids()
@@ -1045,8 +1096,10 @@ def run_service() -> None:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
-            _remove_pid_file()
-        _close_daemon_log(log_fh)
+        pump = getattr(proc, "_log_pump", None) if proc is not None else None
+        if pump is not None:
+            pump.join(timeout=1.0)
+        log_writer.close()
         xbmc.log("[jellykodi] run_service exit", xbmc.LOGINFO)
 
 

@@ -245,6 +245,6 @@ harness surfaced:
 1. Up Next notify is gated on `System.HasAddon(service.upnext)` — the whole
    round trip (send *and* payload consumption) is skipped when Up Next is not
    installed.
-2. The daemon respawn path closes its log handles (`_close_daemon_log`) —
-   exactly one live `daemon.log` handle per daemon spawn, closed before a
-   respawn reassigns it and at service exit.
+2. The daemon's output is pumped through a service-owned rotating writer
+   (`_RotatingDaemonLog`); rotation never truncates output appended while the
+   writer is active, and the handle is closed at service exit.
