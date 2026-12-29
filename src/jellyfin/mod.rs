@@ -917,6 +917,8 @@ impl JellyfinClient {
             );
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("MediaSourceId");
+                obj.remove("AudioStreamIndex");
+                obj.remove("SubtitleStreamIndex");
             }
             return self.post_playback_info(item_id, &path, &body).await;
         }
@@ -1720,6 +1722,35 @@ mod tests {
         assert_eq!(bodies[0]["StartTimeTicks"], 1234);
         assert_eq!(bodies[0]["AudioStreamIndex"], 1);
         assert_eq!(bodies[0]["SubtitleStreamIndex"], 2);
+    }
+
+    #[tokio::test]
+    async fn playback_info_unscoped_retry_drops_source_specific_track_indices() {
+        let (base, srv) = spawn_capture_server(
+            2,
+            "200 OK",
+            r#"{"MediaSources":[],"PlaySessionId":"ps"}"#,
+        )
+        .await;
+        let cfg = Config {
+            server_url: base,
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        client
+            .playback_info("item", Some("src-a"), Some(1234), Some(1), Some(2))
+            .await
+            .unwrap();
+        let bodies = srv.await.unwrap();
+        assert_eq!(bodies[0]["MediaSourceId"], "src-a");
+        assert_eq!(bodies[0]["AudioStreamIndex"], 1);
+        assert_eq!(bodies[0]["SubtitleStreamIndex"], 2);
+        assert!(bodies[1].get("MediaSourceId").is_none());
+        assert!(bodies[1].get("AudioStreamIndex").is_none());
+        assert!(bodies[1].get("SubtitleStreamIndex").is_none());
+        assert_eq!(bodies[1]["StartTimeTicks"], 1234);
     }
 
     #[tokio::test]

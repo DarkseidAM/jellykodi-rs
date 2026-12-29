@@ -191,13 +191,7 @@ pub async fn resolve_play(
         .unwrap_or(0)
         / 10_000_000;
 
-    let resume_pos_secs = cw_resume_pos.unwrap_or_else(|| {
-        item.as_ref()
-            .and_then(|i| i.user_data.as_ref())
-            .and_then(|u| u.position_ticks)
-            .unwrap_or(0)
-            / 10_000_000
-    });
+    let resume_pos_secs = final_resume_pos_secs(state, item_id, item.as_ref()).await;
 
     let title = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let plot = item
@@ -318,6 +312,22 @@ pub async fn resolve_play(
         next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
+}
+
+async fn final_resume_pos_secs(
+    state: Option<&std::sync::Arc<crate::state::AppState>>,
+    item_id: &str,
+    item: Option<&JellyfinItem>,
+) -> i64 {
+    let item_pos_secs = item
+        .and_then(|i| i.user_data.as_ref())
+        .and_then(|u| u.position_ticks)
+        .unwrap_or(0)
+        / 10_000_000;
+    match state {
+        Some(s) => s.get_cw_resume_pos(item_id).await.unwrap_or(item_pos_secs),
+        None => item_pos_secs,
+    }
 }
 
 fn default_audio_stream_index(streams: &[MediaStream]) -> Option<i32> {
@@ -1158,6 +1168,48 @@ mod tests {
         assert_eq!(resolved.resume_pos_secs, 500);
         assert_eq!(resolved.title, "Late Movie");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn final_resume_pos_rereads_cw_cache_and_falls_back_to_item() {
+        let state = std::sync::Arc::new(crate::state::AppState::with_tuning(
+            crate::state::Tuning::default(),
+        ));
+        let item = JellyfinItem {
+            user_data: Some(crate::jellyfin::types::UserData {
+                play_count: None,
+                played: false,
+                position_ticks: Some(5_000_000_000),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            final_resume_pos_secs(Some(&state), "late-item", Some(&item)).await,
+            500
+        );
+        state.widgets.write().await.insert(
+            "continue_watching".into(),
+            serde_json::json!([{
+                "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=late-item",
+                "resume_pos": 100
+            }]),
+        );
+        assert_eq!(
+            final_resume_pos_secs(Some(&state), "late-item", Some(&item)).await,
+            100
+        );
+        state.widgets.write().await.insert(
+            "continue_watching".into(),
+            serde_json::json!([{
+                "plugin_url": "plugin://plugin.video.jellykodi/?mode=play&id=late-item",
+                "resume_pos": 200
+            }]),
+        );
+        assert_eq!(
+            final_resume_pos_secs(Some(&state), "late-item", Some(&item)).await,
+            200
+        );
     }
 
     #[test]

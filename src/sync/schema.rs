@@ -3197,7 +3197,8 @@ pub fn search_local(
         "ATTACH DATABASE ?1 AS jkmap",
         params![map_path.to_string_lossy()],
     )?;
-    let mut stmt = conn.prepare(
+    let tx = conn.unchecked_transaction()?;
+    let mut stmt = tx.prepare(
         "SELECT jellyfin_id, kind, title, year, plot, media_id, votes, rating FROM (
             SELECT m.jellyfin_id AS jellyfin_id, 'movie' AS kind, mo.c00 AS title,
                    CAST(mo.c07 AS INTEGER) AS year, mo.c01 AS plot,
@@ -3240,7 +3241,7 @@ pub fn search_local(
         hits.push(row?);
     }
     drop(stmt);
-    let mut art_stmt = conn.prepare(
+    let mut art_stmt = tx.prepare(
         "SELECT type, url FROM art WHERE media_type=?1 AND media_id=?2",
     )?;
     let mut out = Vec::with_capacity(hits.len());
@@ -3269,6 +3270,8 @@ pub fn search_local(
             art,
         });
     }
+    drop(art_stmt);
+    tx.commit()?;
     Ok(out)
 }
 
