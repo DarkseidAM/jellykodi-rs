@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.2](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.1...v0.8.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* review follow-ups (season plot, widget art/votes, API fields, shim refresh) ([#51](https://github.com/DarkseidAM/jellykodi-rs/issues/51)) ([a54bd44](https://github.com/DarkseidAM/jellykodi-rs/commit/a54bd4479f71071ab598b475e63290544ec48590))
+
+
+### Documentation
+
+* update README.md and AGENTS.md for v0.8.1 ([464524b](https://github.com/DarkseidAM/jellykodi-rs/commit/464524b57598ee17dee73510024571a46dbf5f17))
+
 ## [0.8.1](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.0...v0.8.1) (2026-12-29)
 
 
