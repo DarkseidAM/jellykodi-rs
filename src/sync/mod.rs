@@ -10,7 +10,8 @@ use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
     FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
-    insert_live_items, open_staging_db, refresh_item_versions, swap_into_place,
+    insert_live_items, open_staging_db, refresh_item_versions, replace_boxset_membership,
+    swap_into_place,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ const SYNC_FIELDS_ROOTS: &str = "DateCreated,PremiereDate,CommunityRating,Offici
 /// Full metadata for movies / series / boxsets (People joins are expensive on episodes).
 const SYNC_FIELDS_FULL: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Genres,Studios,People,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams,MediaSourceCount,Taglines,OriginalTitle,Tags,ProductionLocations,RemoteTrailers,SortName,Status,ImageTags,BackdropImageTags,VoteCount";
 
-/// Lean fields for Season/Episode — no People/Studios/Genres (huge JF JOIN cost).
+/// Lean fields for Season — no People/Studios/Genres (Episodes use SYNC_FIELDS_FULL).
 const SYNC_FIELDS_LEAN: &str = "DateCreated,PremiereDate,CommunityRating,OfficialRating,Overview,ProviderIds,RunTimeTicks,UserData,PrimaryVersionId,ParentId,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,ProductionYear,MediaStreams";
 
 /// Commit SQLite every N items inside a pass (fewer fsyncs on eMMC).
@@ -211,7 +212,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             state.request_resync();
         } else {
             match full_sync(&client, &cfg, &state).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    if !state.is_shutting_down() && state.take_delta_pending() {
+                        state.delta_notify.notify_one();
+                    }
+                }
                 Err(JellyError::Cancelled) => {
                     info!("initial full sync cancelled");
                 }
@@ -316,6 +321,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 .ok()
                                 .flatten()
                                 .unwrap_or_else(|| Utc::now().to_rfc3339());
+                            if state.take_delta_pending() {
+                                state.delta_notify.notify_one();
+                            }
                         }
                         Err(JellyError::Cancelled) => {
                             info!("full resync cancelled");
@@ -342,8 +350,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     break;
                 }
                 if state.syncing.load(Ordering::Relaxed) {
+                    state.mark_delta_pending();
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                     continue;
                 }
+                state.take_delta_pending();
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("delta sibling_map backfill failed: {e}");
                 }
@@ -373,6 +384,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     info!("sync worker shutting down");
                     break;
                 }
+                if state.take_delta_pending() {
+                    state.delta_notify.notify_one();
+                }
                 widgets::request_widget_refresh(&client, &state, scope).await;
             }
             _ = poll_tick.tick() => {
@@ -383,6 +397,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
+                state.take_delta_pending();
                 if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
                     warn!("poll sibling_map backfill failed: {e}");
                 }
@@ -407,6 +422,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if state.is_shutting_down() {
                     info!("sync worker shutting down");
                     break;
+                }
+                if state.take_delta_pending() {
+                    state.delta_notify.notify_one();
                 }
                 widgets::request_widget_refresh(&client, &state, scope).await;
             }
@@ -1098,9 +1116,10 @@ async fn delta_sync(
                 state.mark_library_changed();
             }
             if applied {
-                let result = apply_kodisync(client, cfg, state, &items).await;
+                let res = apply_kodisync(client, cfg, state, &items).await;
                 state.bump_library_gen();
-                structural |= result?;
+                let result = res?;
+                structural |= result;
             }
             Ok(DeltaChanges {
                 applied,
@@ -1112,6 +1131,17 @@ async fn delta_sync(
             Err(e)
         }
     }
+}
+
+async fn map_lookup(
+    map_path: &std::path::Path,
+    id: &str,
+) -> Result<Option<schema::MappedRow>> {
+    let map_path = map_path.to_path_buf();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || MapDb::lookup(&map_path, &id))
+        .await
+        .map_err(|e| JellyError::Other(format!("map lookup join: {e}")))?
 }
 
 /// Remembers sibling versions skipped in a delta batch until parent reconciliation finishes.
@@ -1180,9 +1210,18 @@ async fn apply_kodisync(
     let batch_epoch = state.userdata_epoch();
     let mut structural = false;
     let mut to_insert = Vec::new();
+    let mut to_update: Vec<(JellyfinItem, bool)> = Vec::new();
+    let mut pending_boxsets: Vec<String> = Vec::new();
     let mut rebuilt = std::collections::HashSet::new();
     let mut queued_ids = std::collections::HashSet::new();
     let mut sibling_queue = SiblingQueue::default();
+    let mut first_err: Option<JellyError> = None;
+    let mut record_err = |err: JellyError| {
+        warn!("{err}");
+        if first_err.is_none() {
+            first_err = Some(err);
+        }
+    };
     for it in items {
         let Some(id) = it.item_id.as_deref() else {
             continue;
@@ -1198,10 +1237,16 @@ async fn apply_kodisync(
                 state.mark_library_changed();
                 let videos = videos.clone();
                 let map_path = map_path.clone();
-                let id = id.to_string();
-                tokio::task::spawn_blocking(move || delete_mapped(&videos, &map_path, &id))
-                    .await
-                    .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                let id_owned = id.to_string();
+                let res = tokio::task::spawn_blocking(move || {
+                    delete_mapped(&videos, &map_path, &id_owned)
+                })
+                .await
+                .map_err(|e| JellyError::Other(format!("delete join: {e}")))
+                .and_then(|r| r);
+                if let Err(e) = res {
+                    record_err(e);
+                }
             }
             _ => {
                 let ud_epoch = state.userdata_epoch();
@@ -1214,23 +1259,35 @@ async fn apply_kodisync(
                         let videos_del = videos.clone();
                         let map_del = map_path.clone();
                         let id_del = id.to_string();
-                        tokio::task::spawn_blocking(move || {
+                        let res = tokio::task::spawn_blocking(move || {
                             delete_mapped(&videos_del, &map_del, &id_del)
                         })
                         .await
-                        .map_err(|e| JellyError::Other(format!("delete join: {e}")))??;
+                        .map_err(|e| JellyError::Other(format!("delete join: {e}")))
+                        .and_then(|r| r);
+                        if let Err(e) = res {
+                            record_err(e);
+                        }
                         continue;
                     }
                     Err(e) => {
-                        return Err(JellyError::Other(format!(
+                        record_err(JellyError::Other(format!(
                             "delta get_item {id} failed: {e}"
                         )));
+                        continue;
                     }
                 };
                 if let Some(pid) = alternate_primary_id(&item) {
-                    if !rebuilt.contains(pid)
-                        && MapDb::lookup(&map_path, pid).unwrap_or(None).is_some()
-                    {
+                    let pid_known = match map_lookup(&map_path, pid).await {
+                        Ok(row) => row.is_some(),
+                        Err(e) => {
+                            record_err(JellyError::Other(format!(
+                                "delta primary lookup {pid} failed: {e}"
+                            )));
+                            continue;
+                        }
+                    };
+                    if !rebuilt.contains(pid) && pid_known {
                         match client.get_item(pid).await {
                             Ok(primary) => {
                                 let _guard = state.userdata_lock.lock().await;
@@ -1238,26 +1295,33 @@ async fn apply_kodisync(
                                     || state.is_local_userdata_in_flight(id).await
                                     || state.userdata_epoch() != ud_epoch
                                 {
-                                    return Err(JellyError::Other(format!(
+                                    record_err(JellyError::Other(format!(
                                         "delta primary {pid} userdata superseded by local playback"
                                     )));
+                                    continue;
                                 }
                                 let videos_v = videos.clone();
                                 let map_v = map_path.clone();
                                 let pid_owned = pid.to_string();
-                                tokio::task::spawn_blocking(move || -> Result<()> {
+                                let res = tokio::task::spawn_blocking(move || -> Result<()> {
                                     refresh_item_versions(&videos_v, &map_v, &primary)?;
                                     apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
                                 })
                                 .await
-                                .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
-                                rebuilt.insert(pid.to_string());
+                                .map_err(|e| JellyError::Other(format!("version join: {e}")))
+                                .and_then(|r| r);
+                                match res {
+                                    Ok(()) => {
+                                        rebuilt.insert(pid.to_string());
+                                    }
+                                    Err(e) => record_err(e),
+                                }
                             }
                             Err(e) if is_missing_item(&e) => {
                                 warn!("delta primary {pid} is gone: {e}");
                             }
                             Err(e) => {
-                                return Err(JellyError::Other(format!(
+                                record_err(JellyError::Other(format!(
                                     "delta primary {pid} failed: {e}"
                                 )));
                             }
@@ -1265,63 +1329,102 @@ async fn apply_kodisync(
                     }
                     continue;
                 }
-                apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await?;
-                let known = MapDb::lookup(&map_path, id).unwrap_or(None).is_some();
-                if known
-                    && matches!(item.item_type.as_str(), "Movie" | "Episode")
-                    && !rebuilt.contains(id)
+                if let Err(e) =
+                    apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await
                 {
-                    let videos_v = videos.clone();
-                    let map_v = map_path.clone();
-                    let item_v = item.clone();
-                    tokio::task::spawn_blocking(move || {
-                        refresh_item_versions(&videos_v, &map_v, &item_v)
-                    })
-                    .await
-                    .map_err(|e| JellyError::Other(format!("version join: {e}")))??;
-                    rebuilt.insert(id.to_string());
+                    record_err(e);
+                    continue;
                 }
+                let known = match map_lookup(&map_path, id).await {
+                    Ok(row) => row.is_some(),
+                    Err(e) => {
+                        record_err(JellyError::Other(format!(
+                            "delta map lookup {id} failed: {e}"
+                        )));
+                        continue;
+                    }
+                };
                 let kind = item.item_type.as_str();
                 let keep = matches!(kind, "Movie" | "Series" | "Season" | "Episode" | "BoxSet");
+                if known && keep {
+                    let needs_versions =
+                        matches!(kind, "Movie" | "Episode") && !rebuilt.contains(id);
+                    to_update.push((item.clone(), needs_versions));
+                    if kind == "BoxSet" {
+                        pending_boxsets.push(id.to_string());
+                    }
+                }
                 if !known && keep && it.change_type.as_deref() != Some("Removed") {
                     if matches!(kind, "Episode" | "Movie") {
                         let siblings =
                             crate::jellyfin::sibling_version_ids(&item.id, Some(&item), &[]);
-                        if let Some(mapped_sib) = siblings
-                            .iter()
-                            .find(|sib| MapDb::lookup(&map_path, sib).unwrap_or(None).is_some())
-                        {
+                        let mut mapped_sib: Option<String> = None;
+                        let mut lookup_failed = false;
+                        for sib in &siblings {
+                            match map_lookup(&map_path, sib).await {
+                                Ok(Some(_)) => {
+                                    mapped_sib = Some(sib.clone());
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    record_err(JellyError::Other(format!(
+                                        "delta sibling lookup {sib} failed: {e}"
+                                    )));
+                                    lookup_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if lookup_failed {
+                            continue;
+                        }
+                        if let Some(mapped_sib) = mapped_sib {
                             let mut sib_gone = false;
                             if !rebuilt.contains(mapped_sib.as_str()) {
-                                match client.get_item(mapped_sib).await {
+                                match client.get_item(&mapped_sib).await {
                                     Ok(primary) => {
                                         let _guard = state.userdata_lock.lock().await;
-                                        if state.is_local_userdata_in_flight(mapped_sib).await
+                                        if state.is_local_userdata_in_flight(&mapped_sib).await
                                             || state.is_local_userdata_in_flight(id).await
                                             || state.userdata_epoch() != ud_epoch
                                         {
-                                            return Err(JellyError::Other(format!(
+                                            record_err(JellyError::Other(format!(
                                                 "delta sibling {mapped_sib} userdata superseded by local playback"
                                             )));
+                                            continue;
                                         }
                                         let videos_v = videos.clone();
                                         let map_v = map_path.clone();
                                         let sib_id = mapped_sib.clone();
                                         let item_ud = item.clone();
-                                        tokio::task::spawn_blocking(move || -> Result<()> {
-                                            refresh_item_versions(&videos_v, &map_v, &primary)?;
-                                            let ud_src = if item_ud.user_data.is_some() {
-                                                &item_ud
-                                            } else {
-                                                &primary
-                                            };
-                                            apply_item_userdata(&videos_v, &map_v, &sib_id, ud_src)
-                                        })
+                                        let res = tokio::task::spawn_blocking(
+                                            move || -> Result<()> {
+                                                refresh_item_versions(&videos_v, &map_v, &primary)?;
+                                                let ud_src = if item_ud.user_data.is_some() {
+                                                    &item_ud
+                                                } else {
+                                                    &primary
+                                                };
+                                                apply_item_userdata(
+                                                    &videos_v, &map_v, &sib_id, ud_src,
+                                                )
+                                            },
+                                        )
                                         .await
-                                        .map_err(
-                                            |e| JellyError::Other(format!("version join: {e}")),
-                                        )??;
-                                        rebuilt.insert(mapped_sib.clone());
+                                        .map_err(|e| {
+                                            JellyError::Other(format!("version join: {e}"))
+                                        })
+                                        .and_then(|r| r);
+                                        match res {
+                                            Ok(()) => {
+                                                rebuilt.insert(mapped_sib.clone());
+                                            }
+                                            Err(e) => {
+                                                record_err(e);
+                                                continue;
+                                            }
+                                        }
                                     }
                                     Err(e) if is_missing_item(&e) => {
                                         warn!(
@@ -1333,26 +1436,39 @@ async fn apply_kodisync(
                                         let videos_del = videos.clone();
                                         let map_del = map_path.clone();
                                         let sib_del = mapped_sib.clone();
-                                        tokio::task::spawn_blocking(move || {
+                                        let res = tokio::task::spawn_blocking(move || {
                                             delete_mapped(&videos_del, &map_del, &sib_del)
                                         })
                                         .await
-                                        .map_err(
-                                            |e| JellyError::Other(format!("delete join: {e}")),
-                                        )??;
+                                        .map_err(|e| {
+                                            JellyError::Other(format!("delete join: {e}"))
+                                        })
+                                        .and_then(|r| r);
+                                        if let Err(e) = res {
+                                            record_err(e);
+                                            continue;
+                                        }
                                         sib_gone = true;
                                     }
                                     Err(e) => {
-                                        return Err(JellyError::Other(format!(
+                                        record_err(JellyError::Other(format!(
                                             "delta sibling {mapped_sib} failed: {e}"
                                         )));
+                                        continue;
                                     }
                                 }
-                            } else {
-                                apply_userdata_guarded(
-                                    state, &videos, &map_path, mapped_sib, &item, ud_epoch,
-                                )
-                                .await?;
+                            } else if let Err(e) = apply_userdata_guarded(
+                                state,
+                                &videos,
+                                &map_path,
+                                &mapped_sib,
+                                &item,
+                                ud_epoch,
+                            )
+                            .await
+                            {
+                                record_err(e);
+                                continue;
                             }
                             if !sib_gone {
                                 continue;
@@ -1376,13 +1492,18 @@ async fn apply_kodisync(
         }
     }
     // Ensure parent seasons exist before inserting new episodes in a delta batch.
-    ensure_parent_seasons(
+    let mut parent_fetch_failed = false;
+    if let Err(e) = ensure_parent_seasons(
         &mut to_insert,
         &mut queued_ids,
         &map_path,
         |id| async move { client.get_item(&id).await },
     )
-    .await?;
+    .await
+    {
+        parent_fetch_failed = true;
+        record_err(e);
+    }
     loop {
         let present: std::collections::HashSet<String> =
             to_insert.iter().map(|it| it.id.clone()).collect();
@@ -1391,13 +1512,89 @@ async fn apply_kodisync(
         };
         queued_ids.insert(alt.id.clone());
         to_insert.push(alt);
-        ensure_parent_seasons(
+        if let Err(e) = ensure_parent_seasons(
             &mut to_insert,
             &mut queued_ids,
             &map_path,
             |id| async move { client.get_item(&id).await },
         )
-        .await?;
+        .await
+        {
+            parent_fetch_failed = true;
+            record_err(e);
+            break;
+        }
+    }
+    if parent_fetch_failed {
+        let batch_ids: std::collections::HashSet<String> =
+            to_insert.iter().map(|it| it.id.clone()).collect();
+        let mut kept = Vec::with_capacity(to_insert.len());
+        for it in to_insert {
+            if it.item_type == "Episode" {
+                let season_ok = match it.season_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(sid) => {
+                        batch_ids.contains(sid)
+                            || map_lookup(&map_path, sid).await.ok().flatten().is_some()
+                    }
+                    None => true,
+                };
+                let series_ok = match it.series_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(sid) => {
+                        batch_ids.contains(sid)
+                            || map_lookup(&map_path, sid).await.ok().flatten().is_some()
+                    }
+                    None => true,
+                };
+                if !season_ok || !series_ok {
+                    warn!(
+                        "skipping episode {} because parent season/series could not be resolved",
+                        it.id
+                    );
+                    continue;
+                }
+            }
+            kept.push(it);
+        }
+        to_insert = kept;
+    }
+    if !to_update.is_empty() {
+        let videos_u = videos.clone();
+        let map_u = map_path.clone();
+        let client_u = client.clone();
+        let cast_limit = cfg.cast_limit;
+        let version_ids: std::collections::HashSet<String> = to_update
+            .iter()
+            .filter(|(_, needs)| *needs)
+            .map(|(it, _)| it.id.clone())
+            .collect();
+        let items_u: Vec<JellyfinItem> = to_update.into_iter().map(|(it, _)| it).collect();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+            let mut msgs = Vec::new();
+            for (id, e) in
+                schema::update_mapped_items(&videos_u, &map_u, &client_u, &items_u, cast_limit)?
+            {
+                msgs.push(format!("delta update {id} failed: {e}"));
+            }
+            for item_u in &items_u {
+                if version_ids.contains(&item_u.id)
+                    && let Err(e) = refresh_item_versions(&videos_u, &map_u, item_u)
+                {
+                    msgs.push(format!("delta refresh_item_versions {} failed: {e}", item_u.id));
+                }
+            }
+            Ok(msgs)
+        })
+        .await
+        .map_err(|e| JellyError::Other(format!("update join: {e}")))
+        .and_then(|r| r);
+        match res {
+            Ok(msgs) => {
+                for msg in msgs {
+                    record_err(JellyError::Other(msg));
+                }
+            }
+            Err(e) => record_err(JellyError::Other(format!("delta update batch failed: {e}"))),
+        }
     }
     to_insert.sort_by_key(|it| match it.item_type.as_str() {
         "Movie" | "Series" | "BoxSet" => 0u8,
@@ -1409,7 +1606,7 @@ async fn apply_kodisync(
         // Inserts can partially commit before erroring; mark first.
         structural = true;
         state.mark_library_changed();
-        insert_live_items_guarded(
+        if let Err(e) = insert_live_items_guarded(
             state,
             &videos,
             &map_path,
@@ -1418,7 +1615,39 @@ async fn apply_kodisync(
             cfg.cast_limit,
             batch_epoch,
         )
-        .await?;
+        .await
+        {
+            record_err(e);
+        }
+    }
+    // Refresh BoxSet memberships after new movies in this batch have been inserted and mapped.
+    for id in pending_boxsets {
+        match client.boxset_movie_ids(&id).await {
+            Ok(movie_ids) => {
+                let videos_b = videos.clone();
+                let map_b = map_path.clone();
+                let id_b = id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    replace_boxset_membership(&videos_b, &map_b, &id_b, &movie_ids)
+                })
+                .await
+                .map_err(|e| JellyError::Other(format!("boxset join: {e}")))
+                .and_then(|r| r);
+                if let Err(e) = res {
+                    record_err(JellyError::Other(format!(
+                        "delta boxset membership {id} failed: {e}"
+                    )));
+                }
+            }
+            Err(e) => {
+                record_err(JellyError::Other(format!(
+                    "delta boxset_movie_ids {id} failed: {e}"
+                )));
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(structural)
 }

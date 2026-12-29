@@ -628,3 +628,27 @@ def test_ws_reconnect_triggers_catchup_delta(repo_root, kodi_home, fake_jellyfin
     finally:
         fake_admin.clear_faults()
         sc.stop()
+
+
+def test_delta_updates_existing_movie_title_and_plot(kodi_home, sidecar, ipc, fake_admin, fake_jellyfin):
+    wait_full_synced(ipc)
+    db = live_db(kodi_home)
+    last_full_before = ipc("STATUS")["last_full_sync"]
+    movie_id = scalar(db, "SELECT idMovie FROM movie WHERE c00='JF Sample Movie 1080'")
+    assert movie_id is not None
+
+    item = fake_jellyfin.library._items["jf-movie-1080"]
+    item["Name"] = "JF Updated Movie 1080"
+    item["Overview"] = "Updated plot delivered via delta without full resync."
+    fake_admin.mutate("touch_last_update", id="jf-movie-1080")
+    fake_jellyfin.push_ws({"MessageType": "LibraryChanged"})
+
+    _poll(
+        lambda: scalar(db, "SELECT c00 FROM movie WHERE idMovie=?", (movie_id,)) == "JF Updated Movie 1080",
+        timeout=15.0,
+        what="delta-updated movie.c00 for jf-movie-1080",
+    )
+    assert scalar(db, "SELECT c01 FROM movie WHERE idMovie=?", (movie_id,)) == (
+        "Updated plot delivered via delta without full resync."
+    )
+    assert ipc("STATUS")["last_full_sync"] == last_full_before
