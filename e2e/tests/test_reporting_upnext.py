@@ -239,6 +239,7 @@ def test_playback_error_reports_failed_stop(service_runner, recorder, fake_jelly
 def test_playback_ended_reports_next_media_type(service_runner, recorder, fake_jellyfin):
     runner = service_runner
     _set_session(recorder)
+    recorder.window_props["jellykodi.series_id"] = "show"
     recorder.window_props["jellykodi.next_media_type"] = "Video"
     recorder.player_values.update({
         "isPlayingVideo": True,

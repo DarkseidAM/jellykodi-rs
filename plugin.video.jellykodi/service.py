@@ -628,6 +628,13 @@ class UnifiedJellyPlayer(xbmc.Player):
                 version_hdr = win.getProperty("jellykodi.version_hdr")
             except Exception:
                 pass
+            upnext_installed = False
+            try:
+                upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
+            except Exception:
+                pass
+            play_next_enabled = _setting_on("play_next")
+            next_playback = upnext_installed or play_next_enabled
             payload = {
                 "event": event,
                 "item_id": self.item_id,
@@ -637,21 +644,22 @@ class UnifiedJellyPlayer(xbmc.Player):
                 "pos": report_pos,
                 "duration": self.duration,
             }
-            if event == "ended" and self.next_media_type:
+            if (
+                event == "ended"
+                and self.next_media_type
+                and not premature
+                and series_id
+                and next_playback
+            ):
                 payload["next_media_type"] = self.next_media_type
             notify_daemon(payload)
             _refresh_visible_container()
             self._clear_session()
-            upnext_installed = False
-            try:
-                upnext_installed = xbmc.getCondVisibility("System.HasAddon(service.upnext)")
-            except Exception:
-                pass
             if (
                 not premature
                 and item_id
                 and series_id
-                and _setting_on("play_next")
+                and play_next_enabled
                 and not upnext_installed
             ):
                 _play_next(item_id, series_id, version_name, version_tier, version_hdr)

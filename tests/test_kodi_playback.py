@@ -621,6 +621,35 @@ class UpNextServiceTest(KodiTest):
         })
         self.assertEqual(self.properties, {})
 
+    def test_playback_end_omits_next_media_type_without_next_playback_handler(self):
+        self.service.notify_daemon = Mock()
+        self.service._setting_on = Mock(return_value=False)
+        self.xbmc.getCondVisibility.return_value = False
+        self.properties.update({
+            "jellykodi.item_id": "current",
+            "jellykodi.series_id": "show",
+        })
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.next_media_type = "Video"
+        player.current_pos = 100.0
+        player.duration = 100.0
+        player.getTime = Mock(return_value=100.0)
+        player.getTotalTime = Mock(return_value=100.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_not_called()
+        self.service.notify_daemon.assert_called_once_with({
+            "event": "ended",
+            "item_id": "current",
+            "media_source_id": "",
+            "play_session_id": "",
+            "play_method": "DirectPlay",
+            "pos": 100.0,
+            "duration": 100.0,
+        })
+        self.assertEqual(self.properties, {})
+
     def test_refresh_visible_container_gates_on_media_or_home(self):
         self.xbmc.getCondVisibility.side_effect = lambda _cond: False
         self.assertFalse(self.service._refresh_visible_container())

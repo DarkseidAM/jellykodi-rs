@@ -194,8 +194,10 @@ def test_service_startup_hello_prime_reloadskin_and_library_gen_refresh(
         logs_seen = len(recorder.logs)
         builtins_seen = len(recorder.builtins)
         # Window.IsMedia is false on the harness home screen by default; open
-        # the media window so the gen-change notification issues the refresh.
+        # the media window (with home hidden) so the gen-change notification
+        # only issues the refresh through the media-window branch.
         recorder.cond_values["Window.IsMedia"] = True
+        recorder.cond_values["Window.IsVisible(home)"] = False
         fake_admin.mutate("set_played", id="jf-movie-1080", played=True)
         fake_jellyfin.push_ws({"MessageType": "UserDataChanged"})
         _poll(
