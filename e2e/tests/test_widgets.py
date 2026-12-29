@@ -144,7 +144,7 @@ WIDGET_KEYS = (
     "cast",
 )
 
-ITEM_FIELDS = ("title", "plugin_url", "is_folder", "is_playable", "art", "media_type")
+ITEM_FIELDS = ("title", "plugin_url", "is_folder", "is_playable", "art", "media_type", "votes")
 
 
 # ------------------------------------------------------- Step 1: payload shape
@@ -177,7 +177,7 @@ def test_every_widget_key_returns_a_well_formed_array(ipc):
 # ------------------------------------------- Step 2: Continue Watching merge
 
 
-def test_continue_watching_merges_resume_and_in_progress(ipc):
+def test_continue_watching_merges_resume_and_in_progress(fake_jellyfin, ipc):
     ipc("PRIME_WIDGETS", timeout=90)
 
     cw = ipc("WIDGET continue_watching")
@@ -188,7 +188,22 @@ def test_continue_watching_merges_resume_and_in_progress(ipc):
     assert "jf-ep-b" in ids, ids
     by_id = dict(zip(ids, cw))
     assert by_id["jf-movie-1080"]["media_type"] == "movie"
-    assert by_id["jf-ep-b"]["media_type"] == "episode"
+    episode = by_id["jf-ep-b"]
+    assert episode["media_type"] == "episode"
+    base = fake_jellyfin.base_url
+    assert episode["art"]["poster"] == (
+        f"{base}/Items/jf-show-alt/Images/Primary?maxWidth=600&quality=90&tag=jf-img-show-p"
+    )
+    assert episode["art"]["fanart"] == (
+        f"{base}/Items/jf-show/Images/Backdrop?maxWidth=1280&quality=90&tag=jf-img-show-b"
+    )
+    assert episode["art"]["landscape"] == (
+        f"{base}/Items/jf-show/Images/Thumb?maxWidth=800&quality=90&tag=jf-img-show-t"
+    )
+    assert episode["art"]["clearlogo"] == (
+        f"{base}/Items/jf-show/Images/Logo?maxWidth=800&quality=90&tag=jf-img-show-logo"
+    )
+    assert isinstance(episode["votes"], int)
 
     # No duplicate ids across the returned list.
     assert len(ids) == len(set(ids)), ids

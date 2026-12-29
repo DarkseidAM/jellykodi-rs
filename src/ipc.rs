@@ -243,6 +243,12 @@ pub async fn handle_event(
         .to_string();
     let pos = v.get("pos").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let duration = v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let failed = v.get("failed").and_then(|x| x.as_bool()).unwrap_or(false);
+    let next_media_type = v
+        .get("next_media_type")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
 
@@ -306,6 +312,7 @@ pub async fn handle_event(
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
                 let pm = play_method.clone();
+                let nmt = next_media_type.clone();
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -314,7 +321,16 @@ pub async fn handle_event(
                     let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
                     let stopped_ok = match c
-                        .reporting_stopped(&iid, &msid, &psid, position_ticks, duration_ticks, &pm)
+                        .reporting_stopped(
+                            &iid,
+                            &msid,
+                            &psid,
+                            position_ticks,
+                            duration_ticks,
+                            &pm,
+                            failed,
+                            &nmt,
+                        )
                         .await
                     {
                         Ok(()) => {

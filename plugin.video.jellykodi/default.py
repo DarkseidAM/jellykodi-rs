@@ -202,7 +202,7 @@ def render_items(items, content: str = "videos") -> None:
                     tag.setMpaa(mpaa)
                 rating = float(it.get("community_rating") or 0.0)
                 if rating > 0.0:
-                    tag.setRating(rating, 0, "default", True)
+                    tag.setRating(rating, int(it.get("votes") or 0), "default", True)
                 sort_title = it.get("sort_title") or ""
                 if sort_title:
                     tag.setSortTitle(sort_title)
@@ -545,7 +545,7 @@ def resolve_play(item_id: str) -> None:
         tag = li.getVideoInfoTag()
         rating = float(play.get("rating") or 0.0)
         if rating > 0.0:
-            tag.setRating(rating, 0, "default", True)
+            tag.setRating(rating, int(play.get("votes") or 0), "default", True)
         if start_offset > 0:
             tag.setResumePoint(float(start_offset), float(duration))
         elif duration > 0:
@@ -644,6 +644,11 @@ def resolve_play(item_id: str) -> None:
         win.setProperty("jellykodi.intro_start", str(play.get("intro_start_secs") or 0))
         win.setProperty("jellykodi.intro_end", str(play.get("intro_end_secs") or 0))
         win.setProperty("jellykodi.series_id", play.get("series_id") or "")
+        nxt = play.get("next_episode") or {}
+        if isinstance(nxt, dict) and nxt.get("id"):
+            win.setProperty("jellykodi.next_media_type", "Video")
+        else:
+            win.clearProperty("jellykodi.next_media_type")
         win.setProperty("jellykodi.version_name", version_name)
         win.setProperty("jellykodi.version_tier", "" if version_tier is None else str(version_tier))
         win.setProperty("jellykodi.version_hdr", version_hdr)

@@ -104,6 +104,15 @@ def test_play_resolves_directplay_url_and_sets_resolved_listitem(
     li = resolved["listitem"]
     assert li is recorder.list_items[-1]
 
+    playback = [
+        r for r in fake_jellyfin.requests
+        if r["method"] == "POST" and r["path"] == "/Items/jf-movie-1080/PlaybackInfo"
+    ]
+    assert playback, "expected a PlaybackInfo request"
+    assert playback[-1]["body"]["StartTimeTicks"] == 12_340_000_000
+    assert "AudioStreamIndex" not in playback[-1]["body"]
+    assert "jellykodi.next_media_type" not in recorder.window_props
+
     # DirectPlay URL: the fixture source carries DirectStreamUrl, so the shim
     # resolves the direct stream (src/playback.rs stream_url_for).
     assert li.path == f"{fake_jellyfin.base_url}/Videos/jf-movie-1080/stream"
@@ -151,6 +160,14 @@ def test_play_filters_graphic_subtitles_and_keeps_text_subtitles(
     assert recorder.resolved[-1]["succeeded"] is True
     li = recorder.resolved[-1]["listitem"]
     assert li.path == f"{fake_jellyfin.base_url}/Videos/jf-movie-multi/stream"
+
+    playback = [
+        r for r in fake_jellyfin.requests
+        if r["method"] == "POST" and r["path"] == "/Items/jf-movie-multi/PlaybackInfo"
+    ]
+    assert playback, "expected a PlaybackInfo request"
+    assert playback[-1]["body"]["MediaSourceId"] == "ms-2160"
+    assert playback[-1]["body"]["AudioStreamIndex"] == 1
 
     base = fake_jellyfin.base_url
     assert li.subtitles == [
@@ -390,11 +407,13 @@ def test_next_episode_context_emits_upnext_hex_payload(
     assert play_info["item_id"] == query["id"][0] == nxt["episodeid"]
     # The currently resolved item is carried as current_episode/window props.
     assert recorder.window_props["jellykodi.item_id"] == "jf-ep-b"
+    assert recorder.window_props["jellykodi.next_media_type"] == "Video"
 
     # No next episode -> the payload property is cleared, not left stale.
     run_plugin({"mode": "play", "id": "jf-movie-1080"}, argv3="resume:true")
     assert recorder.resolved[-1]["succeeded"] is True
     assert "jellykodi.upnext_payload" not in recorder.window_props
+    assert "jellykodi.next_media_type" not in recorder.window_props
 
 
 # ------------------------------------------------------------------- Step 7
@@ -571,3 +590,19 @@ def test_transcode_only_fallback_and_direct_beats_transcode(
     assert "master.m3u8" in li.path
     assert "MediaSourceId=jf-movie-1080-transcode" in li.path
     assert not li.path.endswith("/stream")
+
+
+def test_play_passes_vote_count_to_set_rating(
+    fake_jellyfin, fake_admin, sidecar, recorder, run_plugin
+):
+    recorder.settings["version_prompt"] = "false"
+    recorder.settings["resume_prompt"] = "false"
+    item = fake_admin.item("jf-movie-1080")
+    item["VoteCount"] = 4321
+    fake_admin.mutate("add_item", item=item)
+
+    run_plugin({"mode": "play", "id": "jf-movie-1080"}, argv3="resume:true")
+    assert recorder.resolved[-1]["succeeded"] is True
+    tag = recorder.resolved[-1]["listitem"].getVideoInfoTag()
+    assert tag.rating == 7.4
+    assert tag.rating_votes == 4321
