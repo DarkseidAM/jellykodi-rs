@@ -7,26 +7,62 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
-pub async fn serve_socket(path: &Path, client: JellyfinClient, state: Arc<AppState>) -> Result<()> {
+const MAX_IPC_LINE_BYTES: usize = 65_536;
+const IPC_READ_TIMEOUT_SECS: u64 = 5;
+
+pub async fn serve_socket(
+    path: &Path,
+    client: JellyfinClient,
+    state: Arc<AppState>,
+    allow_other_uid: bool,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    // Allow Kodi (often different uid on some builds) to connect — CoreELEC is root.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
-    }
-    info!("ipc listening on {}", path.display());
+    let owner_uid = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = if allow_other_uid { 0o666 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        std::fs::metadata(path)?.uid()
+    };
+    info!(
+        "ipc listening on {} (allow_other_uid={allow_other_uid})",
+        path.display()
+    );
 
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                warn!("ipc accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        #[cfg(unix)]
+        if !allow_other_uid {
+            match stream.peer_cred() {
+                Ok(cred) if cred.uid() == owner_uid || cred.uid() == 0 => {}
+                Ok(cred) => {
+                    warn!(
+                        "ipc rejected unauthorized peer uid={} (owner={owner_uid})",
+                        cred.uid()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!("ipc failed to read peer credentials: {e}");
+                    continue;
+                }
+            }
+        }
         let client = client.clone();
         let state = Arc::clone(&state);
         tokio::spawn(async move {
@@ -43,11 +79,35 @@ async fn handle_client(
     state: Arc<AppState>,
 ) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let Some(line) = lines.next_line().await? else {
-        return Ok(());
+    let mut limited = BufReader::new(reader.take((MAX_IPC_LINE_BYTES + 1) as u64));
+    let mut buf = Vec::new();
+    let read_res = tokio::time::timeout(
+        std::time::Duration::from_secs(IPC_READ_TIMEOUT_SECS),
+        limited.read_until(b'\n', &mut buf),
+    )
+    .await;
+    let n = match read_res {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = writer
+                .write_all(b"{\"error\":\"ipc read timeout\"}\n")
+                .await;
+            return Err(JellyError::Other("ipc read timeout".into()));
+        }
     };
-    let line = line.trim().to_string();
+    if n == 0 {
+        return Ok(());
+    }
+    if buf.len() > MAX_IPC_LINE_BYTES {
+        let _ = writer
+            .write_all(b"{\"error\":\"ipc line exceeds 65536 bytes\"}\n")
+            .await;
+        return Err(JellyError::Other("ipc line exceeds 65536 bytes".into()));
+    }
+    let line = std::str::from_utf8(&buf)
+        .map_err(|e| JellyError::Other(format!("invalid utf-8 in ipc line: {e}")))?
+        .trim()
+        .to_string();
     let response = dispatch(&line, &client, &state).await;
     let body = match response {
         Ok(v) => v.to_string(),
@@ -433,5 +493,93 @@ mod tests {
             second_uptime >= first_uptime,
             "uptime_secs must be monotonic: {second_uptime} < {first_uptime}"
         );
+    }
+
+    fn test_client() -> JellyfinClient {
+        let cfg = Config {
+            server_url: "https://example.test".into(),
+            user_id: "u".into(),
+            access_token: "t".into(),
+            ..Config::default()
+        };
+        JellyfinClient::new(&cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn oversized_ipc_line_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ipc.sock");
+        let client = test_client();
+        let state = AppState::new();
+        let server_sock = sock.clone();
+        let handle = tokio::spawn(async move {
+            let _ = serve_socket(&server_sock, client, state, false).await;
+        });
+
+        // Wait for socket to appear.
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock.exists(), "socket did not bind");
+
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let big = vec![b'A'; 70_000];
+        let _ = stream.write_all(&big).await;
+        let _ = stream.shutdown().await;
+
+        let mut buf = Vec::new();
+        match tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf).await {
+            Ok(_) => {
+                let body = String::from_utf8_lossy(&buf);
+                assert!(
+                    body.is_empty() || body.contains("error"),
+                    "expected error or closed connection for oversized line, got: {body:?}"
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                ) => {}
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+        handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn socket_mode_is_0600_by_default_and_0666_when_allowed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        for (name, allow_other_uid, expected_mode) in [
+            ("default.sock", false, 0o600),
+            ("shared.sock", true, 0o666),
+        ] {
+            let sock = dir.path().join(name);
+            let client = test_client();
+            let state = AppState::new();
+            let server_sock = sock.clone();
+            let handle = tokio::spawn(async move {
+                let _ = serve_socket(&server_sock, client, state, allow_other_uid).await;
+            });
+
+            for _ in 0..50 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, expected_mode,
+                "socket {name} (allow_other_uid={allow_other_uid}) expected mode {expected_mode:o}, got {mode:o}"
+            );
+            handle.abort();
+        }
     }
 }

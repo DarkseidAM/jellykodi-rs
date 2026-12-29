@@ -73,10 +73,11 @@ async fn main() {
     });
 
     let sock = cfg.socket_path.clone();
+    let allow_other_uid = cfg.ipc_allow_other_uid;
     let ipc_client = client.clone();
     let ipc_state = Arc::clone(&state);
     let mut ipc_task = tokio::spawn(async move {
-        if let Err(e) = ipc::serve_socket(&sock, ipc_client, ipc_state).await {
+        if let Err(e) = ipc::serve_socket(&sock, ipc_client, ipc_state, allow_other_uid).await {
             error!("ipc server exited: {e}");
         }
     });

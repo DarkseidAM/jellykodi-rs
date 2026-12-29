@@ -96,8 +96,8 @@ def render_items(items, content: str = "videos") -> None:
             if content in ("movies", "episodes", "tvshows", "seasons", "videos", "sets")
             else "videos",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_items setContent failed: {exc}", xbmc.LOGDEBUG)
 
     dir_items = []
     for it in items or []:
@@ -157,8 +157,11 @@ def render_items(items, content: str = "videos") -> None:
                                     duration=duration,
                                 )
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            xbmc.log(
+                                f"[jellykodi] render_items addVideoStream failed: {exc}",
+                                xbmc.LOGDEBUG,
+                            )
                         if v_hdr:
                             li.setProperty("video.hdrtype", v_hdr)
                     audio = streams.get("audio")
@@ -174,10 +177,16 @@ def render_items(items, content: str = "videos") -> None:
                                     language=a_lang,
                                 )
                             )
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                        except Exception as exc:
+                            xbmc.log(
+                                f"[jellykodi] render_items addAudioStream failed: {exc}",
+                                xbmc.LOGDEBUG,
+                            )
+            except Exception as exc:
+                xbmc.log(
+                    f"[jellykodi] render_items metadata failed: {exc}",
+                    xbmc.LOGDEBUG,
+                )
 
             # Rich metadata (Rating, Genres, Studios, MPAA, Cast, UniqueIDs)
             try:
@@ -221,16 +230,22 @@ def render_items(items, content: str = "videos") -> None:
                         if c.get("name")
                     ]
                     tag.setCast(actors)
-            except Exception:
-                pass
+            except Exception as exc:
+                xbmc.log(
+                    f"[jellykodi] render_items rich metadata failed: {exc}",
+                    xbmc.LOGDEBUG,
+                )
 
             unique_ids = it.get("unique_ids") or {}
             if unique_ids and isinstance(unique_ids, dict):
                 try:
                     tag = li.getVideoInfoTag()
                     tag.setUniqueIDs(unique_ids, defaultuniqueid=_default_unique_id(unique_ids))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    xbmc.log(
+                        f"[jellykodi] render_items unique ids failed: {exc}",
+                        xbmc.LOGDEBUG,
+                    )
 
             if media == "movie" and year > 0:
                 li.setLabel2(str(year))
@@ -246,7 +261,8 @@ def render_items(items, content: str = "videos") -> None:
                 li.setProperty("IsFolder", "true")
 
             dir_items.append((url, li, is_folder))
-        except Exception:
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] render_items item failed: {exc}", xbmc.LOGDEBUG)
             continue
 
     try:
@@ -254,16 +270,17 @@ def render_items(items, content: str = "videos") -> None:
             xbmcplugin.addDirectoryItems(HANDLE, dir_items, len(dir_items))
         try:
             xbmcplugin.addSortMethod(HANDLE, xbmcplugin.SORT_METHOD_UNSORTED)
-        except Exception:
-            pass
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] render_items addSortMethod failed: {exc}", xbmc.LOGDEBUG)
         # Never cacheToDisc — empty boot listings stick forever.
         xbmcplugin.endOfDirectory(
             HANDLE,
             cacheToDisc=False,
-            succeeded=bool(dir_items),
+            succeeded=True,
             updateListing=False,
         )
-    except Exception:
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_items endOfDirectory failed: {exc}", xbmc.LOGDEBUG)
         _fail_dir()
 
 
@@ -302,14 +319,16 @@ def render_browse(item_id: str) -> None:
         return
     content = "videos"
     if isinstance(items, list) and items:
-        mt = str(items[0].get("media_type") or "")
-        content = {
-            "movie": "movies",
-            "episode": "episodes",
-            "season": "seasons",
-            "tvshow": "tvshows",
-            "set": "sets",
-        }.get(mt, "videos")
+        media_types = {str(x.get("media_type") or "") for x in items}
+        if len(media_types) == 1:
+            mt = next(iter(media_types))
+            content = {
+                "movie": "movies",
+                "episode": "episodes",
+                "season": "seasons",
+                "tvshow": "tvshows",
+                "set": "sets",
+            }.get(mt, "videos")
     render_items(items, content=content)
 
 
@@ -551,8 +570,11 @@ def resolve_play(item_id: str) -> None:
                 hdr = vt.get("hdr_type")
                 if hdr:
                     li.setProperty("video.hdrtype", str(hdr))
-            except Exception:
-                pass
+            except Exception as exc:
+                xbmc.log(
+                    f"[jellykodi] resolve_play addVideoStream failed: {exc}",
+                    xbmc.LOGDEBUG,
+                )
         for at in streams.get("audio") or []:
             try:
                 tag.addAudioStream(
@@ -562,8 +584,11 @@ def resolve_play(item_id: str) -> None:
                         language=at.get("language", ""),
                     )
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                xbmc.log(
+                    f"[jellykodi] resolve_play addAudioStream failed: {exc}",
+                    xbmc.LOGDEBUG,
+                )
         for st in streams.get("subtitle") or []:
             try:
                 tag.addSubtitleStream(
@@ -571,8 +596,11 @@ def resolve_play(item_id: str) -> None:
                         language=st.get("language", ""),
                     )
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                xbmc.log(
+                    f"[jellykodi] resolve_play addSubtitleStream failed: {exc}",
+                    xbmc.LOGDEBUG,
+                )
 
     # External Subtitles (Option 1: direct URL streaming for text formats only)
     subs = []
@@ -597,8 +625,8 @@ def resolve_play(item_id: str) -> None:
     if subs:
         try:
             li.setSubtitles(subs)
-        except Exception:
-            pass
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] resolve_play setSubtitles failed: {exc}", xbmc.LOGDEBUG)
 
     chosen = next((s for s in avail if s.get("id") == play.get("media_source_id")), None)
     version_name = (chosen or {}).get("name") or ""
@@ -658,12 +686,15 @@ def _notify_action(command: str, ok_text: str) -> None:
     except Exception as exc:
         try:
             xbmcgui.Dialog().notification("JellyKodi", str(exc), xbmcgui.NOTIFICATION_ERROR, 4000)
-        except Exception:
-            pass
+        except Exception as notify_exc:
+            xbmc.log(
+                f"[jellykodi] _notify_action notification failed: {notify_exc}",
+                xbmc.LOGDEBUG,
+            )
     try:
         xbmcplugin.endOfDirectory(HANDLE)
-    except Exception:
-        pass
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] _notify_action endOfDirectory failed: {exc}", xbmc.LOGDEBUG)
 
 
 def _apply_server_settings() -> None:
@@ -684,6 +715,18 @@ def _apply_server_settings() -> None:
     cfg["app_password"] = addon.getSetting("app_password") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
+    cfg.setdefault("device_name", "CoreELEC")
+    cfg.setdefault("socket_path", sock_path())
+    cfg.setdefault("kodi_db_dir", xbmcvfs.translatePath("special://database"))
+    cfg.setdefault("staging_dir", xbmcvfs.translatePath("special://temp"))
+    cfg.setdefault("map_db_path", os.path.join(addon_data_path(), "jellykodi_map.db"))
+    cfg.setdefault("playback_timeout_secs", 20)
+    cfg.setdefault("http_timeout_secs", 60)
+    cfg.setdefault("sync_page_size", 300)
+    cfg.setdefault("sync_concurrency", 4)
+    cfg.setdefault("sync_concurrency_playing", 1)
+    cfg.setdefault("cast_limit", 15)
+    cfg.setdefault("kodisync_poll_secs", 300)
     tmp = os.path.join(addon_data_path(), f".config.json.tmp.{os.getpid()}")
     try:
         os.unlink(tmp)

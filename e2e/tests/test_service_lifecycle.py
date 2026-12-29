@@ -34,10 +34,10 @@ from e2e.harness.addon import ServiceRunner, seed_service_config
 from e2e.harness.ipc import ipc_send
 from e2e.harness.sidecar import ensure_binary
 
-# service.py's one-shot ReloadSkin flag: keyed on os.getppid(), which is
+# service.py's one-shot ReloadSkin flag: keyed on os.getpid(), which is
 # STABLE within one pytest process — ServiceRunner resets it in setup AND
 # teardown, and the tests assert its one-shot semantics.
-SKIN_FLAG = f"/tmp/jellykodi-skin-{os.getppid()}"
+SKIN_FLAG = f"/tmp/jellykodi-skin-{os.getpid()}"
 
 
 # ------------------------------------------------------------ fake control plane
@@ -386,3 +386,109 @@ def test_apply_settings_rewrites_config_and_creates_restart_flag(
     # Rewritten in place: the service's path layout survives untouched.
     assert cfg["socket_path"] == str(kodi_home.profile / "jellykodi.sock")
     assert (kodi_home.profile / ".restart_daemon").exists()
+
+
+def test_apply_settings_bootstraps_complete_0600_config_without_existing_file(
+    kodi_home, recorder, run_plugin
+):
+    cfg_path = kodi_home.profile / "config.json"
+    if cfg_path.exists():
+        cfg_path.unlink()
+    recorder.settings.update({
+        "server_url": "https://jf-boot.invalid/",
+        "user_id": "jf-user-boot",
+        "username": "jf-alice",
+        "app_password": "jf-app-password",
+        "access_token": "jf-token-boot",
+        "device_id": "jf-device-boot",
+    })
+
+    run_plugin({"mode": "apply_settings"})
+
+    assert cfg_path.exists()
+    assert os.stat(cfg_path).st_mode & 0o777 == 0o600
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    required_keys = (
+        "server_url",
+        "user_id",
+        "username",
+        "app_password",
+        "access_token",
+        "device_id",
+        "device_name",
+        "socket_path",
+        "kodi_db_dir",
+        "staging_dir",
+        "map_db_path",
+        "playback_timeout_secs",
+        "http_timeout_secs",
+        "sync_page_size",
+        "sync_concurrency",
+        "sync_concurrency_playing",
+        "cast_limit",
+        "kodisync_poll_secs",
+    )
+    for key in required_keys:
+        assert key in cfg, f"missing required config key: {key}"
+    assert cfg["server_url"] == "https://jf-boot.invalid"
+    assert cfg["socket_path"] == str(kodi_home.profile / "jellykodi.sock")
+
+
+def test_daemon_log_rotates_when_exceeding_cap(repo_root, kodi_home, recorder, tmp_path):
+    from e2e.harness.addon import load_addon_module
+
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    svc = load_addon_module("service", kodi_home.addon_dir, ["service.py"], recorder)
+    log_path = tmp_path / "daemon.log"
+    payload = b"x" * (2 * 1024 * 1024 + 128)
+    log_path.write_bytes(payload)
+
+    fh = svc._open_daemon_log(str(log_path))
+    try:
+        rotated = tmp_path / "daemon.log.1"
+        assert rotated.exists(), "daemon.log.1 should exist after rotation"
+        assert rotated.read_bytes() == payload
+        assert log_path.stat().st_size == 0
+    finally:
+        fh.close()
+
+
+def test_daemon_log_writer_rotates_without_losing_appends(
+    repo_root, kodi_home, recorder, tmp_path
+):
+    from e2e.harness.addon import load_addon_module
+
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    svc = load_addon_module("service", kodi_home.addon_dir, ["service.py"], recorder)
+    log_path = tmp_path / "daemon.log"
+    first = b"a" * 700
+    second = b"b" * 700
+    third = b"c" * 100
+    writer = svc._RotatingDaemonLog(str(log_path), max_bytes=1024)
+    try:
+        writer.write(first)
+        writer.write(second)
+        writer.write(third)
+    finally:
+        writer.close()
+    rotated = tmp_path / "daemon.log.1"
+    assert rotated.exists()
+    assert rotated.read_bytes() + log_path.read_bytes() == first + second + third
+
+
+def test_cleanup_stale_skin_flags_ignores_overflow_pids(repo_root, kodi_home, recorder):
+    from e2e.harness.addon import load_addon_module
+
+    kodi_home.install_addon(repo_root, ensure_binary(repo_root))
+    svc = load_addon_module("service", kodi_home.addon_dir, ["service.py"], recorder)
+    bad_flag = "/tmp/jellykodi-skin-999999999999"
+    with open(bad_flag, "w", encoding="utf-8"):
+        pass
+    try:
+        svc._cleanup_stale_skin_flags()
+    finally:
+        try:
+            os.remove(bad_flag)
+        except OSError:
+            pass
+
