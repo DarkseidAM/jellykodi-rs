@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.1](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.0...v0.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** add queue: max, live Pages feed version guard, and draft-for-SHA rerun recovery ([#33](https://github.com/DarkseidAM/jellykodi-rs/issues/33)) ([#47](https://github.com/DarkseidAM/jellykodi-rs/issues/47)) ([5b71e8a](https://github.com/DarkseidAM/jellykodi-rs/commit/5b71e8a9aacfe8e849d53cc162e6242b50ecf6ce))
+* **config:** validate server_url scheme/host and positive numeric bounds ([#40](https://github.com/DarkseidAM/jellykodi-rs/issues/40)) ([995618f](https://github.com/DarkseidAM/jellykodi-rs/commit/995618fb6058df64f3b8c27c7ccc55f93d548bb0))
+* **daemon,ws:** handle SIGTERM, honest startup online, and harden WS reconnect ([#41](https://github.com/DarkseidAM/jellykodi-rs/issues/41)) ([ffca197](https://github.com/DarkseidAM/jellykodi-rs/commit/ffca19796833af0ef93a5effbf08f8ab27c488dc))
+* **ipc,shim:** restrict socket mode, bootstrap full config, log rotation, backoff, and doc accuracy ([#46](https://github.com/DarkseidAM/jellykodi-rs/issues/46)) ([d2898bb](https://github.com/DarkseidAM/jellykodi-rs/commit/d2898bb0055ce06bc8a75c2bbbf8bb28c38c7b13))
+* **media:** HDR10+/DvProfile, tagged art URLs, episode version URL, duration and rating_type ([#42](https://github.com/DarkseidAM/jellykodi-rs/issues/42)) ([e8ee431](https://github.com/DarkseidAM/jellykodi-rs/commit/e8ee43161b1b76640a909757dd4cd7ef6f3c7d26))
+* **playback:** encode PlaybackInfo, report real PlayMethod, stop transcodes, refresh EOF pos, remove stream_url prop ([#43](https://github.com/DarkseidAM/jellykodi-rs/issues/43)) ([0992032](https://github.com/DarkseidAM/jellykodi-rs/commit/0992032337a64df9a2f22c29e9bf8fbf2263f0c1))
+* **schema:** support Kodi 21/22/23 MyVideos dynamically and harden staging/swap ([#44](https://github.com/DarkseidAM/jellykodi-rs/issues/44)) ([fdd7219](https://github.com/DarkseidAM/jellykodi-rs/commit/fdd721962c7b5fbf247f434bfe88221c9e33e85c))
+* **sync:** WAL MapDb, cascading deletes, hash collision guard, and delta metadata updates ([#45](https://github.com/DarkseidAM/jellykodi-rs/issues/45)) ([21fa1dd](https://github.com/DarkseidAM/jellykodi-rs/commit/21fa1ddbc6830173d6d62bac114852f921c57f6d))
+
 ## [0.8.0](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.7.4...v0.8.0) (2026-12-28)
 
 
