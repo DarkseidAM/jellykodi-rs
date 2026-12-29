@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (99 tests)
+  tests/                 # Tier 0 host suite (112 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -68,7 +68,7 @@ Policy invariants: `live-parity` sets `timeout-minutes` (10) and `box` sets
 releases: `release-please` opens Release PRs on `main` (`release-please-config.json`,
 `.release-please-manifest.json`), creates tags + **draft** releases on merge, and
 `release.yml` waits on `e2e` (`strict_kodi: true`) before injecting `<news>`,
-publishing the draft release, and deploying GitHub Pages; normal pushes to `main`
+publishing the draft release, and deploying GitHub Pages (`release.yml` uses `queue: max` concurrency, a live Pages feed version guard in `scripts/release_guards.py`, and draft-for-SHA rerun recovery); normal pushes to `main`
 (and PRs) build `-dev` packages ungated (`test-and-build` whitelists a `skipped`
 e2e result) while the e2e suite runs in its own workflow.
 
@@ -88,6 +88,7 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | `app_password` | `None` | JellyfinSecurity app password for reactive `AuthenticateByName` re-auth. |
 | `token_cache_path` | `<config dir>/token_cache.json` | Persisted refreshed token (`0600`, used when mtime >= `config.json` mtime; deleted by shim on Apply Settings). |
 | `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
+| `ipc_allow_other_uid` | `false` | Allow other UIDs to connect to the IPC Unix socket (mode `0666` instead of `0600` + `peer_cred` UID check; enabled by `e2e/box/isolated.py` for the cross-UID bridge). |
 
 Auth behavior: on `401`/`403`, `JellyfinClient` and `ws` perform single-flight reactive re-auth via `POST /Users/AuthenticateByName` (pinned to `device_id`) and retry once; on failure, the daemon stays up, backs off, and reports `auth` state in `STATUS`.
 
@@ -149,7 +150,8 @@ sandboxed unprivileged transient unit (`<unit>-bridge`) runs under the distinct
 `systemd-network` identity (uid/gid 193, not the candidate's 65534) and listens
 on `bridge/bridge.sock` (mode 0600 inside the `systemd-network`-owned `bridge/`
 dir under the root-only temp tree the candidate cannot reach), forwarding to
-the daemon's `0666` socket at `/tmp/run/jellykodi.sock`; the runner's SSH local
+the daemon's `0666` socket at `/tmp/run/jellykodi.sock` (opted in via
+`"ipc_allow_other_uid": true`; default is `0600` + `peer_cred` UID check); the runner's SSH local
 forward targets only that bridge socket. The distinct bridge UID (plus
 `InaccessiblePaths`) means the candidate cannot replace the SSH-facing endpoint
 via `/proc/<bridge-pid>/root` or follow a candidate-controlled socket symlink

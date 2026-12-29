@@ -16,7 +16,7 @@ Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemo
 
 ## Highlights
 
-- **Native Kodi Library Sync** — Stages and atomically swaps `MyVideos149` / `MyVideos150` databases (movies, multi-library series merge, boxsets, multi-version `videoversion` rows) tracked via `jellykodi_map.db`, with incremental `KodiSyncQueue` + WebSocket delta updates.
+- **Native Kodi Library Sync** — Dynamically clones the live schema to stage and atomically swap `MyVideos` databases (Kodi 21 `MyVideos131`, Kodi 22 `MyVideos149`/`150`, Kodi 23 `MyVideos154`; movies, multi-library series merge, boxsets, multi-version `videoversion` rows) tracked via `jellykodi_map.db`, with incremental `KodiSyncQueue` + WebSocket delta updates.
 - **Instant RAM-Cached Widgets** — Startup widget priming (`PRIME_WIDGETS`) + background refresh keep home rows responsive, with optimistic stop-time updates to **Continue Watching** before the server poll catches up.
 - **Modern Playback Experience** — Resolves `PlaybackInfo` streams, filters out bitmap subtitles from `setSubtitles` to avoid Kodi curl stalls, integrates with **Up Next** (`service.upnext`) plus a built-in next-episode fallback, skips intros, and preserves sticky version selection across episodes.
 - **Premature-EOF Protection** — Guards `onPlayBackEnded` against truncated HTTP streams so failed reads do not falsely mark unwatched media complete or skip to the next episode.
@@ -24,7 +24,7 @@ Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemo
 ## Requirements
 
 - **Jellyfin 12.x** server (tested against **12.4.0**)
-- **CoreELEC** on `aarch64` with **Kodi 21+** (Omega) or **Kodi 22** (Piers; `MyVideos149`–`MyVideos150`, Python 3.14-safe) — e.g. Homatics Box R 4K Plus
+- **CoreELEC** on `aarch64` with **Kodi 21** (Omega), **Kodi 22** (Piers), or **Kodi 23** (dynamic `MyVideos131` / `149` / `150` / `154`, Python 3.14-safe) — e.g. Homatics Box R 4K Plus
 - **Modern auth only** — `Authorization: MediaBrowser …` (legacy `X-Emby-Token` and `api_key` query auth are **not** used)
 
 ## Install (CoreELEC)
@@ -101,7 +101,7 @@ flowchart LR
     Service["service.py (supervises daemon + xbmc.Player)"] <-->|"Unix socket (jellykodi.sock)"| Daemon["jellykodi-rs (Tokio)"]
     Default <-->|"Unix socket (WIDGET, PLAY, BROWSE...)"| Daemon
     Daemon <-->|"HTTP/1.1 + WebSocket + KodiSyncQueue"| JF["Jellyfin 12 Server"]
-    Daemon -->|"Atomic stage & swap"| DB["MyVideos149/150.db + jellykodi_map.db"]
+    Daemon -->|"Atomic stage & swap"| DB["MyVideos131/149/150/154.db + jellykodi_map.db"]
 ```
 
 | Component | Role |
@@ -110,7 +110,7 @@ flowchart LR
 | `plugin.video.jellykodi` (`default.py`, `service.py`, `context.py`, `version_match.py`) | Thin Python shim: renders `ListItem`s, supervises `jellykodi-rs`, owns the single `xbmc.Player` + `UpNextMonitor`, handles intro skip and sticky multi-version playback. |
 | [`systemd/jellykodi-rs.service`](systemd/jellykodi-rs.service) | Optional systemd unit to pre-start the daemon before `kodi.service` (by default `service.py` launches and supervises the binary). |
 
-Daemon paths and optional tuning knobs (`widget_now_timeout_secs`, `widget_prime_timeout_secs`, `ws_reconnect_initial_ms`, `ws_reconnect_max_ms`, `kodisync_publish_delay_secs`) live in `config.json` inside the add-on profile directory (`/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/config.json`) — see [`src/config.rs`](src/config.rs) and [`e2e/README.md`](e2e/README.md#config-knobs-all-optional-backward-compatible).
+Daemon paths and optional tuning knobs (`widget_now_timeout_secs`, `widget_prime_timeout_secs`, `ws_reconnect_initial_ms`, `ws_reconnect_max_ms`, `reauth_initial_backoff_ms`, `reauth_max_backoff_ms`, `username`, `app_password`, `token_cache_path`, `kodisync_publish_delay_secs`, `ipc_allow_other_uid`) live in `config.json` inside the add-on profile directory (`/storage/.kodi/userdata/addon_data/plugin.video.jellykodi/config.json`) — see [`src/config.rs`](src/config.rs) and [`e2e/README.md`](e2e/README.md#config-knobs-all-optional-backward-compatible).
 
 ## Development & Testing
 
@@ -135,6 +135,7 @@ python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/s
   plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
 python3 tests/test_version_match.py
 python3 tests/test_kodi_playback.py
+python3 tests/test_release_scripts.py
 
 # End-to-end suites (requires: pip install -r e2e/requirements.txt)
 scripts/e2e.sh tier0    # host black-box suite: real daemon + real addon Python vs fake Jellyfin
