@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
 use rusqlite::{Connection, params};
@@ -11,8 +11,55 @@ const SCHEMA: &str = include_str!("myvideos149.sql");
 
 /// Kodi system "Standard" video version type (MyVideos ≥121 / Omega+).
 const VIDEO_VERSION_ID_DEFAULT: i64 = 40400;
-/// MyVideos150 (Piers): VideoAssetType::VERSION == 1 (was 0 on Omega).
-const VIDEO_ASSET_TYPE_VERSION: i64 = 1;
+
+/// Detected capabilities of a Kodi `MyVideos*.db` schema (21 `131`, 22 `149`–`150`, 23 `154`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaCaps {
+    pub version: i64,
+    pub has_tvshow_tagline: bool,
+    pub has_movie_premiered: bool,
+    pub has_seasons_plot: bool,
+    pub video_asset_type_version: i64,
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Inspect Kodi `MyVideos` schema version and optional column capabilities.
+pub fn inspect_schema_caps(conn: &Connection) -> Result<SchemaCaps> {
+    let version = match conn.query_row("SELECT idVersion FROM version LIMIT 1", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => 149,
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            149
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let has_tvshow_tagline = table_has_column(conn, "tvshow", "tagLine")?;
+    let has_movie_premiered = table_has_column(conn, "movie", "premiered")?;
+    let has_seasons_plot = table_has_column(conn, "seasons", "plot")?;
+    // MyVideos149+ (Piers): VideoAssetType::VERSION == 1 (was 0 on Omega / MyVideos131).
+    let video_asset_type_version = if version >= 149 { 1 } else { 0 };
+    Ok(SchemaCaps {
+        version,
+        has_tvshow_tagline,
+        has_movie_premiered,
+        has_seasons_plot,
+        video_asset_type_version,
+    })
+}
 
 #[derive(Debug, Clone, Default)]
 struct ShowIdentity {
@@ -29,6 +76,7 @@ pub struct MapEntry {
 }
 
 pub struct FkCache {
+    pub caps: SchemaCaps,
     actors: FxHashMap<String, i64>,
     genres: FxHashMap<String, i64>,
     studios: FxHashMap<String, i64>,
@@ -63,8 +111,62 @@ pub struct FkCache {
     tv_path_id: i64,
 }
 
-pub fn open_fresh_db(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+fn clone_target_schema(staging: &Connection, target: &Path) -> Result<bool> {
+    let src = Connection::open_with_flags(target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has_version = match src.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='version'",
+        [],
+        |_| Ok(true),
+    ) {
+        Ok(found) => found,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if !has_version {
+        return Ok(false);
+    }
+    let ddls: Vec<String> = {
+        let mut stmt = src.prepare(
+            "SELECT sql FROM sqlite_master
+             WHERE sql IS NOT NULL
+               AND name NOT LIKE 'sqlite_%'
+               AND type IN ('table', 'index', 'trigger', 'view')
+             ORDER BY CASE type
+                 WHEN 'table' THEN 0
+                 WHEN 'index' THEN 1
+                 WHEN 'trigger' THEN 2
+                 WHEN 'view' THEN 3
+             END",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    let version_row: Option<(i64, Option<i64>)> = match src.query_row(
+        "SELECT idVersion, iCompressCount FROM version LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(row) => Some(row),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    for ddl in ddls {
+        staging.execute_batch(&ddl)?;
+    }
+    if let Some((ver, comp)) = version_row {
+        staging.execute(
+            "INSERT INTO version (idVersion, iCompressCount) VALUES (?1, ?2)",
+            params![ver, comp],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Open a fresh staging DB for fast bulk loading, cloning `target`'s schema
+/// and `version` row when available or falling back to bundled `myvideos149.sql`.
+pub fn open_staging_db(staging: &Path, target: Option<&Path>) -> Result<(Connection, SchemaCaps)> {
+    let conn = Connection::open(staging)?;
     // Staging-only: maximize eMMC write throughput. Restored in finalize_staging_db
     // before Kodi opens the swapped DB.
     conn.execute_batch(
@@ -74,8 +176,19 @@ pub fn open_fresh_db(path: &Path) -> Result<Connection> {
          PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = 268435456;",
     )?;
-    conn.execute_batch(SCHEMA)?;
-    Ok(conn)
+    let cloned = match target {
+        Some(t) if t.exists() => clone_target_schema(&conn, t)?,
+        _ => false,
+    };
+    if !cloned {
+        conn.execute_batch(SCHEMA)?;
+    }
+    let caps = inspect_schema_caps(&conn)?;
+    Ok((conn, caps))
+}
+
+pub fn open_fresh_db(path: &Path) -> Result<Connection> {
+    open_staging_db(path, None).map(|(conn, _)| conn)
 }
 
 /// Return staging DB to Kodi-safe journal/sync settings before swap.
@@ -93,6 +206,7 @@ pub fn finalize_staging_db(conn: &mut Connection) -> Result<()> {
 
 impl FkCache {
     pub fn init(conn: &Connection) -> Result<Self> {
+        let caps = inspect_schema_caps(conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO path (idPath, strPath, strContent, strScraper) VALUES (1, 'plugin://plugin.video.jellykodi/movies/', 'movies', 'metadata.local')",
             [],
@@ -111,9 +225,10 @@ impl FkCache {
         // Required for movie_view INNER JOIN on MyVideos150 — without this, movies are invisible.
         conn.execute(
             "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, 'Standard', 0, ?2)",
-            params![VIDEO_VERSION_ID_DEFAULT, VIDEO_ASSET_TYPE_VERSION],
+            params![VIDEO_VERSION_ID_DEFAULT, caps.video_asset_type_version],
         )?;
         Ok(Self {
+            caps,
             actors: FxHashMap::default(),
             genres: FxHashMap::default(),
             studios: FxHashMap::default(),
@@ -375,21 +490,26 @@ fn version_type_id_for_label(label: &str) -> i64 {
 fn ensure_version_type(
     tx: &rusqlite::Transaction<'_>,
     source: &crate::jellyfin::types::MediaSource,
+    item_type: i64,
 ) -> Result<i64> {
     let label = source.version_label();
     let id = version_type_id_for_label(&label);
     tx.execute(
         "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
-        params![id, label, VIDEO_ASSET_TYPE_VERSION],
+        params![id, label, item_type],
     )?;
     Ok(id)
 }
 
-fn ensure_custom_version_type(tx: &rusqlite::Transaction<'_>, label: &str) -> Result<i64> {
+fn ensure_custom_version_type(
+    tx: &rusqlite::Transaction<'_>,
+    label: &str,
+    item_type: i64,
+) -> Result<i64> {
     let id = version_type_id_for_label(label);
     tx.execute(
         "INSERT OR IGNORE INTO videoversiontype (id, name, owner, itemType) VALUES (?1, ?2, 0, ?3)",
-        params![id, label, VIDEO_ASSET_TYPE_VERSION],
+        params![id, label, item_type],
     )?;
     Ok(id)
 }
@@ -456,36 +576,64 @@ fn insert_movie(
     let rating_id = insert_rating(tx, cache, movie_id, "movie", item)?;
     let uniqueid_id = insert_uniqueid(tx, cache, movie_id, "movie", item)?;
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO movie (idMovie, idFile, c00, c01, c02, c03, c04, c05, c06, c07, c09, c10, c11, c12, c14, c15, c16, c18, c19, c21, premiered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
-        )?;
-        stmt.execute(params![
-            movie_id,
-            file_id,
-            item.name,
-            item.overview.as_deref().unwrap_or(""),
-            short_plot,
-            item.tagline(),
-            item.vote_count.unwrap_or(0).to_string(),
-            rating_id.map(|id| id.to_string()).unwrap_or_default(),
-            writers,
-            item.year.unwrap_or(0).to_string(),
-            uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
-            sort,
-            duration.to_string(),
-            item.mpaa.as_deref().unwrap_or(""),
-            genres,
-            directors,
-            item.display_original_title(),
-            studios,
-            trailer,
-            countries,
-            item.premiered.as_deref().unwrap_or("")
-        ])?;
+        if cache.caps.has_movie_premiered {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO movie (idMovie, idFile, c00, c01, c02, c03, c04, c05, c06, c07, c09, c10, c11, c12, c14, c15, c16, c18, c19, c21, premiered) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+            )?;
+            stmt.execute(params![
+                movie_id,
+                file_id,
+                item.name,
+                item.overview.as_deref().unwrap_or(""),
+                short_plot,
+                item.tagline(),
+                item.vote_count.unwrap_or(0).to_string(),
+                rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                writers,
+                item.year.unwrap_or(0).to_string(),
+                uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+                sort,
+                duration.to_string(),
+                item.mpaa.as_deref().unwrap_or(""),
+                genres,
+                directors,
+                item.display_original_title(),
+                studios,
+                trailer,
+                countries,
+                item.premiered.as_deref().unwrap_or("")
+            ])?;
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO movie (idMovie, idFile, c00, c01, c02, c03, c04, c05, c06, c07, c09, c10, c11, c12, c14, c15, c16, c18, c19, c21) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+            )?;
+            stmt.execute(params![
+                movie_id,
+                file_id,
+                item.name,
+                item.overview.as_deref().unwrap_or(""),
+                short_plot,
+                item.tagline(),
+                item.vote_count.unwrap_or(0).to_string(),
+                rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                writers,
+                item.year.unwrap_or(0).to_string(),
+                uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+                sort,
+                duration.to_string(),
+                item.mpaa.as_deref().unwrap_or(""),
+                genres,
+                directors,
+                item.display_original_title(),
+                studios,
+                trailer,
+                countries
+            ])?;
+        }
     }
     let default_type = if sources.len() > 1 {
         default_source
-            .map(|s| ensure_version_type(tx, s))
+            .map(|s| ensure_version_type(tx, s, cache.caps.video_asset_type_version))
             .transpose()?
             .unwrap_or(VIDEO_VERSION_ID_DEFAULT)
     } else {
@@ -498,7 +646,7 @@ fn insert_movie(
         stmt.execute(params![
             file_id,
             movie_id,
-            VIDEO_ASSET_TYPE_VERSION,
+            cache.caps.video_asset_type_version,
             default_type
         ])?;
     }
@@ -657,26 +805,48 @@ fn insert_series(
         let trailer = trailer_url(item);
         let tagline = item.tagline();
         {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE tvshow SET c00=?1, c01=?2, c02=?3, c04=?4, c05=?5, c08=?6, c09=?7, c10=?8, c12=?9, c13=?10, c14=?11, c15=?12, c16=?13, tagLine=?14 WHERE idShow=?15",
-            )?;
-            stmt.execute(params![
-                item.name,
-                item.overview.as_deref().unwrap_or(""),
-                item.status.as_deref().unwrap_or(""),
-                rating_id.map(|id| id.to_string()).unwrap_or_default(),
-                item.premiered.as_deref().unwrap_or(""),
-                genres,
-                original,
-                guide,
-                uniqueid_text,
-                item.mpaa.as_deref().unwrap_or(""),
-                studios,
-                sort,
-                trailer,
-                tagline,
-                show_id
-            ])?;
+            if cache.caps.has_tvshow_tagline {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE tvshow SET c00=?1, c01=?2, c02=?3, c04=?4, c05=?5, c08=?6, c09=?7, c10=?8, c12=?9, c13=?10, c14=?11, c15=?12, c16=?13, tagLine=?14 WHERE idShow=?15",
+                )?;
+                stmt.execute(params![
+                    item.name,
+                    item.overview.as_deref().unwrap_or(""),
+                    item.status.as_deref().unwrap_or(""),
+                    rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                    item.premiered.as_deref().unwrap_or(""),
+                    genres,
+                    original,
+                    guide,
+                    uniqueid_text,
+                    item.mpaa.as_deref().unwrap_or(""),
+                    studios,
+                    sort,
+                    trailer,
+                    tagline,
+                    show_id
+                ])?;
+            } else {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE tvshow SET c00=?1, c01=?2, c02=?3, c04=?4, c05=?5, c08=?6, c09=?7, c10=?8, c12=?9, c13=?10, c14=?11, c15=?12, c16=?13 WHERE idShow=?14",
+                )?;
+                stmt.execute(params![
+                    item.name,
+                    item.overview.as_deref().unwrap_or(""),
+                    item.status.as_deref().unwrap_or(""),
+                    rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                    item.premiered.as_deref().unwrap_or(""),
+                    genres,
+                    original,
+                    guide,
+                    uniqueid_text,
+                    item.mpaa.as_deref().unwrap_or(""),
+                    studios,
+                    sort,
+                    trailer,
+                    show_id
+                ])?;
+            }
         }
         {
             let mut stmt = tx.prepare_cached(
@@ -704,27 +874,49 @@ fn insert_series(
     let rating_id = insert_rating(tx, cache, show_id, "tvshow", item)?;
     let uniqueid_id = insert_uniqueid(tx, cache, show_id, "tvshow", item)?;
     {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO tvshow (idShow, c00, c01, c02, c04, c05, c08, c09, c10, c12, c13, c14, c15, c16, tagLine) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-        )?;
         let guide = episode_guide_json(&provider_pairs(item));
-        stmt.execute(params![
-            show_id,
-            item.name,
-            item.overview.as_deref().unwrap_or(""),
-            item.status.as_deref().unwrap_or(""),
-            rating_id.map(|id| id.to_string()).unwrap_or_default(),
-            item.premiered.as_deref().unwrap_or(""),
-            genres,
-            item.display_original_title(),
-            guide,
-            uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
-            item.mpaa.as_deref().unwrap_or(""),
-            studios,
-            item.sort_name.as_deref().unwrap_or(&item.name),
-            trailer_url(item),
-            item.tagline(),
-        ])?;
+        if cache.caps.has_tvshow_tagline {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO tvshow (idShow, c00, c01, c02, c04, c05, c08, c09, c10, c12, c13, c14, c15, c16, tagLine) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            )?;
+            stmt.execute(params![
+                show_id,
+                item.name,
+                item.overview.as_deref().unwrap_or(""),
+                item.status.as_deref().unwrap_or(""),
+                rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                item.premiered.as_deref().unwrap_or(""),
+                genres,
+                item.display_original_title(),
+                guide,
+                uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+                item.mpaa.as_deref().unwrap_or(""),
+                studios,
+                item.sort_name.as_deref().unwrap_or(&item.name),
+                trailer_url(item),
+                item.tagline(),
+            ])?;
+        } else {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO tvshow (idShow, c00, c01, c02, c04, c05, c08, c09, c10, c12, c13, c14, c15, c16) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            )?;
+            stmt.execute(params![
+                show_id,
+                item.name,
+                item.overview.as_deref().unwrap_or(""),
+                item.status.as_deref().unwrap_or(""),
+                rating_id.map(|id| id.to_string()).unwrap_or_default(),
+                item.premiered.as_deref().unwrap_or(""),
+                genres,
+                item.display_original_title(),
+                guide,
+                uniqueid_id.map(|id| id.to_string()).unwrap_or_default(),
+                item.mpaa.as_deref().unwrap_or(""),
+                studios,
+                item.sort_name.as_deref().unwrap_or(&item.name),
+                trailer_url(item),
+            ])?;
+        }
     }
     {
         let mut stmt = tx.prepare_cached(
@@ -922,7 +1114,7 @@ fn insert_episode(
     if !sources.is_empty() {
         let type_id = if sources.len() > 1 {
             default_source
-                .map(|s| ensure_version_type(tx, s))
+                .map(|s| ensure_version_type(tx, s, cache.caps.video_asset_type_version))
                 .transpose()?
                 .unwrap_or(VIDEO_VERSION_ID_DEFAULT)
         } else {
@@ -930,7 +1122,7 @@ fn insert_episode(
         };
         tx.execute(
             "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,'episode',?3,?4)",
-            params![file_id, ep_id, VIDEO_ASSET_TYPE_VERSION, type_id],
+            params![file_id, ep_id, cache.caps.video_asset_type_version, type_id],
         )?;
         if sources.len() > 1 {
             let default_id = default_source.map(|s| s.id.as_str()).unwrap_or("");
@@ -1615,7 +1807,7 @@ fn insert_source_file(
         "INSERT INTO files (idFile, idPath, strFilename, playCount, lastPlayed, dateAdded) VALUES (?1,?2,?3,0,NULL,?4)",
     )?;
     stmt.execute(params![file_id, path_id, filename, date_added])?;
-    let type_id = ensure_version_type(tx, source)?;
+    let type_id = ensure_version_type(tx, source, cache.caps.video_asset_type_version)?;
     let mut stmt = tx.prepare_cached(
         "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,?3,?4,?5)",
     )?;
@@ -1623,7 +1815,7 @@ fn insert_source_file(
         file_id,
         media_id,
         media_type,
-        VIDEO_ASSET_TYPE_VERSION,
+        cache.caps.video_asset_type_version,
         type_id
     ])?;
     if let Some(streams) = source.media_streams.as_ref() {
@@ -1658,9 +1850,9 @@ fn insert_alternate_file(
     let type_id = if let Some(sources) = &item.media_sources
         && let Some(first) = sources.first()
     {
-        ensure_version_type(tx, first)?
+        ensure_version_type(tx, first, cache.caps.video_asset_type_version)?
     } else {
-        ensure_custom_version_type(tx, &item.name)?
+        ensure_custom_version_type(tx, &item.name, cache.caps.video_asset_type_version)?
     };
     let mut stmt = tx.prepare_cached(
         "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,'movie',?3,?4)",
@@ -1668,7 +1860,7 @@ fn insert_alternate_file(
     stmt.execute(params![
         file_id,
         movie_id,
-        VIDEO_ASSET_TYPE_VERSION,
+        cache.caps.video_asset_type_version,
         type_id
     ])?;
     if let Some(ref streams) = item.media_streams {
@@ -1813,7 +2005,7 @@ fn userdata(item: &JellyfinItem) -> (Option<i32>, Option<String>, i64) {
     }
 }
 
-/// Preserve a newer Kodi schema version row (e.g. MyVideos150) on `staging` before
+/// Preserve the target Kodi schema version row (e.g. MyVideos131/149/150/154) on `staging` before
 /// copying into an existing live target DB.
 fn sync_target_version_row(staging: &Path, target: &Path) -> Result<()> {
     let dst = Connection::open_with_flags(target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1831,7 +2023,7 @@ fn sync_target_version_row(staging: &Path, target: &Path) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    if ver <= 149 {
+    if ver <= 0 {
         return Ok(());
     }
     let mut src = Connection::open(staging)?;
@@ -1914,6 +2106,28 @@ fn checkpoint_target(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Failure from [`swap_into_place`], tagged with whether the live target may
+/// already have been replaced or moved.
+#[derive(Debug)]
+pub enum SwapError {
+    Refused(JellyError),
+    NeedsRestart(JellyError),
+}
+
+impl SwapError {
+    pub fn needs_restart(&self) -> bool {
+        matches!(self, Self::NeedsRestart(_))
+    }
+}
+
+impl From<SwapError> for JellyError {
+    fn from(err: SwapError) -> Self {
+        match err {
+            SwapError::Refused(e) | SwapError::NeedsRestart(e) => e,
+        }
+    }
+}
+
 /// Replace `target` with `staging`.
 ///
 /// When `target` already exists, copies pages into the existing inode via SQLite's
@@ -1921,24 +2135,25 @@ fn checkpoint_target(target: &Path) -> Result<()> {
 /// keeping a stale file descriptor on `.bak`. Returns `Ok(true)` when updated live
 /// (or freshly created), or `Ok(false)` when it fell back to a file rename (Kodi
 /// needs a restart to reopen the new inode).
-pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
+pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<bool, SwapError> {
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| SwapError::Refused(e.into()))?;
     }
     if target.exists() {
-        sync_target_version_row(staging, target)?;
+        sync_target_version_row(staging, target).map_err(SwapError::Refused)?;
         // Flush pending WAL frames so the in-place copy is less likely to hit a busy lock.
         if let Err(e) = checkpoint_target(target) {
             tracing::debug!("pre-swap wal checkpoint skipped ({e})");
         }
         let bak = target.with_extension("db.jellykodi.bak");
-        if let Err(e) = snapshot_to_backup(target, &bak) {
+        snapshot_to_backup(target, &bak).map_err(|e| {
             tracing::warn!(
-                "recovery backup of {} to {} failed ({e}); continuing with live update",
+                "recovery backup of {} to {} failed ({e}); aborting swap",
                 target.display(),
                 bak.display()
             );
-        }
+            SwapError::Refused(e)
+        })?;
         let mut attempt = 0u32;
         let backup_result = loop {
             attempt += 1;
@@ -1967,14 +2182,23 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
                     target.display()
                 );
                 let _ = std::fs::rename(target, &bak);
-                std::fs::rename(staging, target)?;
+                std::fs::rename(staging, target)
+                    .map_err(|e| SwapError::NeedsRestart(e.into()))?;
                 let _ = std::fs::remove_file(format!("{}-wal", target.display()));
                 let _ = std::fs::remove_file(format!("{}-shm", target.display()));
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+                    && let Err(fsync_err) = std::fs::File::open(parent).and_then(|f| f.sync_all())
+                {
+                    tracing::warn!(
+                        "parent dir fsync after rename swap into {} failed ({fsync_err})",
+                        target.display()
+                    );
+                }
                 return Ok(false);
             }
         }
     }
-    std::fs::rename(staging, target)?;
+    std::fs::rename(staging, target).map_err(|e| SwapError::Refused(e.into()))?;
     let _ = std::fs::remove_file(format!("{}-wal", target.display()));
     let _ = std::fs::remove_file(format!("{}-shm", target.display()));
     Ok(true)
@@ -2145,14 +2369,19 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
              WHERE v.idMedia=?1 AND v.media_type=?2 AND v.itemType=?3 AND v.idFile<>?4",
         )?;
         let rows = stmt.query_map(
-            params![row.kodi_id, media_type, VIDEO_ASSET_TYPE_VERSION, primary],
+            params![
+                row.kodi_id,
+                media_type,
+                cache.caps.video_asset_type_version,
+                primary
+            ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
     let type_id = if sources.len() > 1 {
         match default_source {
-            Some(source) => ensure_version_type(&tx, source)?,
+            Some(source) => ensure_version_type(&tx, source, cache.caps.video_asset_type_version)?,
             None => VIDEO_VERSION_ID_DEFAULT,
         }
     } else {
@@ -2161,7 +2390,13 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
     tx.execute(
         "INSERT INTO videoversion (idFile, idMedia, media_type, itemType, idType) VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(idFile) DO UPDATE SET idMedia=excluded.idMedia, media_type=excluded.media_type, itemType=excluded.itemType, idType=excluded.idType",
-        params![primary, row.kodi_id, media_type, VIDEO_ASSET_TYPE_VERSION, type_id],
+        params![
+            primary,
+            row.kodi_id,
+            media_type,
+            cache.caps.video_asset_type_version,
+            type_id
+        ],
     )?;
     tx.execute(
         "DELETE FROM streamdetails WHERE idFile=?1",
@@ -2204,7 +2439,8 @@ pub fn refresh_item_versions(videos: &Path, map_path: &Path, item: &JellyfinItem
                         .is_some_and(|id| id.eq_ignore_ascii_case(&source.id))
             }) {
                 kept.push(*file_id);
-                let type_id = ensure_version_type(&tx, source)?;
+                let type_id =
+                    ensure_version_type(&tx, source, cache.caps.video_asset_type_version)?;
                 tx.execute(
                     "UPDATE videoversion SET idType=?1 WHERE idFile=?2",
                     params![type_id, file_id],
@@ -4537,5 +4773,191 @@ mod tests {
             "plugin://plugin.video.jellykodi/?mode=play&id=ep-mv&source=src-4k"
         );
     }
-}
 
+    fn create_minimal_kodi21_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE version (idVersion integer, iCompressCount integer);
+             INSERT INTO version (idVersion, iCompressCount) VALUES (131, 0);
+             CREATE TABLE path (idPath integer primary key, strPath text, strContent text, strScraper text, useFolderNames bool);
+             CREATE TABLE files (idFile integer primary key, idPath integer, strFilename text, playCount integer, lastPlayed text, dateAdded text);
+             CREATE TABLE movie (idMovie integer primary key, idFile integer, c00 text, c01 text, c02 text, c03 text, c04 text, c05 text, c06 text, c07 text, c08 text, c09 text, c10 text, c11 text, c12 text, c13 text, c14 text, c15 text, c16 text, c17 text, c18 text, c19 text, c20 text, c21 text, c22 text, c23 text, idSet integer, userrating integer);
+             CREATE TABLE tvshow (idShow integer primary key, c00 text, c01 text, c02 text, c03 text, c04 text, c05 text, c06 text, c07 text, c08 text, c09 text, c10 text, c11 text, c12 text, c13 text, c14 text, c15 text, c16 text, c17 text, c18 text, c19 text, c20 text, c21 text, c22 text, c23 text, userrating INTEGER, duration INTEGER);
+             CREATE TABLE tvshowlinkpath (idShow integer, idPath integer);
+             CREATE TABLE seasons (idSeason integer primary key, idShow integer, season integer, name text, userrating integer);
+             CREATE TABLE episode (idEpisode integer primary key, idFile integer, c00 text, c01 text, c02 text, c03 text, c04 text, c05 text, c06 text, c07 text, c08 text, c09 text, c10 text, c11 text, c12 text, c13 text, c14 text, c15 text, c16 text, c17 text, c18 text, c19 text, c20 text, c21 text, c22 text, c23 text, idShow integer, userrating integer, idSeason integer);
+             CREATE TABLE videoversiontype (id INTEGER PRIMARY KEY, name TEXT, owner INTEGER, itemType INTEGER);
+             CREATE TABLE videoversion (idFile INTEGER PRIMARY KEY, idMedia INTEGER, media_type TEXT, itemType INTEGER, idType INTEGER);
+             CREATE TABLE rating (rating_id INTEGER PRIMARY KEY, media_id INTEGER, media_type TEXT, rating_type TEXT, rating FLOAT, votes INT);
+             CREATE TABLE uniqueid (uniqueid_id INTEGER PRIMARY KEY, media_id INTEGER, media_type TEXT, value TEXT, type TEXT);
+             CREATE TABLE art (art_id INTEGER PRIMARY KEY, media_id INTEGER, media_type TEXT, type TEXT, url TEXT);
+             CREATE TABLE actor (actor_id INTEGER PRIMARY KEY, name TEXT, art_urls TEXT);
+             CREATE TABLE actor_link (actor_id INT, media_id INT, media_type TEXT, role TEXT, cast_order INT);
+             CREATE TABLE director_link (actor_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE writer_link (actor_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE genre (genre_id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE genre_link (genre_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE studio (studio_id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE studio_link (studio_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE tag (tag_id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE tag_link (tag_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE country (country_id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE country_link (country_id INT, media_id INT, media_type TEXT);
+             CREATE TABLE streamdetails (idFile integer, iStreamType integer, strVideoCodec text, fVideoAspect float, iVideoWidth integer, iVideoHeight integer, strAudioCodec text, iAudioChannels integer, strAudioLanguage text, strSubtitleLanguage text, iVideoDuration integer, strStereoMode text, strVideoLanguage text, strHdrType text, strHdrDetail text);
+             CREATE TABLE bookmark (idBookmark integer primary key, idFile integer, timeInSeconds double, totalTimeInSeconds double, thumbNailImage text, player text, playerState text, type integer);
+             CREATE TABLE sets (idSet integer primary key, strSet text, strOverview text, strOriginalName text);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn staging_from_kodi21_target_preserves_version_131_and_omits_piers_columns() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos131.db");
+        let staging = temp.path().join("MyVideos131_jellykodi_staging.db");
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+        create_minimal_kodi21_db(&target);
+
+        let (mut conn, caps) = open_staging_db(&staging, Some(&target)).unwrap();
+        assert_eq!(caps.version, 131);
+        assert!(!caps.has_tvshow_tagline);
+        assert!(!caps.has_movie_premiered);
+        assert!(!caps.has_seasons_plot);
+        assert_eq!(caps.video_asset_type_version, 0);
+
+        let mut cache = FkCache::init(&conn).unwrap();
+        let movie = JellyfinItem {
+            id: "m131".into(),
+            name: "Kodi21 Movie".into(),
+            item_type: "Movie".into(),
+            premiered: Some("2024-05-01".into()),
+            ..Default::default()
+        };
+        let show = JellyfinItem {
+            id: "s131".into(),
+            name: "Kodi21 Show".into(),
+            item_type: "Series".into(),
+            taglines: Some(vec!["Omega tagline".into()]),
+            ..Default::default()
+        };
+        let season = JellyfinItem {
+            id: "sn131".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("s131".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        insert_movie(&tx, &mut cache, &client, &movie, 0).unwrap();
+        insert_series(&tx, &mut cache, &client, &show, 0).unwrap();
+        insert_series(&tx, &mut cache, &client, &show, 0).unwrap();
+        insert_season(&tx, &mut cache, &client, &season).unwrap();
+        tx.commit().unwrap();
+
+        let ver: i64 = conn
+            .query_row("SELECT idVersion FROM version LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let vt_item_type: i64 = conn
+            .query_row(
+                "SELECT itemType FROM videoversiontype WHERE id=?1",
+                params![VIDEO_VERSION_ID_DEFAULT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let vv_item_type: i64 = conn
+            .query_row(
+                "SELECT itemType FROM videoversion WHERE media_type='movie' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ver, 131);
+        assert_eq!(vt_item_type, 0);
+        assert_eq!(vv_item_type, 0);
+    }
+
+    #[test]
+    fn staging_from_kodi22_150_target_preserves_version_150_and_item_type_1() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("MyVideos150_jellykodi_staging.db");
+        let target_conn = open_fresh_db(&target).unwrap();
+        target_conn
+            .execute("UPDATE version SET idVersion=150, iCompressCount=7", [])
+            .unwrap();
+        drop(target_conn);
+
+        let (conn, caps) = open_staging_db(&staging, Some(&target)).unwrap();
+        assert_eq!(caps.version, 150);
+        assert!(caps.has_tvshow_tagline);
+        assert!(caps.has_movie_premiered);
+        assert!(caps.has_seasons_plot);
+        assert_eq!(caps.video_asset_type_version, 1);
+
+        let _cache = FkCache::init(&conn).unwrap();
+        let (ver, comp): (i64, i64) = conn
+            .query_row(
+                "SELECT idVersion, iCompressCount FROM version LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let vt_item_type: i64 = conn
+            .query_row(
+                "SELECT itemType FROM videoversiontype WHERE id=?1",
+                params![VIDEO_VERSION_ID_DEFAULT],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((ver, comp), (150, 7));
+        assert_eq!(vt_item_type, 1);
+    }
+
+    #[test]
+    fn swap_into_place_refuses_overwrite_if_backup_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let bak = target.with_extension("db.jellykodi.bak");
+
+        let mut old_conn = open_fresh_db(&target).unwrap();
+        old_conn
+            .execute("UPDATE path SET strPath='keep-me' WHERE idPath=1", [])
+            .unwrap();
+        old_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+                [],
+            )
+            .unwrap();
+        finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+
+        let mut stg_conn = open_fresh_db(&staging).unwrap();
+        stg_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+                [],
+            )
+            .unwrap();
+        finalize_staging_db(&mut stg_conn).unwrap();
+        drop(stg_conn);
+
+        // Make `.bak` a non-empty directory so snapshot_to_backup rename fails.
+        std::fs::create_dir_all(&bak).unwrap();
+        std::fs::write(bak.join("blocker"), b"x").unwrap();
+
+        let res = swap_into_place(&staging, &target);
+        let err = res.expect_err("expected swap_into_place to fail when backup fails");
+        assert!(
+            !err.needs_restart(),
+            "pre-swap refusal must not require a Kodi restart"
+        );
+        let title: String = Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original");
+    }
+}
