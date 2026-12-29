@@ -293,20 +293,289 @@ class ReleaseScriptsTest(unittest.TestCase):
         m = re.search(r"body<<(__EOF_[0-9a-f]+__)\nline1\nline2\n__EOF__\n\1\n", content)
         self.assertIsNotNone(m, f"unexpected GITHUB_OUTPUT format:\n{content}")
 
+    def test_resolve_tag_commit_sha_retries_and_propagates_failures(self):
+        calls: list[str] = []
+
+        def fail(endpoint: str):
+            calls.append(endpoint)
+            raise subprocess.CalledProcessError(
+                1, ["gh"], stderr="gh: HTTP 503 Service Unavailable"
+            )
+
+        with (
+            mock.patch.object(release_guards, "gh_api_json", side_effect=fail),
+            mock.patch.object(release_guards.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(release_guards.TagLookupError):
+                release_guards.resolve_tag_commit_sha("O/R", "v0.8.0")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+
+        missing_calls: list[str] = []
+
+        def missing(endpoint: str):
+            missing_calls.append(endpoint)
+            raise subprocess.CalledProcessError(
+                1, ["gh"], stderr="gh: Not Found (HTTP 404)"
+            )
+
+        with mock.patch.object(release_guards, "gh_api_json", side_effect=missing):
+            self.assertIsNone(
+                release_guards.resolve_tag_commit_sha("O/R", "v0.8.0")
+            )
+        self.assertEqual(len(missing_calls), 1)
+
+        responses: list = [
+            subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502 Bad Gateway"),
+            {"object": {"type": "commit", "sha": "retry_sha"}},
+        ]
+
+        def flaky(endpoint: str):
+            item = responses.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with (
+            mock.patch.object(release_guards, "gh_api_json", side_effect=flaky),
+            mock.patch.object(release_guards.time, "sleep"),
+        ):
+            self.assertEqual(
+                release_guards.resolve_tag_commit_sha("O/R", "v0.8.0"),
+                "retry_sha",
+            )
+
+    def test_find_draft_propagates_tag_lookup_failures(self):
+        releases = [
+            {"tag_name": "v0.8.1", "draft": True},
+            {"tag_name": "v0.8.2", "draft": True},
+        ]
+
+        def lookup(tag: str):
+            if tag == "v0.8.1":
+                raise release_guards.TagLookupError("lookup exhausted")
+            return "shared_sha"
+
+        with self.assertRaises(release_guards.TagLookupError):
+            release_guards.find_draft_release_for_sha(
+                releases, "shared_sha", lookup
+            )
+
+    def test_recover_draft_failures_return_nonzero(self):
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as out:
+            with mock.patch.object(
+                release_guards,
+                "fetch_releases_with_retry",
+                side_effect=subprocess.CalledProcessError(1, ["gh"]),
+            ):
+                rc = release_guards.main(
+                    [
+                        "recover-draft",
+                        "--repository",
+                        "O/R",
+                        "--sha",
+                        "deadbeef",
+                        "--output",
+                        out.name,
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            out.seek(0)
+            self.assertIn("recovery_error=true", out.read())
+
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as out:
+            with (
+                mock.patch.object(
+                    release_guards,
+                    "fetch_releases_with_retry",
+                    return_value=[{"tag_name": "v0.8.1", "draft": True}],
+                ),
+                mock.patch.object(
+                    release_guards,
+                    "find_draft_release_for_sha",
+                    side_effect=release_guards.TagLookupError("lookup exhausted"),
+                ),
+            ):
+                rc = release_guards.main(
+                    [
+                        "recover-draft",
+                        "--repository",
+                        "O/R",
+                        "--sha",
+                        "deadbeef",
+                        "--output",
+                        out.name,
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8") as out:
+            with mock.patch.object(
+                release_guards, "fetch_releases_with_retry", return_value=[]
+            ):
+                rc = release_guards.main(
+                    [
+                        "recover-draft",
+                        "--repository",
+                        "O/R",
+                        "--sha",
+                        "deadbeef",
+                        "--output",
+                        out.name,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out.seek(0)
+            self.assertIn("release_created=false", out.read())
+
+    def test_fetch_paginated_json_flattens_slurped_pages(self):
+        with mock.patch.object(
+            subprocess,
+            "check_output",
+            return_value=json.dumps([[{"id": 1}], [{"id": 2}]]),
+        ) as check:
+            items = release_guards.fetch_paginated_json(
+                "repos/O/R/deployments?environment=github-pages&per_page=100"
+            )
+        self.assertEqual(items, [{"id": 1}, {"id": 2}])
+        cmd = check.call_args[0][0]
+        self.assertIn("--paginate", cmd)
+        self.assertIn("--slurp", cmd)
+
+    def test_pages_guard_scans_paginated_deployments_beyond_ten(self):
+        deployments = [
+            {
+                "ref": "v0.7.4",
+                "sha": f"old{i}",
+                "statuses_url": f"https://api.example/statuses/{i}",
+            }
+            for i in range(10)
+        ]
+        deployments.append(
+            {
+                "ref": "v0.8.0",
+                "sha": "success_sha",
+                "statuses_url": "https://api.example/statuses/10",
+            }
+        )
+
+        def fake_status(endpoint: str):
+            state = "success" if endpoint.endswith("/10") else "failure"
+            return [{"state": state}]
+
+        with (
+            mock.patch.object(
+                release_guards,
+                "fetch_paginated_json",
+                side_effect=lambda endpoint: deployments,
+            ),
+            mock.patch.object(
+                release_guards, "gh_api_json", side_effect=fake_status
+            ),
+        ):
+            last = release_guards.fetch_latest_successful_pages_tag("O/R")
+        self.assertEqual(last, "v0.8.0")
+        allow, reason = release_guards.should_deploy_pages(
+            "0.7.5", "0.7.4", [], False, last_pages_tag=last
+        )
+        self.assertFalse(allow, reason)
+        self.assertIn("0.8.0", reason)
+
+    def test_pages_guard_recognizes_main_and_tag_deployments(self):
+        deployments = [
+            {
+                "ref": "main",
+                "sha": "release_sha",
+                "statuses_url": "https://api.example/statuses/1",
+            }
+        ]
+        releases = [
+            {"tag_name": "v0.8.0", "draft": False, "prerelease": False}
+        ]
+        with (
+            mock.patch.object(
+                release_guards,
+                "fetch_paginated_json",
+                side_effect=lambda endpoint: deployments,
+            ),
+            mock.patch.object(
+                release_guards,
+                "gh_api_json",
+                return_value=[{"state": "success"}],
+            ),
+            mock.patch.object(
+                release_guards,
+                "fetch_releases_with_retry",
+                return_value=releases,
+            ),
+            mock.patch.object(
+                release_guards,
+                "resolve_tag_commit_sha",
+                side_effect=lambda repo, tag: (
+                    "release_sha" if tag == "v0.8.0" else None
+                ),
+            ),
+        ):
+            last = release_guards.fetch_latest_successful_pages_tag("O/R")
+        self.assertEqual(last, "v0.8.0")
+        allow, reason = release_guards.should_deploy_pages(
+            "0.7.5", "0.7.4", [], False, last_pages_tag=last
+        )
+        self.assertFalse(allow, reason)
+
+        tag_deployments = [
+            {
+                "ref": "v0.8.1",
+                "sha": "tag_sha",
+                "statuses_url": "https://api.example/statuses/2",
+            }
+        ]
+        with (
+            mock.patch.object(
+                release_guards,
+                "fetch_paginated_json",
+                side_effect=lambda endpoint: tag_deployments,
+            ),
+            mock.patch.object(
+                release_guards,
+                "gh_api_json",
+                return_value=[{"state": "success"}],
+            ),
+        ):
+            self.assertEqual(
+                release_guards.fetch_latest_successful_pages_tag("O/R"),
+                "v0.8.1",
+            )
+
     def test_release_workflow_sets_queue_max_on_publish_and_pages(self):
         wf_text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
             encoding="utf-8"
         )
+        blocks: list[list[str]] = []
+        lines = wf_text.splitlines()
+        for i, line in enumerate(lines):
+            if line.strip() != "concurrency:":
+                continue
+            indent = len(line) - len(line.lstrip())
+            body: list[str] = []
+            for nxt in lines[i + 1 :]:
+                if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                body.append(nxt)
+            blocks.append(body)
         for group in ("github-release-publish", "github-pages-deploy"):
-            pattern = re.compile(
-                rf"concurrency:\s*\n\s*group:\s*{re.escape(group)}\s*\n((?:\s+\S.*\n)+)",
+            matching = [
+                block
+                for block in blocks
+                if any(line.strip() == f"group: {group}" for line in block)
+            ]
+            self.assertEqual(len(matching), 1, f"missing concurrency block for {group}")
+            block = matching[0]
+            stripped = [line.strip() for line in block]
+            self.assertIn(
+                "cancel-in-progress: false", stripped, f"{group}: {block}"
             )
-            m = pattern.search(wf_text)
-            self.assertIsNotNone(m, f"missing concurrency block for {group}")
-            assert m is not None
-            block = m.group(1)
-            self.assertIn("cancel-in-progress: false", block, f"{group}: {block}")
-            self.assertIn("queue: max", block, f"{group}: {block}")
+            self.assertIn("queue: max", stripped, f"{group}: {block}")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -18,6 +19,10 @@ from typing import Callable
 ADDON_ID = "plugin.video.jellykodi"
 RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
+
+
+class TagLookupError(RuntimeError):
+    """A tag lookup failed after retries or returned an unusable payload."""
 
 
 def semver(v: str) -> tuple[int, int, int]:
@@ -154,54 +159,93 @@ def gh_api_json(endpoint: str) -> dict | list:
     return json.loads(raw)
 
 
-def fetch_releases(repository: str) -> list[dict]:
-    """Fetch all releases for repository using paginated GitHub API calls."""
+def fetch_paginated_json(endpoint: str) -> list[dict]:
+    """Fetch all pages of a list endpoint with gh api --paginate --slurp."""
     raw = subprocess.check_output(
-        [
-            "gh",
-            "api",
-            "--paginate",
-            "--slurp",
-            f"repos/{repository}/releases?per_page=100",
-        ],
+        ["gh", "api", "--paginate", "--slurp", endpoint],
         text=True,
     )
     pages = json.loads(raw)
-    releases: list[dict] = []
+    items: list[dict] = []
     for page in pages:
         if isinstance(page, list):
-            releases.extend(page)
-    return releases
+            items.extend(page)
+    return items
+
+
+def fetch_releases(repository: str) -> list[dict]:
+    """Fetch all releases for repository using paginated GitHub API calls."""
+    return fetch_paginated_json(f"repos/{repository}/releases?per_page=100")
+
+
+def _is_gh_not_found(exc: Exception) -> bool:
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    text = " ".join(
+        str(part) for part in (exc.stderr, exc.stdout, exc.output) if part
+    )
+    if not text:
+        text = str(exc)
+    return "HTTP 404" in text or "Not Found" in text
+
+
+def gh_api_json_retry(
+    endpoint: str,
+    attempts: int = 3,
+    missing_ok: bool = False,
+) -> dict | list | None:
+    """Fetch an API resource with retries; distinguish 404 from failed lookups."""
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return gh_api_json(endpoint)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
+            if _is_gh_not_found(exc):
+                if missing_ok:
+                    return None
+                raise TagLookupError(
+                    f"GitHub API resource missing for {endpoint}: {exc}"
+                ) from exc
+            last_exc = exc
+            if idx + 1 < attempts:
+                time.sleep(2**idx)
+    raise TagLookupError(
+        f"GitHub API lookup failed for {endpoint}: {last_exc}"
+    ) from last_exc
 
 
 def resolve_tag_commit_sha(repository: str, tag_name: str) -> str | None:
-    """Resolve a lightweight or annotated git tag to its target commit SHA."""
-    try:
-        ref = gh_api_json(f"repos/{repository}/git/ref/tags/{tag_name}")
-    except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
-        return None
+    """Resolve a lightweight or annotated git tag to its target commit SHA.
 
-    if not isinstance(ref, dict):
+    Returns None only for a confirmed missing tag; lookup failures raise
+    TagLookupError after retries.
+    """
+    ref = gh_api_json_retry(
+        f"repos/{repository}/git/ref/tags/{tag_name}",
+        missing_ok=True,
+    )
+    if ref is None:
         return None
+    if not isinstance(ref, dict):
+        raise TagLookupError(f"Unexpected tag ref payload for {tag_name}")
     obj = ref.get("object")
     for _ in range(5):
         if not isinstance(obj, dict):
-            return None
+            raise TagLookupError(f"Malformed tag ref object for {tag_name}")
         obj_type = obj.get("type")
         obj_sha = obj.get("sha")
         if obj_type == "commit" and isinstance(obj_sha, str):
             return obj_sha
         if obj_type == "tag" and isinstance(obj_sha, str):
-            try:
-                tag_obj = gh_api_json(f"repos/{repository}/git/tags/{obj_sha}")
-            except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
-                return None
+            tag_obj = gh_api_json_retry(f"repos/{repository}/git/tags/{obj_sha}")
             if not isinstance(tag_obj, dict):
-                return None
+                raise TagLookupError(f"Malformed annotated tag payload for {tag_name}")
             obj = tag_obj.get("object")
             continue
-        return None
-    return None
+        raise TagLookupError(
+            f"Unsupported tag object type {obj_type!r} for {tag_name}"
+        )
+    raise TagLookupError(f"Annotated tag chain too deep for {tag_name}")
 
 
 def write_github_output(output_path: str | None, values: dict[str, str]) -> None:
@@ -220,33 +264,55 @@ def write_github_output(output_path: str | None, values: dict[str, str]) -> None
 
 
 def fetch_latest_successful_pages_tag(repository: str) -> str | None:
-    """Return the highest release tag ref from recent successful github-pages deployments."""
+    """Return the highest release version from successful github-pages deployments."""
     try:
-        deployments = gh_api_json(
-            f"repos/{repository}/deployments?environment=github-pages&per_page=10"
+        deployments = fetch_paginated_json(
+            f"repos/{repository}/deployments?environment=github-pages&per_page=100"
         )
     except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
         return None
-    if not isinstance(deployments, list):
-        return None
     tags: list[str] = []
+    main_deployment_shas: list[str] = []
     for dep in deployments:
         if not isinstance(dep, dict):
             continue
         ref = (dep.get("ref") or "").strip()
-        if not RELEASE_TAG_RE.match(ref):
+        is_tag = bool(RELEASE_TAG_RE.match(ref))
+        is_main = ref in ("main", "refs/heads/main")
+        if not is_tag and not is_main:
             continue
         statuses_url = dep.get("statuses_url")
         if not isinstance(statuses_url, str) or not statuses_url:
             continue
-        try:
-            statuses = gh_api_json(statuses_url)
-        except (subprocess.CalledProcessError, json.JSONDecodeError, OSError):
-            continue
+        statuses = gh_api_json_retry(statuses_url)
         if isinstance(statuses, list) and any(
             isinstance(st, dict) and st.get("state") == "success" for st in statuses
         ):
-            tags.append(ref)
+            if is_tag:
+                tags.append(ref)
+            else:
+                sha = (dep.get("sha") or "").strip()
+                if sha:
+                    main_deployment_shas.append(sha)
+    if main_deployment_shas:
+        releases = fetch_releases_with_retry(repository)
+        tag_by_sha: dict[str, str] = {}
+        for rel in releases:
+            if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+                continue
+            tag = (rel.get("tag_name") or "").strip()
+            if not RELEASE_TAG_RE.match(tag):
+                continue
+            sha = resolve_tag_commit_sha(repository, tag)
+            if not sha:
+                continue
+            existing = tag_by_sha.get(sha)
+            if existing is None or semver(tag) > semver(existing):
+                tag_by_sha[sha] = tag
+        for sha in main_deployment_shas:
+            tag = tag_by_sha.get(sha)
+            if tag:
+                tags.append(tag)
     if not tags:
         return None
     return max(tags, key=semver)
@@ -261,8 +327,6 @@ def fetch_releases_with_retry(repository: str, attempts: int = 3) -> list[dict]:
         except (subprocess.CalledProcessError, json.JSONDecodeError, OSError) as exc:
             last_exc = exc
             if idx + 1 < attempts:
-                import time
-
                 time.sleep(2**idx)
     assert last_exc is not None
     raise last_exc
@@ -331,7 +395,7 @@ def cmd_recover_draft(args: argparse.Namespace) -> int:
         write_github_output(
             args.output, {"release_created": "false", "recovery_error": "true"}
         )
-        return 0
+        return 1
 
     try:
         found = find_draft_release_for_sha(
@@ -339,7 +403,7 @@ def cmd_recover_draft(args: argparse.Namespace) -> int:
             args.sha,
             lambda tag: resolve_tag_commit_sha(args.repository, tag),
         )
-    except ValueError as exc:
+    except (ValueError, TagLookupError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         write_github_output(
             args.output, {"release_created": "false", "recovery_error": "true"}
