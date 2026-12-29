@@ -28,6 +28,7 @@ DEFAULT_SETTINGS = {
 # window is open, and service.upnext is installed.
 DEFAULT_COND_VALUES = {
     "Window.IsMedia": False,
+    "Window.IsVisible(home)": True,
     "System.HasAddon(service.upnext)": True,
 }
 

@@ -221,6 +221,39 @@ def test_reporting_lifecycle_playing_progress_stopped(service_runner, recorder, 
     )
     assert stopped["ItemId"] == ITEM
     assert stopped["PositionTicks"] == 75 * TICKS
+    assert stopped["Failed"] is False
+    assert stopped["NextMediaType"] is None
+
+
+def test_playback_error_reports_failed_stop(service_runner, recorder, fake_jellyfin):
+    runner = service_runner
+    _set_session(recorder)
+    runner.player.onPlayBackError()
+    stopped = _wait_report(
+        fake_jellyfin, "/Sessions/Playing/Stopped", ITEM, Failed=True,
+    )
+    assert stopped["Failed"] is True
+    assert stopped["NextMediaType"] is None
+
+
+def test_playback_ended_reports_next_media_type(service_runner, recorder, fake_jellyfin):
+    runner = service_runner
+    _set_session(recorder)
+    recorder.window_props["jellykodi.next_media_type"] = "Video"
+    recorder.player_values.update({
+        "isPlayingVideo": True,
+        "getPlayingFile": "",
+        "getTotalTime": DURATION,
+        "getTime": DURATION,
+    })
+    runner.player.onPlayBackEnded()
+    stopped = _wait_report(
+        fake_jellyfin,
+        "/Sessions/Playing/Stopped",
+        ITEM,
+        PositionTicks=int(DURATION) * TICKS,
+    )
+    assert stopped["NextMediaType"] == "Video"
 
 
 def test_premature_playback_ended_reports_current_position(service_runner, recorder, fake_jellyfin):

@@ -32,6 +32,7 @@ import pytest
 
 from e2e.harness.addon import ServiceRunner, seed_service_config
 from e2e.harness.ipc import ipc_send
+from e2e.harness.kodi_db import scalar
 from e2e.harness.sidecar import ensure_binary
 
 # service.py's one-shot ReloadSkin flag: keyed on os.getpid(), which is
@@ -315,11 +316,7 @@ def test_adopted_daemon_replacement_waits_for_slow_swap(
             timeout=30.0,
             what="single replacement daemon",
         )
-        con = sqlite3.connect(str(db))
-        try:
-            assert con.execute("SELECT COUNT(*) FROM movie").fetchone()[0] >= 1
-        finally:
-            con.close()
+        assert scalar(str(db), "SELECT COUNT(*) FROM movie") >= 1
         assert not any(kodi_home.temp.glob("*_jellykodi_staging*.db"))
     finally:
         lock.close()
