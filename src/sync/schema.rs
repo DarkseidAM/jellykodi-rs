@@ -874,6 +874,7 @@ fn insert_series(
         }
         insert_art(tx, show_id, "tvshow", client, item)?;
         clear_links(tx, show_id, "tvshow")?;
+        cache.tags.clear();
         link_show_meta(tx, cache, item, show_id, cast_limit)?;
         remember(cache, &item.id, "tvshow", show_id, 0);
         return Ok(());
@@ -2346,7 +2347,9 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
     let Some(row) = MapDb::lookup(map_path, jellyfin_id)? else {
         return Ok(());
     };
-    let mut child_removals: Vec<(&'static str, i64)> = Vec::new();
+    let shared_show = row.kind == "tvshow"
+        && MapDb::has_other_kodi_mapping(map_path, "tvshow", row.kodi_id, jellyfin_id)?;
+    let mut child_removals: Vec<(String, i64)> = MapDb::pending_cleanup(map_path, jellyfin_id)?;
     if videos.exists() {
         let mut conn = Connection::open(videos)?;
         conn.busy_timeout(std::time::Duration::from_secs(8))?;
@@ -2365,28 +2368,30 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
                 tx.execute("DELETE FROM episode WHERE idEpisode=?1", params![row.kodi_id])?;
             }
             "tvshow" => {
-                let episodes: Vec<(i64, i64)> = {
-                    let mut stmt =
-                        tx.prepare("SELECT idEpisode, COALESCE(idFile, 0) FROM episode WHERE idShow=?1")?;
-                    let rows = stmt.query_map(params![row.kodi_id], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()?
-                };
-                for (ep_id, ep_file_id) in episodes {
-                    delete_episode_row(&tx, ep_id, ep_file_id)?;
-                    child_removals.push(("episode", ep_id));
+                if !shared_show {
+                    let episodes: Vec<(i64, i64)> = {
+                        let mut stmt =
+                            tx.prepare("SELECT idEpisode, COALESCE(idFile, 0) FROM episode WHERE idShow=?1")?;
+                        let rows = stmt.query_map(params![row.kodi_id], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    for (ep_id, ep_file_id) in episodes {
+                        delete_episode_row(&tx, ep_id, ep_file_id)?;
+                        child_removals.push(("episode".into(), ep_id));
+                    }
+                    let seasons: Vec<i64> = {
+                        let mut stmt = tx.prepare("SELECT idSeason FROM seasons WHERE idShow=?1")?;
+                        let rows = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))?;
+                        rows.collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    for season_id in seasons {
+                        child_removals.push(("season".into(), season_id));
+                    }
+                    tx.execute("DELETE FROM seasons WHERE idShow=?1", params![row.kodi_id])?;
+                    tx.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
                 }
-                let seasons: Vec<i64> = {
-                    let mut stmt = tx.prepare("SELECT idSeason FROM seasons WHERE idShow=?1")?;
-                    let rows = stmt.query_map(params![row.kodi_id], |r| r.get::<_, i64>(0))?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()?
-                };
-                for season_id in seasons {
-                    child_removals.push(("season", season_id));
-                }
-                tx.execute("DELETE FROM seasons WHERE idShow=?1", params![row.kodi_id])?;
-                tx.execute("DELETE FROM tvshow WHERE idShow=?1", params![row.kodi_id])?;
             }
             "season" => {
                 let episodes: Vec<(i64, i64)> = {
@@ -2399,7 +2404,7 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
                 };
                 for (ep_id, ep_file_id) in episodes {
                     delete_episode_row(&tx, ep_id, ep_file_id)?;
-                    child_removals.push(("episode", ep_id));
+                    child_removals.push(("episode".into(), ep_id));
                 }
                 tx.execute("DELETE FROM seasons WHERE idSeason=?1", params![row.kodi_id])?;
             }
@@ -2412,15 +2417,15 @@ pub fn delete_mapped(videos: &Path, map_path: &Path, jellyfin_id: &str) -> Resul
             }
             _ => {}
         }
-        if row.file_id > 0 && file_belongs_to(&tx, row.file_id, jellyfin_id)? {
+        if !shared_show && row.file_id > 0 && file_belongs_to(&tx, row.file_id, jellyfin_id)? {
             delete_file_rows(&tx, row.file_id)?;
+        }
+        if !child_removals.is_empty() {
+            MapDb::record_pending_cleanup(map_path, jellyfin_id, &child_removals)?;
         }
         tx.commit()?;
     }
-    if !child_removals.is_empty() {
-        MapDb::remove_many_by_kodi(map_path, &child_removals)?;
-    }
-    MapDb::remove(map_path, jellyfin_id)?;
+    MapDb::finish_delete_mapping(map_path, jellyfin_id, &child_removals)?;
     Ok(())
 }
 
@@ -2581,6 +2586,7 @@ fn update_mapped_item_with_cache(
             )?;
             insert_art(tx, movie_id, "movie", client, item)?;
             clear_links(tx, movie_id, "movie")?;
+            cache.tags.clear();
             insert_cast(tx, cache, item, movie_id, "movie", cast_limit)?;
             link_crew(tx, cache, item, movie_id, "movie")?;
             link_names(
@@ -2706,6 +2712,7 @@ fn update_mapped_item_with_cache(
             )?;
             insert_art(tx, show_id, "tvshow", client, item)?;
             clear_links(tx, show_id, "tvshow")?;
+            cache.tags.clear();
             link_show_meta(tx, cache, item, show_id, cast_limit)?;
         }
         ("season", "Season") => {
@@ -2825,13 +2832,14 @@ pub fn replace_boxset_membership(
     let map_conn = open_map_db(map_path)?;
     let mut kodi_movie_ids = Vec::new();
     for mid in movie_ids {
-        if let Ok((kind, kodi_id)) = map_conn.query_row(
+        match map_conn.query_row(
             "SELECT kind, kodi_id FROM map WHERE jellyfin_id=?1",
             params![mid],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-        ) && kind == "movie"
-        {
-            kodi_movie_ids.push(kodi_id);
+        ) {
+            Ok((kind, kodi_id)) if kind == "movie" => kodi_movie_ids.push(kodi_id),
+            Ok(_) | Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     drop(map_conn);
@@ -3559,33 +3567,158 @@ impl MapDb {
         Ok(())
     }
 
+    pub fn has_other_kodi_mapping(
+        path: &Path,
+        kind: &str,
+        kodi_id: i64,
+        jellyfin_id: &str,
+    ) -> Result<bool> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let conn = open_map_db(path)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM map WHERE kind=?1 AND kodi_id=?2 AND jellyfin_id<>?3",
+            params![kind, kodi_id, jellyfin_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn pending_cleanup(path: &Path, jellyfin_id: &str) -> Result<Vec<(String, i64)>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = open_map_db(path)?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_delete_cleanup')",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT kind, kodi_id FROM pending_delete_cleanup WHERE jellyfin_id=?1",
+        )?;
+        let rows = stmt.query_map(params![jellyfin_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn record_pending_cleanup(
+        path: &Path,
+        jellyfin_id: &str,
+        targets: &[(String, i64)],
+    ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut conn = open_map_db(path)?;
+        conn.execute_batch(PENDING_DELETE_CLEANUP_DDL)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO pending_delete_cleanup (jellyfin_id, kind, kodi_id) VALUES (?1,?2,?3)",
+            )?;
+            for (kind, kodi_id) in targets {
+                stmt.execute(params![jellyfin_id, kind, kodi_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_delete_mapping(
+        path: &Path,
+        jellyfin_id: &str,
+        targets: &[(String, i64)],
+    ) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut conn = open_map_db(path)?;
+        conn.execute_batch(PENDING_DELETE_CLEANUP_DDL)?;
+        let tx = conn.transaction()?;
+        let mut all: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT kind, kodi_id FROM pending_delete_cleanup WHERE jellyfin_id=?1",
+            )?;
+            let rows = stmt.query_map(params![jellyfin_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for target in targets {
+            if !all
+                .iter()
+                .any(|(kind, kodi_id)| kind == &target.0 && kodi_id == &target.1)
+            {
+                all.push(target.clone());
+            }
+        }
+        remove_kodi_targets_tx(&tx, &all)?;
+        tx.execute("DELETE FROM map WHERE jellyfin_id=?1", params![jellyfin_id])?;
+        tx.execute(
+            "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
+            params![jellyfin_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_delete_cleanup WHERE jellyfin_id=?1",
+            params![jellyfin_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn remove_many_by_kodi(path: &Path, targets: &[(&str, i64)]) -> Result<()> {
         if targets.is_empty() || !path.exists() {
             return Ok(());
         }
         let mut conn = open_map_db(path)?;
         let tx = conn.transaction()?;
-        for (kind, kodi_id) in targets {
-            let jf_ids: Vec<String> = {
-                let mut stmt =
-                    tx.prepare_cached("SELECT jellyfin_id FROM map WHERE kind=?1 AND kodi_id=?2")?;
-                let rows = stmt.query_map(params![kind, kodi_id], |r| r.get::<_, String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()?
-            };
-            for jf_id in jf_ids {
-                let _ = tx.execute(
-                    "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
-                    params![jf_id],
-                );
-            }
-            tx.execute(
-                "DELETE FROM map WHERE kind=?1 AND kodi_id=?2",
-                params![kind, kodi_id],
-            )?;
-        }
+        let owned: Vec<(String, i64)> = targets
+            .iter()
+            .map(|(kind, kodi_id)| ((*kind).to_string(), *kodi_id))
+            .collect();
+        remove_kodi_targets_tx(&tx, &owned)?;
         tx.commit()?;
         Ok(())
     }
+}
+
+const PENDING_DELETE_CLEANUP_DDL: &str = "CREATE TABLE IF NOT EXISTS pending_delete_cleanup (
+    jellyfin_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    kodi_id INTEGER NOT NULL,
+    PRIMARY KEY (jellyfin_id, kind, kodi_id)
+);";
+
+fn remove_kodi_targets_tx(
+    tx: &rusqlite::Transaction<'_>,
+    targets: &[(String, i64)],
+) -> Result<()> {
+    for (kind, kodi_id) in targets {
+        let jf_ids: Vec<String> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT jellyfin_id FROM map WHERE kind=?1 AND kodi_id=?2")?;
+            let rows = stmt.query_map(params![kind, kodi_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for jf_id in jf_ids {
+            tx.execute(
+                "DELETE FROM sibling_map WHERE sibling_id=?1 OR primary_id=?1",
+                params![jf_id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM map WHERE kind=?1 AND kodi_id=?2",
+            params![kind, kodi_id],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5766,5 +5899,208 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bm_secs, 900.0);
+    }
+
+    #[test]
+    fn delete_mapped_tvshow_preserves_shared_show_and_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("jellykodi_map.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        let series = |id: &str| JellyfinItem {
+            id: id.into(),
+            name: "Shared Show".into(),
+            item_type: "Series".into(),
+            premiered: Some("2020-01-01".into()),
+            year: Some(2020),
+            ..Default::default()
+        };
+        let season = JellyfinItem {
+            id: "season-a".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-a".into()),
+            index_number: Some(1),
+            ..Default::default()
+        };
+        let episode = JellyfinItem {
+            id: "ep-a".into(),
+            name: "Pilot".into(),
+            item_type: "Episode".into(),
+            series_id: Some("show-a".into()),
+            season_id: Some("season-a".into()),
+            parent_index: Some(1),
+            index_number: Some(1),
+            runtime_ticks: Some(3600 * 10_000_000),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(600 * 10_000_000),
+                last_played: None,
+            }),
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Video".into(),
+                index: 0,
+                codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        bulk_insert_items(
+            &mut conn,
+            &mut cache,
+            &client,
+            &[series("show-a"), series("show-b"), season, episode],
+            0,
+        )
+        .unwrap();
+        let map_rows = cache.take_map();
+        let show_ids: Vec<i64> = map_rows
+            .iter()
+            .filter(|r| r.kind == "tvshow")
+            .map(|r| r.kodi_id)
+            .collect();
+        assert_eq!(show_ids.len(), 2, "both series ids map to one show");
+        assert_eq!(show_ids[0], show_ids[1]);
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        MapDb::rebuild_from_pass(&map_path, 4, &map_rows, "2026-12-01T00:00:00Z").unwrap();
+
+        delete_mapped(&db_path, &map_path, "show-a").unwrap();
+
+        assert!(MapDb::lookup(&map_path, "show-a").unwrap().is_none());
+        let surviving = MapDb::lookup(&map_path, "show-b")
+            .unwrap()
+            .expect("other tvshow mapping must survive");
+        assert_eq!(surviving.kind, "tvshow");
+        assert_eq!(surviving.kodi_id, show_ids[0]);
+        let check = Connection::open(&db_path).unwrap();
+        for (table, expected) in [("tvshow", 1i64), ("episode", 1), ("files", 1), ("bookmark", 1)] {
+            let count: i64 = check
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, expected, "shared show rows in {table}");
+        }
+    }
+
+    #[test]
+    fn finish_delete_mapping_removes_pending_child_mappings() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("jellykodi_map.db");
+        let rows = [
+            MapEntry {
+                jellyfin_id: "show-1".into(),
+                kind: "tvshow".into(),
+                kodi_id: 10,
+                file_id: 0,
+            },
+            MapEntry {
+                jellyfin_id: "season-1".into(),
+                kind: "season".into(),
+                kodi_id: 20,
+                file_id: 0,
+            },
+            MapEntry {
+                jellyfin_id: "ep-1".into(),
+                kind: "episode".into(),
+                kodi_id: 30,
+                file_id: 1,
+            },
+            MapEntry {
+                jellyfin_id: "show-keep".into(),
+                kind: "tvshow".into(),
+                kodi_id: 11,
+                file_id: 0,
+            },
+        ];
+        MapDb::rebuild_from_pass(&map_path, 4, &rows, "2026-12-01T00:00:00Z").unwrap();
+        MapDb::record_pending_cleanup(
+            &map_path,
+            "show-1",
+            &[("episode".into(), 30), ("season".into(), 20)],
+        )
+        .unwrap();
+
+        MapDb::finish_delete_mapping(&map_path, "show-1", &[]).unwrap();
+
+        assert!(MapDb::lookup(&map_path, "show-1").unwrap().is_none());
+        assert!(MapDb::lookup(&map_path, "season-1").unwrap().is_none());
+        assert!(MapDb::lookup(&map_path, "ep-1").unwrap().is_none());
+        assert!(MapDb::lookup(&map_path, "show-keep").unwrap().is_some());
+        assert!(MapDb::pending_cleanup(&map_path, "show-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_mapped_items_recreates_tags_deleted_by_clear_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("jellykodi_map.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+
+        let first = JellyfinItem {
+            id: "m-tag-1".into(),
+            name: "First".into(),
+            item_type: "Movie".into(),
+            tags: Some(vec!["shared-tag".into()]),
+            ..Default::default()
+        };
+        let second = JellyfinItem {
+            id: "m-tag-2".into(),
+            name: "Second".into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        bulk_insert_items(&mut conn, &mut cache, &client, &[first, second], 0).unwrap();
+        let second_id = cache.movie_id("m-tag-2").unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        MapDb::rebuild_from_pass(
+            &map_path,
+            2,
+            &cache.take_map(),
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+
+        let first_updated = JellyfinItem {
+            id: "m-tag-1".into(),
+            name: "First".into(),
+            item_type: "Movie".into(),
+            tags: Some(vec!["other-tag".into()]),
+            ..Default::default()
+        };
+        let second_updated = JellyfinItem {
+            id: "m-tag-2".into(),
+            name: "Second".into(),
+            item_type: "Movie".into(),
+            tags: Some(vec!["shared-tag".into()]),
+            ..Default::default()
+        };
+        let errors = update_mapped_items(
+            &db_path,
+            &map_path,
+            &client,
+            &[first_updated, second_updated],
+            0,
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let check = Connection::open(&db_path).unwrap();
+        let linked: i64 = check
+            .query_row(
+                "SELECT COUNT(*) FROM tag t JOIN tag_link l ON l.tag_id=t.tag_id
+                 WHERE t.name='shared-tag' AND l.media_type='movie' AND l.media_id=?1",
+                params![second_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, 1, "recreated tag must be joined to the second movie");
     }
 }

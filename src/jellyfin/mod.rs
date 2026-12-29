@@ -823,7 +823,9 @@ impl JellyfinClient {
     /// Pages through all movies when a collection exceeds 300 entries.
     pub async fn boxset_movie_ids(&self, boxset_id: &str) -> Result<Vec<String>> {
         const PAGE: u32 = 300;
+        const MAX_PAGES: u32 = 1_000;
         let mut start = 0u32;
+        let mut pages = 0u32;
         let mut out = Vec::new();
         loop {
             let q = format!(
@@ -834,10 +836,19 @@ impl JellyfinClient {
             let env: ItemsEnvelope = self.get_json(&q).await?;
             let n = env.items.len() as u32;
             out.extend(env.items.into_iter().map(|it| it.id));
-            if n < PAGE || start >= 10_000 {
+            pages += 1;
+            if n < PAGE {
                 break;
             }
-            start += PAGE;
+            if pages >= MAX_PAGES {
+                return Err(JellyError::Other(format!(
+                    "boxset {boxset_id} membership exceeds {} items; refusing truncated scan",
+                    u64::from(PAGE) * u64::from(MAX_PAGES)
+                )));
+            }
+            start = start.checked_add(PAGE).ok_or_else(|| {
+                JellyError::Other(format!("boxset {boxset_id} pagination overflow"))
+            })?;
         }
         Ok(out)
     }
