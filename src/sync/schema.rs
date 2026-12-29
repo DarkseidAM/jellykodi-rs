@@ -2243,6 +2243,7 @@ pub struct LocalHit {
     pub title: String,
     pub year: i32,
     pub plot: String,
+    pub rating: f64,
     pub votes: i32,
     pub art: FxHashMap<String, String>,
 }
@@ -3197,24 +3198,25 @@ pub fn search_local(
         params![map_path.to_string_lossy()],
     )?;
     let mut stmt = conn.prepare(
-        "SELECT jellyfin_id, kind, title, year, plot, media_id, votes FROM (
+        "SELECT jellyfin_id, kind, title, year, plot, media_id, votes, rating FROM (
             SELECT m.jellyfin_id AS jellyfin_id, 'movie' AS kind, mo.c00 AS title,
                    CAST(mo.c07 AS INTEGER) AS year, mo.c01 AS plot,
-                   mo.idMovie AS media_id, COALESCE(r.votes, 0) AS votes
+                   mo.idMovie AS media_id, COALESCE(r.votes, 0) AS votes,
+                   COALESCE(r.rating, 0) AS rating
             FROM movie mo
             JOIN jkmap.map m ON m.kind='movie' AND m.kodi_id = mo.idMovie
             LEFT JOIN rating r ON r.rating_id = mo.c05
             WHERE mo.c00 LIKE ?1 ESCAPE '\\'
             UNION ALL
             SELECT m.jellyfin_id, 'tvshow', tv.c00, 0, tv.c01,
-                   tv.idShow, COALESCE(r.votes, 0)
+                   tv.idShow, COALESCE(r.votes, 0), COALESCE(r.rating, 0)
             FROM tvshow tv
             JOIN jkmap.map m ON m.kind='tvshow' AND m.kodi_id = tv.idShow
             LEFT JOIN rating r ON r.rating_id = tv.c04
             WHERE tv.c00 LIKE ?1 ESCAPE '\\'
             UNION ALL
             SELECT m.jellyfin_id, 'episode', ep.c00, 0, ep.c01,
-                   ep.idEpisode, COALESCE(r.votes, 0)
+                   ep.idEpisode, COALESCE(r.votes, 0), COALESCE(r.rating, 0)
             FROM episode ep
             JOIN jkmap.map m ON m.kind='episode' AND m.kodi_id = ep.idEpisode
             LEFT JOIN rating r ON r.rating_id = ep.c03
@@ -3230,6 +3232,7 @@ pub fn search_local(
             r.get::<_, String>(4)?,
             r.get::<_, i64>(5)?,
             r.get::<_, i32>(6)?,
+            r.get::<_, f64>(7)?,
         ))
     })?;
     let mut hits = Vec::new();
@@ -3241,7 +3244,7 @@ pub fn search_local(
         "SELECT type, url FROM art WHERE media_type=?1 AND media_id=?2",
     )?;
     let mut out = Vec::with_capacity(hits.len());
-    for (jellyfin_id, kind, title, year, plot, media_id, votes) in hits {
+    for (jellyfin_id, kind, title, year, plot, media_id, votes, rating) in hits {
         let media_type = match kind.as_str() {
             "tvshow" => "tvshow",
             "episode" => "episode",
@@ -3261,6 +3264,7 @@ pub fn search_local(
             title,
             year,
             plot,
+            rating,
             votes,
             art,
         });
@@ -3910,6 +3914,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].jellyfin_id, "m1");
         assert_eq!(hits[0].kind, "movie");
+        assert_eq!(hits[0].rating, 8.5);
         assert_eq!(hits[0].votes, 77);
         assert_eq!(
             hits[0].art.get("poster").map(String::as_str),

@@ -97,6 +97,7 @@ pub struct NextEpisode {
 }
 
 const PLAYBACK_OPTIONAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(24);
+const PLAYBACK_HINT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub async fn resolve_play(
     client: &JellyfinClient,
@@ -114,10 +115,10 @@ pub async fn resolve_play(
     let item_fut = bounded_optional(metadata_budget, client.get_item_once(item_id));
     tokio::pin!(item_fut);
     // Give the item metadata a brief head start so PlaybackInfo can carry start
-    // ticks and default track indices without serializing the full optional
-    // metadata budget ahead of the required PlaybackInfo call.
+    // ticks and matching-source track indices without delaying playback when
+    // the metadata endpoint is slow.
     let (item_hint, item_resolved) = match tokio::time::timeout(
-        std::time::Duration::from_secs(1),
+        PLAYBACK_HINT_WAIT,
         &mut item_fut,
     )
     .await
@@ -129,36 +130,43 @@ pub async fn resolve_play(
         .as_ref()
         .and_then(|i| i.user_data.as_ref())
         .and_then(|u| u.position_ticks);
-    let start_time_ticks = cw_resume_pos
+    let early_start_ticks = cw_resume_pos
         .map(|s| s.saturating_mul(10_000_000))
         .or(item_start_ticks);
-    let audio_index = item_hint.as_ref().and_then(default_audio_stream_index);
-    let subtitle_index = item_hint.as_ref().and_then(default_subtitle_stream_index);
+    let (audio_index, subtitle_index) = item_hint
+        .as_ref()
+        .map(|item| source_track_indices(item, source_id))
+        .unwrap_or((None, None));
+    let remaining_budget = optional_episode_budget(
+        started.elapsed(),
+        PLAYBACK_OPTIONAL_BUDGET,
+        PLAYBACK_OPTIONAL_BUDGET,
+    );
     let (info_res, item, intro_lookup) = match item_hint {
         Some(item) => {
             let (info, intro) = tokio::join!(
                 client.playback_info(
                     item_id,
                     source_id,
-                    start_time_ticks,
+                    early_start_ticks,
                     audio_index,
                     subtitle_index,
                 ),
-                bounded_optional(metadata_budget, client.media_intro(item_id)),
+                bounded_optional(remaining_budget, client.media_intro(item_id)),
             );
             (info, Some(item), intro)
         }
         None if item_resolved => {
             let (info, intro) = tokio::join!(
-                client.playback_info(item_id, source_id, start_time_ticks, None, None),
-                bounded_optional(metadata_budget, client.media_intro(item_id)),
+                client.playback_info(item_id, source_id, early_start_ticks, None, None),
+                bounded_optional(remaining_budget, client.media_intro(item_id)),
             );
             (info, None, intro)
         }
         None => {
             let (info, intro, item) = tokio::join!(
-                client.playback_info(item_id, source_id, start_time_ticks, None, None),
-                bounded_optional(metadata_budget, client.media_intro(item_id)),
+                client.playback_info(item_id, source_id, early_start_ticks, None, None),
+                bounded_optional(remaining_budget, client.media_intro(item_id)),
                 &mut item_fut,
             );
             (info, item, intro)
@@ -183,7 +191,13 @@ pub async fn resolve_play(
         .unwrap_or(0)
         / 10_000_000;
 
-    let resume_pos_secs = start_time_ticks.unwrap_or(0) / 10_000_000;
+    let resume_pos_secs = cw_resume_pos.unwrap_or_else(|| {
+        item.as_ref()
+            .and_then(|i| i.user_data.as_ref())
+            .and_then(|u| u.position_ticks)
+            .unwrap_or(0)
+            / 10_000_000
+    });
 
     let title = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let plot = item
@@ -306,8 +320,7 @@ pub async fn resolve_play(
     })
 }
 
-fn default_audio_stream_index(item: &JellyfinItem) -> Option<i32> {
-    let streams = item.media_streams.as_deref()?;
+fn default_audio_stream_index(streams: &[MediaStream]) -> Option<i32> {
     streams
         .iter()
         .filter(|s| s.stream_type == "Audio")
@@ -316,12 +329,32 @@ fn default_audio_stream_index(item: &JellyfinItem) -> Option<i32> {
         .map(|s| s.index)
 }
 
-fn default_subtitle_stream_index(item: &JellyfinItem) -> Option<i32> {
-    item.media_streams
-        .as_deref()?
+fn default_subtitle_stream_index(streams: &[MediaStream]) -> Option<i32> {
+    streams
         .iter()
         .find(|s| s.stream_type == "Subtitle" && s.is_default)
         .map(|s| s.index)
+}
+
+fn source_track_indices(
+    item: &JellyfinItem,
+    source_id: Option<&str>,
+) -> (Option<i32>, Option<i32>) {
+    let Some(source_id) = source_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Some(source) = item.media_sources.as_ref().and_then(|sources| {
+        sources
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(source_id))
+    }) else {
+        return (None, None);
+    };
+    let streams = source.media_streams.as_deref().unwrap_or(&[]);
+    (
+        default_audio_stream_index(streams),
+        default_subtitle_stream_index(streams),
+    )
 }
 
 fn optional_episode_budget(
@@ -982,34 +1015,149 @@ mod tests {
 
     #[test]
     fn default_track_indices_prefer_default_streams() {
+        let streams = vec![
+            MediaStream {
+                stream_type: "Audio".into(),
+                index: 1,
+                is_default: false,
+                ..Default::default()
+            },
+            MediaStream {
+                stream_type: "Audio".into(),
+                index: 2,
+                is_default: true,
+                ..Default::default()
+            },
+            MediaStream {
+                stream_type: "Subtitle".into(),
+                index: 3,
+                is_default: false,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(default_audio_stream_index(&streams), Some(2));
+        assert_eq!(default_subtitle_stream_index(&streams), None);
+        let mut with_sub = streams;
+        with_sub[2].is_default = true;
+        assert_eq!(default_subtitle_stream_index(&with_sub), Some(3));
+    }
+
+    #[test]
+    fn track_hints_are_derived_only_from_the_matching_media_source() {
         let item = JellyfinItem {
-            media_streams: Some(vec![
-                MediaStream {
-                    stream_type: "Audio".into(),
-                    index: 1,
-                    is_default: false,
+            media_streams: Some(vec![MediaStream {
+                stream_type: "Audio".into(),
+                index: 9,
+                is_default: true,
+                ..Default::default()
+            }]),
+            media_sources: Some(vec![
+                MediaSource {
+                    id: "src-1".into(),
+                    media_streams: Some(vec![MediaStream {
+                        stream_type: "Audio".into(),
+                        index: 4,
+                        is_default: true,
+                        ..Default::default()
+                    }]),
                     ..Default::default()
                 },
-                MediaStream {
-                    stream_type: "Audio".into(),
-                    index: 2,
-                    is_default: true,
-                    ..Default::default()
-                },
-                MediaStream {
-                    stream_type: "Subtitle".into(),
-                    index: 3,
-                    is_default: false,
+                MediaSource {
+                    id: "src-2".into(),
+                    media_streams: Some(vec![MediaStream {
+                        stream_type: "Audio".into(),
+                        index: 5,
+                        is_default: true,
+                        ..Default::default()
+                    }]),
                     ..Default::default()
                 },
             ]),
             ..Default::default()
         };
-        assert_eq!(default_audio_stream_index(&item), Some(2));
-        assert_eq!(default_subtitle_stream_index(&item), None);
-        let mut with_sub = item;
-        with_sub.media_streams.as_mut().unwrap()[2].is_default = true;
-        assert_eq!(default_subtitle_stream_index(&with_sub), Some(3));
+        assert_eq!(source_track_indices(&item, None), (None, None));
+        assert_eq!(source_track_indices(&item, Some("  ")), (None, None));
+        assert_eq!(source_track_indices(&item, Some("missing")), (None, None));
+        assert_eq!(source_track_indices(&item, Some("src-1")), (Some(4), None));
+        assert_eq!(source_track_indices(&item, Some("SRC-2")), (Some(5), None));
+    }
+
+    #[tokio::test]
+    async fn slow_item_metadata_starts_playback_info_early_and_keeps_resume() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let test_start = std::time::Instant::now();
+        let playback_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let playback_at_srv = std::sync::Arc::clone(&playback_at);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let playback_at_srv = std::sync::Arc::clone(&playback_at_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, body) = if path.contains("/PlaybackInfo") {
+                        *playback_at_srv.lock().unwrap() =
+                            Some(test_start.elapsed());
+                        (
+                            "200 OK",
+                            r#"{"MediaSources":[{"Id":"src","SupportsDirectPlay":true,"DirectStreamUrl":"/Videos/late-item/stream"}],"PlaySessionId":"ps"}"#.to_string(),
+                        )
+                    } else if path.contains("/MediaSegments/") {
+                        ("200 OK", r#"{"Items":[]}"#.to_string())
+                    } else if path.contains("/Users/u1/Items/late-item") {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        (
+                            "200 OK",
+                            r#"{"Id":"late-item","Name":"Late Movie","Type":"Movie","RunTimeTicks":54000000000,"UserData":{"PlaybackPositionTicks":5000000000}}"#.to_string(),
+                        )
+                    } else {
+                        ("200 OK", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let cfg = crate::config::Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Default::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let resolved = resolve_play(&client, None, "late-item", None).await.unwrap();
+        let playback_elapsed = playback_at.lock().unwrap().expect("PlaybackInfo request");
+        assert!(
+            playback_elapsed < std::time::Duration::from_millis(600),
+            "PlaybackInfo must start before the slow item metadata completes: {playback_elapsed:?}"
+        );
+        assert_eq!(resolved.resume_pos_secs, 500);
+        assert_eq!(resolved.title, "Late Movie");
+        srv.abort();
     }
 
     #[test]

@@ -110,7 +110,7 @@ def test_play_resolves_directplay_url_and_sets_resolved_listitem(
     ]
     assert playback, "expected a PlaybackInfo request"
     assert playback[-1]["body"]["StartTimeTicks"] == 12_340_000_000
-    assert playback[-1]["body"]["AudioStreamIndex"] == 1
+    assert "AudioStreamIndex" not in playback[-1]["body"]
     assert "jellykodi.next_media_type" not in recorder.window_props
 
     # DirectPlay URL: the fixture source carries DirectStreamUrl, so the shim
@@ -160,6 +160,14 @@ def test_play_filters_graphic_subtitles_and_keeps_text_subtitles(
     assert recorder.resolved[-1]["succeeded"] is True
     li = recorder.resolved[-1]["listitem"]
     assert li.path == f"{fake_jellyfin.base_url}/Videos/jf-movie-multi/stream"
+
+    playback = [
+        r for r in fake_jellyfin.requests
+        if r["method"] == "POST" and r["path"] == "/Items/jf-movie-multi/PlaybackInfo"
+    ]
+    assert playback, "expected a PlaybackInfo request"
+    assert playback[-1]["body"]["MediaSourceId"] == "ms-2160"
+    assert playback[-1]["body"]["AudioStreamIndex"] == 1
 
     base = fake_jellyfin.base_url
     assert li.subtitles == [

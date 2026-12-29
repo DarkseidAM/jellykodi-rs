@@ -1025,7 +1025,7 @@ fn local_to_widget(hit: crate::sync::schema::LocalHit) -> KodiWidgetItem {
         genres: Vec::new(),
         studios: Vec::new(),
         mpaa: String::new(),
-        community_rating: 0.0,
+        community_rating: hit.rating,
         votes: hit.votes,
         sort_title: String::new(),
         tagline: String::new(),
@@ -1126,15 +1126,17 @@ fn widget_art(client: &JellyfinClient, raw: &JellyfinItem) -> KodiArt {
     let own_primary = image_tag(raw, "Primary");
     let is_child = matches!(raw.item_type.as_str(), "Episode" | "Season");
     let (poster, fanart, landscape, clearlogo) = if is_child {
-        let series_id = raw
-            .series_id
-            .as_deref()
-            .or(raw.parent_primary_image_item_id.as_deref());
-        let series_tag = raw
-            .series_primary_image_tag
-            .as_deref()
-            .or(raw.parent_primary_image_tag.as_deref());
-        let poster = match (series_id, series_tag) {
+        let (poster_id, poster_tag) = if let (Some(id), Some(tag)) =
+            (raw.series_id.as_deref(), raw.series_primary_image_tag.as_deref())
+        {
+            (Some(id), Some(tag))
+        } else {
+            (
+                raw.parent_primary_image_item_id.as_deref(),
+                raw.parent_primary_image_tag.as_deref(),
+            )
+        };
+        let poster = match (poster_id, poster_tag) {
             (Some(id), Some(tag)) => client.image_url_tagged(id, "Primary", 600, Some(tag)),
             _ => String::new(),
         };
@@ -1143,28 +1145,27 @@ fn widget_art(client: &JellyfinClient, raw: &JellyfinItem) -> KodiArt {
             .parent_backdrop_image_tags
             .as_ref()
             .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()));
-        let (fanart_id, fanart_tag) = if parent_bg_tag.is_some() {
-            (parent_bg_id.or(raw.series_id.as_deref()), parent_bg_tag)
-        } else {
-            (Some(raw.id.as_str()), backdrop_tag(raw))
+        let (fanart_id, fanart_tag) = match (parent_bg_id, parent_bg_tag) {
+            (Some(id), Some(tag)) => (id, tag),
+            _ => match backdrop_tag(raw) {
+                Some(tag) => (raw.id.as_str(), tag),
+                None => ("", ""),
+            },
         };
-        let fanart = match (fanart_id, fanart_tag) {
-            (Some(id), Some(tag)) => client.image_url_tagged(id, "Backdrop", 1280, Some(tag)),
-            _ => String::new(),
+        let fanart = if fanart_id.is_empty() {
+            String::new()
+        } else {
+            client.image_url_tagged(fanart_id, "Backdrop", 1280, Some(fanart_tag))
         };
         let landscape = match (
-            raw.parent_thumb_item_id
-                .as_deref()
-                .or(raw.series_id.as_deref()),
+            raw.parent_thumb_item_id.as_deref(),
             raw.parent_thumb_image_tag.as_deref(),
         ) {
             (Some(id), Some(tag)) => client.image_url_tagged(id, "Thumb", 800, Some(tag)),
             _ => String::new(),
         };
         let clearlogo = match (
-            raw.parent_logo_item_id
-                .as_deref()
-                .or(raw.series_id.as_deref()),
+            raw.parent_logo_item_id.as_deref(),
             raw.parent_logo_image_tag.as_deref(),
         ) {
             (Some(id), Some(tag)) => client.image_url_tagged(id, "Logo", 800, Some(tag)),
@@ -1470,6 +1471,20 @@ mod tests {
             widget.art.poster,
             client.image_url_tagged("show-1", "Primary", 600, Some("show-p"))
         );
+        let season_only: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "ep-2",
+            "Name": "Episode 2",
+            "Type": "Episode",
+            "SeriesId": "show-1",
+            "ParentPrimaryImageItemId": "season-1",
+            "ParentPrimaryImageTag": "season-p"
+        }))
+        .unwrap();
+        let season_widget = to_widget(&client, &season_only);
+        assert_eq!(
+            season_widget.art.poster,
+            client.image_url_tagged("season-1", "Primary", 600, Some("season-p"))
+        );
         assert_eq!(
             widget.art.fanart,
             client.image_url_tagged("show-1", "Backdrop", 1280, Some("show-b"))
@@ -1535,10 +1550,12 @@ mod tests {
             title: "Movie".into(),
             year: 2024,
             plot: "Plot".into(),
+            rating: 7.5,
             votes: 9,
             art,
         };
         let widget = local_to_widget(hit);
+        assert_eq!(widget.community_rating, 7.5);
         assert_eq!(widget.votes, 9);
         assert_eq!(widget.art.poster, "poster-url");
         assert_eq!(widget.art.fanart, "fanart-url");
