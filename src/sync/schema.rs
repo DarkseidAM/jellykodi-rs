@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
 use rusqlite::{Connection, params};
@@ -2106,6 +2106,28 @@ fn checkpoint_target(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Failure from [`swap_into_place`], tagged with whether the live target may
+/// already have been replaced or moved.
+#[derive(Debug)]
+pub enum SwapError {
+    Refused(JellyError),
+    NeedsRestart(JellyError),
+}
+
+impl SwapError {
+    pub fn needs_restart(&self) -> bool {
+        matches!(self, Self::NeedsRestart(_))
+    }
+}
+
+impl From<SwapError> for JellyError {
+    fn from(err: SwapError) -> Self {
+        match err {
+            SwapError::Refused(e) | SwapError::NeedsRestart(e) => e,
+        }
+    }
+}
+
 /// Replace `target` with `staging`.
 ///
 /// When `target` already exists, copies pages into the existing inode via SQLite's
@@ -2113,12 +2135,12 @@ fn checkpoint_target(target: &Path) -> Result<()> {
 /// keeping a stale file descriptor on `.bak`. Returns `Ok(true)` when updated live
 /// (or freshly created), or `Ok(false)` when it fell back to a file rename (Kodi
 /// needs a restart to reopen the new inode).
-pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
+pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<bool, SwapError> {
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(|e| SwapError::Refused(e.into()))?;
     }
     if target.exists() {
-        sync_target_version_row(staging, target)?;
+        sync_target_version_row(staging, target).map_err(SwapError::Refused)?;
         // Flush pending WAL frames so the in-place copy is less likely to hit a busy lock.
         if let Err(e) = checkpoint_target(target) {
             tracing::debug!("pre-swap wal checkpoint skipped ({e})");
@@ -2130,7 +2152,7 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
                 target.display(),
                 bak.display()
             );
-            e
+            SwapError::Refused(e)
         })?;
         let mut attempt = 0u32;
         let backup_result = loop {
@@ -2160,7 +2182,8 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
                     target.display()
                 );
                 let _ = std::fs::rename(target, &bak);
-                std::fs::rename(staging, target)?;
+                std::fs::rename(staging, target)
+                    .map_err(|e| SwapError::NeedsRestart(e.into()))?;
                 let _ = std::fs::remove_file(format!("{}-wal", target.display()));
                 let _ = std::fs::remove_file(format!("{}-shm", target.display()));
                 if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
@@ -2175,7 +2198,7 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> Result<bool> {
             }
         }
     }
-    std::fs::rename(staging, target)?;
+    std::fs::rename(staging, target).map_err(|e| SwapError::Refused(e.into()))?;
     let _ = std::fs::remove_file(format!("{}-wal", target.display()));
     let _ = std::fs::remove_file(format!("{}-shm", target.display()));
     Ok(true)
@@ -4926,7 +4949,11 @@ mod tests {
         std::fs::write(bak.join("blocker"), b"x").unwrap();
 
         let res = swap_into_place(&staging, &target);
-        assert!(res.is_err(), "expected swap_into_place to fail when backup fails");
+        let err = res.expect_err("expected swap_into_place to fail when backup fails");
+        assert!(
+            !err.needs_restart(),
+            "pre-swap refusal must not require a Kodi restart"
+        );
         let title: String = Connection::open(&target)
             .unwrap()
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))

@@ -569,8 +569,10 @@ async fn full_sync_inner(
                     false
                 }
                 Err(e) => {
-                    state_swap.needs_restart.store(true, Ordering::SeqCst);
-                    return Err(e);
+                    if e.needs_restart() {
+                        state_swap.needs_restart.store(true, Ordering::SeqCst);
+                    }
+                    return Err(e.into());
                 }
             };
             drop(_staging_cleanup);
@@ -1738,9 +1740,7 @@ pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
         .collect();
     candidates.sort();
     for p in candidates.iter().rev() {
-        if let Ok(conn) =
-            rusqlite::Connection::open_with_flags(p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        {
+        if let Ok(conn) = rusqlite::Connection::open(p) {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
             let ok: bool = conn
                 .query_row(
@@ -1896,6 +1896,51 @@ mod tests {
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
+    }
+
+    #[test]
+    fn find_or_create_myvideos_path_recovers_hot_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let db = src.join("MyVideos150.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=DELETE;
+             PRAGMA cache_size=1;
+             CREATE TABLE version (idVersion INTEGER, iCompressCount INTEGER);
+             INSERT INTO version VALUES (150, 0);
+             CREATE TABLE filler (id INTEGER PRIMARY KEY, payload TEXT);",
+        )
+        .unwrap();
+        for _ in 0..400 {
+            conn.execute(
+                "INSERT INTO filler(payload) VALUES (?1)",
+                rusqlite::params!["a".repeat(200)],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        for i in 1..=400 {
+            conn.execute(
+                "UPDATE filler SET payload=?1 WHERE id=?2",
+                rusqlite::params!["b".repeat(300), i],
+            )
+            .unwrap();
+        }
+        let journal = src.join("MyVideos150.db-journal");
+        assert!(journal.exists());
+        std::fs::copy(&db, dst.join("MyVideos150.db")).unwrap();
+        std::fs::copy(&journal, dst.join("MyVideos150.db-journal")).unwrap();
+        drop(conn);
+
+        let found = find_or_create_myvideos_path(&dst).unwrap();
+        assert_eq!(
+            found.file_name().and_then(|n| n.to_str()),
+            Some("MyVideos150.db")
+        );
     }
 
     #[test]
