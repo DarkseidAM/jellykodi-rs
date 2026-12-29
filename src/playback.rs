@@ -1,5 +1,5 @@
 use crate::error::{JellyError, Result};
-use crate::jellyfin::types::{MediaSource, MediaStream};
+use crate::jellyfin::types::{JellyfinItem, MediaSource, MediaStream};
 use crate::jellyfin::JellyfinClient;
 use crate::widgets::{KodiAudioStream, KodiVideoStream};
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,7 @@ pub struct PlayResolve {
     pub series_name: String,
     pub premiered: String,
     pub rating: f64,
+    pub votes: i32,
     pub play_count: i32,
     pub unique_ids: std::collections::HashMap<String, String>,
     pub show_poster: String,
@@ -106,11 +107,63 @@ pub async fn resolve_play(
     let started = std::time::Instant::now();
     let metadata_budget =
         optional_episode_budget(started.elapsed(), PLAYBACK_OPTIONAL_BUDGET, PLAYBACK_OPTIONAL_BUDGET);
-    let (info_res, item, intro_lookup) = tokio::join!(
-        client.playback_info(item_id, source_id),
-        bounded_optional(metadata_budget, client.get_item_once(item_id)),
-        bounded_optional(metadata_budget, client.media_intro(item_id)),
-    );
+    let cw_resume_pos = match state {
+        Some(s) => s.get_cw_resume_pos(item_id).await,
+        None => None,
+    };
+    let item_fut = bounded_optional(metadata_budget, client.get_item_once(item_id));
+    tokio::pin!(item_fut);
+    // Give the item metadata a brief head start so PlaybackInfo can carry start
+    // ticks and default track indices without serializing the full optional
+    // metadata budget ahead of the required PlaybackInfo call.
+    let (item_hint, item_resolved) = match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        &mut item_fut,
+    )
+    .await
+    {
+        Ok(item) => (item, true),
+        Err(_) => (None, false),
+    };
+    let item_start_ticks = item_hint
+        .as_ref()
+        .and_then(|i| i.user_data.as_ref())
+        .and_then(|u| u.position_ticks);
+    let start_time_ticks = cw_resume_pos
+        .map(|s| s.saturating_mul(10_000_000))
+        .or(item_start_ticks);
+    let audio_index = item_hint.as_ref().and_then(default_audio_stream_index);
+    let subtitle_index = item_hint.as_ref().and_then(default_subtitle_stream_index);
+    let (info_res, item, intro_lookup) = match item_hint {
+        Some(item) => {
+            let (info, intro) = tokio::join!(
+                client.playback_info(
+                    item_id,
+                    source_id,
+                    start_time_ticks,
+                    audio_index,
+                    subtitle_index,
+                ),
+                bounded_optional(metadata_budget, client.media_intro(item_id)),
+            );
+            (info, Some(item), intro)
+        }
+        None if item_resolved => {
+            let (info, intro) = tokio::join!(
+                client.playback_info(item_id, source_id, start_time_ticks, None, None),
+                bounded_optional(metadata_budget, client.media_intro(item_id)),
+            );
+            (info, None, intro)
+        }
+        None => {
+            let (info, intro, item) = tokio::join!(
+                client.playback_info(item_id, source_id, start_time_ticks, None, None),
+                bounded_optional(metadata_budget, client.media_intro(item_id)),
+                &mut item_fut,
+            );
+            (info, item, intro)
+        }
+    };
 
     let info = info_res?;
     let (intro_start_secs, intro_end_secs) = intro_lookup.unwrap_or((0, 0));
@@ -130,18 +183,7 @@ pub async fn resolve_play(
         .unwrap_or(0)
         / 10_000_000;
 
-    let mut resume_pos_secs = item
-        .as_ref()
-        .and_then(|i| i.user_data.as_ref())
-        .and_then(|u| u.position_ticks)
-        .unwrap_or(0)
-        / 10_000_000;
-
-    if let Some(s) = state
-        && let Some(opt_pos) = s.get_cw_resume_pos(item_id).await
-    {
-        resume_pos_secs = opt_pos;
-    }
+    let resume_pos_secs = start_time_ticks.unwrap_or(0) / 10_000_000;
 
     let title = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
     let plot = item
@@ -246,6 +288,7 @@ pub async fn resolve_play(
             .map(|d| d.chars().take(10).collect())
             .unwrap_or_default(),
         rating: item.as_ref().and_then(|i| i.community_rating).unwrap_or(0.0),
+        votes: item.as_ref().and_then(|i| i.vote_count).unwrap_or(0),
         play_count: item
             .as_ref()
             .and_then(|i| i.user_data.as_ref())
@@ -261,6 +304,24 @@ pub async fn resolve_play(
         next_episode: next_item.as_ref().map(|n| next_episode_info(client, n, series_item.as_ref())),
         available_sources,
     })
+}
+
+fn default_audio_stream_index(item: &JellyfinItem) -> Option<i32> {
+    let streams = item.media_streams.as_deref()?;
+    streams
+        .iter()
+        .filter(|s| s.stream_type == "Audio")
+        .find(|s| s.is_default)
+        .or_else(|| streams.iter().find(|s| s.stream_type == "Audio"))
+        .map(|s| s.index)
+}
+
+fn default_subtitle_stream_index(item: &JellyfinItem) -> Option<i32> {
+    item.media_streams
+        .as_deref()?
+        .iter()
+        .find(|s| s.stream_type == "Subtitle" && s.is_default)
+        .map(|s| s.index)
 }
 
 fn optional_episode_budget(
@@ -659,6 +720,8 @@ mod tests {
             supports_direct_stream: true,
             direct_stream_url: None,
             transcoding_url: None,
+            default_audio_stream_index: None,
+            default_subtitle_stream_index: None,
             media_streams: Some(vec![
                 // 1. Internal PGS subtitle - MUST be excluded to prevent "Please wait" hang
                 MediaStream {
@@ -915,6 +978,38 @@ mod tests {
         assert_eq!(selected.id, "direct");
         assert_eq!(selected.resolution_tier(), 1080);
         assert_eq!(selected.hdr_label(), "hdr10");
+    }
+
+    #[test]
+    fn default_track_indices_prefer_default_streams() {
+        let item = JellyfinItem {
+            media_streams: Some(vec![
+                MediaStream {
+                    stream_type: "Audio".into(),
+                    index: 1,
+                    is_default: false,
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: "Audio".into(),
+                    index: 2,
+                    is_default: true,
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: "Subtitle".into(),
+                    index: 3,
+                    is_default: false,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(default_audio_stream_index(&item), Some(2));
+        assert_eq!(default_subtitle_stream_index(&item), None);
+        let mut with_sub = item;
+        with_sub.media_streams.as_mut().unwrap()[2].is_default = true;
+        assert_eq!(default_subtitle_stream_index(&with_sub), Some(3));
     }
 
     #[test]

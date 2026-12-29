@@ -651,7 +651,7 @@ impl JellyfinClient {
             "/Persons?UserId={}&Limit={}&Recursive=true",
             self.user_id, limit
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     pub async fn items_page(
@@ -698,7 +698,7 @@ impl JellyfinClient {
             limit,
             urlencoding(fields),
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     pub async fn next_up(&self, limit: u32, fields: &str) -> Result<ItemsEnvelope> {
@@ -708,7 +708,7 @@ impl JellyfinClient {
             limit,
             urlencoding(fields),
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     pub async fn latest(
@@ -726,7 +726,7 @@ impl JellyfinClient {
             urlencoding(fields),
         );
         // Latest returns a bare array in JF 12.
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     /// Filtered library query (IsResumable / IsFavorite / BoxSet lists for widgets).
@@ -763,7 +763,7 @@ impl JellyfinClient {
                 })
             ));
         }
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     pub async fn resume_typed(
@@ -779,7 +779,7 @@ impl JellyfinClient {
             urlencoding(fields),
             urlencoding(include_types),
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     pub async fn search(
@@ -797,7 +797,7 @@ impl JellyfinClient {
             limit,
             urlencoding(fields),
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     /// Children of a BoxSet / Series / Season (widget folder browse).
@@ -816,7 +816,7 @@ impl JellyfinClient {
             limit,
             urlencoding(fields),
         );
-        self.get_json(&q).await
+        self.get_json_retry(&q).await
     }
 
     /// Flat movie IDs inside a BoxSet (no Recursive scan, sort, or extra fields).
@@ -880,6 +880,9 @@ impl JellyfinClient {
         &self,
         item_id: &str,
         media_source_id: Option<&str>,
+        start_time_ticks: Option<i64>,
+        audio_stream_index: Option<i32>,
+        subtitle_stream_index: Option<i32>,
     ) -> Result<PlaybackInfoResponse> {
         // JF 12: prefer POST body; query params are obsolete.
         let mut body = serde_json::json!({
@@ -892,6 +895,15 @@ impl JellyfinClient {
             "AutoOpenLiveStream": false,
             "DeviceProfile": device_profile_coreelec(),
         });
+        if let Some(ticks) = start_time_ticks.filter(|t| *t > 0) {
+            body["StartTimeTicks"] = serde_json::json!(ticks);
+        }
+        if let Some(index) = audio_stream_index {
+            body["AudioStreamIndex"] = serde_json::json!(index);
+        }
+        if let Some(index) = subtitle_stream_index {
+            body["SubtitleStreamIndex"] = serde_json::json!(index);
+        }
         if let Some(msid) = media_source_id.filter(|s| !s.is_empty()) {
             body["MediaSourceId"] = serde_json::json!(msid);
         }
@@ -1002,6 +1014,7 @@ impl JellyfinClient {
         self.post_empty("/Sessions/Playing/Progress", &body).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn reporting_stopped(
         &self,
         item_id: &str,
@@ -1010,6 +1023,8 @@ impl JellyfinClient {
         position_ticks: i64,
         runtime_ticks: i64,
         play_method: &str,
+        failed: bool,
+        next_media_type: &str,
     ) -> Result<()> {
         let method = if play_method.is_empty() {
             "DirectPlay"
@@ -1020,6 +1035,7 @@ impl JellyfinClient {
             "ItemId": item_id,
             "PositionTicks": position_ticks,
             "PlayMethod": method,
+            "Failed": failed,
         });
         if !media_source_id.is_empty() {
             body["MediaSourceId"] = serde_json::json!(media_source_id);
@@ -1029,6 +1045,11 @@ impl JellyfinClient {
         }
         if runtime_ticks > 0 {
             body["RunTimeTicks"] = serde_json::json!(runtime_ticks);
+        }
+        if next_media_type.is_empty() {
+            body["NextMediaType"] = serde_json::Value::Null;
+        } else {
+            body["NextMediaType"] = serde_json::json!(next_media_type);
         }
         self.post_empty_retry("/Sessions/Playing/Stopped", &body)
             .await
@@ -1451,6 +1472,8 @@ mod tests {
             direct_stream_url: None,
             transcoding_url: None,
             media_streams: None,
+            default_audio_stream_index: None,
+            default_subtitle_stream_index: None,
         };
         let item = JellyfinItem {
             id: "v1080".into(),
@@ -1591,5 +1614,136 @@ mod tests {
             .filter(|p| p.contains("/Users/u1/Items/retry-item"))
             .count();
         assert_eq!(total, 4, "sync get_item must keep its three attempts");
+    }
+
+    #[tokio::test]
+    async fn widget_list_get_retries_transient_failure() {
+        let mock = crate::testutil::spawn_mock_failing(Some("/UserItems/Resume"));
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        assert!(client.resume(20, "Overview").await.is_err());
+        let attempts = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/UserItems/Resume"))
+            .count();
+        assert_eq!(attempts, 3, "widget list GET must retry transient errors");
+    }
+
+    async fn spawn_capture_server(
+        count: usize,
+        status: &str,
+        body: &str,
+    ) -> (String, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let response_body = body.to_string();
+        let srv = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for _ in 0..count {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let header_end;
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return bodies;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(str::trim)
+                            .and_then(|v| v.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + len {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let parsed = if len > 0 {
+                    serde_json::from_slice(&buf[header_end..header_end + len]).unwrap_or_default()
+                } else {
+                    serde_json::Value::Null
+                };
+                bodies.push(parsed);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            bodies
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    #[tokio::test]
+    async fn playback_info_request_includes_start_ticks_and_track_indices() {
+        let (base, srv) = spawn_capture_server(
+            1,
+            "200 OK",
+            r#"{"MediaSources":[],"PlaySessionId":"ps"}"#,
+        )
+        .await;
+        let cfg = Config {
+            server_url: base,
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        client
+            .playback_info("item", None, Some(1234), Some(1), Some(2))
+            .await
+            .unwrap();
+        let bodies = srv.await.unwrap();
+        assert_eq!(bodies[0]["StartTimeTicks"], 1234);
+        assert_eq!(bodies[0]["AudioStreamIndex"], 1);
+        assert_eq!(bodies[0]["SubtitleStreamIndex"], 2);
+    }
+
+    #[tokio::test]
+    async fn reporting_stopped_body_includes_failed_and_next_media_type() {
+        let (base, srv) = spawn_capture_server(2, "204 No Content", "").await;
+        let cfg = Config {
+            server_url: base,
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        client
+            .reporting_stopped("item", "ms", "ps", 100, 200, "DirectPlay", true, "Video")
+            .await
+            .unwrap();
+        client
+            .reporting_stopped("item", "ms", "ps", 100, 200, "DirectPlay", false, "")
+            .await
+            .unwrap();
+        let bodies = srv.await.unwrap();
+        assert_eq!(bodies[0]["Failed"], true);
+        assert_eq!(bodies[0]["NextMediaType"], "Video");
+        assert_eq!(bodies[1]["Failed"], false);
+        assert!(bodies[1]["NextMediaType"].is_null());
     }
 }
