@@ -27,16 +27,29 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-      body: ${{ steps.release.outputs.body }}
-      sha: ${{ steps.release.outputs.sha }}
+      release_created: ${{ steps.release.outputs.release_created == 'true' && 'true' || steps.recover.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.release_created == 'true' && steps.release.outputs.tag_name || steps.recover.outputs.tag_name }}
+      version: ${{ steps.release.outputs.release_created == 'true' && steps.release.outputs.version || steps.recover.outputs.version }}
+      body: ${{ steps.release.outputs.release_created == 'true' && steps.release.outputs.body || steps.recover.outputs.body }}
+      sha: ${{ steps.release.outputs.release_created == 'true' && steps.release.outputs.sha || steps.recover.outputs.sha }}
     steps:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Checkout release guard scripts
+        if: steps.release.outputs.release_created != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+      - name: Recover draft release for rerun SHA
+        id: recover
+        if: steps.release.outputs.release_created != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: python3 scripts/release_guards.py recover-draft
 
   e2e:
     needs: [release-please]
@@ -220,6 +233,7 @@ jobs:
     concurrency:
       group: github-release-publish
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
     steps:
@@ -286,63 +300,34 @@ jobs:
     concurrency:
       group: github-pages-deploy
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
+      deployments: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Checkout release guard scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
       - name: Download dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: jellykodi-dist
-      - name: Check feed version against highest published release
+      - name: Check feed version against live Pages feed
         id: feed_check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
           IS_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          python3 - <<'PY'
-          import json, os, re, subprocess, xml.etree.ElementTree as ET
-
-          root = ET.parse("repo-dist/addons.xml").getroot()
-          cand = next(
-              el.attrib["version"]
-              for el in root.findall("addon")
-              if el.attrib.get("id") == "plugin.video.jellykodi"
-          )
-
-          def semver(v: str):
-              m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", v)
-              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
-
-          allow = True
-          if os.environ.get("IS_DISPATCH") != "true":
-              raw = subprocess.check_output(
-                  [
-                      "gh", "api", "--paginate",
-                      f"repos/{os.environ['GITHUB_REPOSITORY']}/releases?per_page=100",
-                      "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name",
-                  ],
-                  text=True,
-              )
-              published = [
-                  (semver(tag.strip()), tag.strip())
-                  for tag in raw.splitlines()
-                  if re.match(r"^v\d+\.\d+\.\d+$", tag.strip())
-              ]
-              if published:
-                  max_ver, max_tag = max(published, key=lambda x: x[0])
-                  if semver(cand) < max_ver:
-                      print(f"::notice::Skipping Pages deploy for {cand}; newer release {max_tag} already exists.")
-                      allow = False
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"allow={'true' if allow else 'false'}\n")
-          PY
+          python3 scripts/release_guards.py pages-guard \
+            --addons-xml repo-dist/addons.xml
       - name: Upload Pages artifact
         if: steps.feed_check.outputs.allow == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
