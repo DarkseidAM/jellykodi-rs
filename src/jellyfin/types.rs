@@ -96,6 +96,24 @@ pub struct JellyfinItem {
     pub backdrop_image_tags: Option<Vec<String>>,
     #[serde(default, rename = "VoteCount")]
     pub vote_count: Option<i32>,
+    #[serde(default, rename = "SeriesPrimaryImageTag")]
+    pub series_primary_image_tag: Option<String>,
+    #[serde(default, rename = "ParentBackdropItemId")]
+    pub parent_backdrop_item_id: Option<String>,
+    #[serde(default, rename = "ParentBackdropImageTags")]
+    pub parent_backdrop_image_tags: Option<Vec<String>>,
+    #[serde(default, rename = "ParentPrimaryImageItemId")]
+    pub parent_primary_image_item_id: Option<String>,
+    #[serde(default, rename = "ParentPrimaryImageTag")]
+    pub parent_primary_image_tag: Option<String>,
+    #[serde(default, rename = "ParentThumbItemId")]
+    pub parent_thumb_item_id: Option<String>,
+    #[serde(default, rename = "ParentThumbImageTag")]
+    pub parent_thumb_image_tag: Option<String>,
+    #[serde(default, rename = "ParentLogoItemId")]
+    pub parent_logo_item_id: Option<String>,
+    #[serde(default, rename = "ParentLogoImageTag")]
+    pub parent_logo_image_tag: Option<String>,
 }
 
 impl JellyfinItem {
@@ -194,6 +212,10 @@ pub struct MediaSource {
     pub transcoding_url: Option<String>,
     #[serde(rename = "MediaStreams")]
     pub media_streams: Option<Vec<MediaStream>>,
+    #[serde(default, rename = "DefaultAudioStreamIndex")]
+    pub default_audio_stream_index: Option<i32>,
+    #[serde(default, rename = "DefaultSubtitleStreamIndex")]
+    pub default_subtitle_stream_index: Option<i32>,
 }
 
 /// Width-aware bucket. Cropped 3840x1600 stays 2160; cropped 1920x800 stays 1080.
@@ -569,6 +591,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(none_str.hdr_type(), "");
+    }
+
+    #[test]
+    fn media_source_deserializes_default_track_indices() {
+        let source: MediaSource = serde_json::from_value(json!({
+            "Id": "src",
+            "DefaultAudioStreamIndex": 1,
+            "DefaultSubtitleStreamIndex": -1
+        }))
+        .unwrap();
+        assert_eq!(source.default_audio_stream_index, Some(1));
+        assert_eq!(source.default_subtitle_stream_index, Some(-1));
     }
 
     #[test]

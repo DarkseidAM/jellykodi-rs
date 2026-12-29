@@ -2964,6 +2964,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![crate::jellyfin::types::MediaStream {
                         stream_type: "Video".into(),
                         index: 0,
@@ -2995,6 +2997,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![crate::jellyfin::types::MediaStream {
                         stream_type: "Video".into(),
                         index: 0,
@@ -3129,6 +3133,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![crate::jellyfin::types::MediaStream {
                         stream_type: "Video".into(),
                         index: 0,
@@ -3160,6 +3166,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![crate::jellyfin::types::MediaStream {
                         stream_type: "Video".into(),
                         index: 0,

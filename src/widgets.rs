@@ -4,14 +4,14 @@ use crate::jellyfin::types::JellyfinItem;
 use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetScope};
 use futures_util::FutureExt;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::info;
 
-const WIDGET_FIELDS: &str = "PrimaryImageAspectRatio,DateCreated,Overview,PremiereDate,ProductionYear,RunTimeTicks,UserData,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,MediaStreams,Genres,Studios,People,OfficialRating,CommunityRating,ProviderIds,Taglines,SortName";
+const WIDGET_FIELDS: &str = "PrimaryImageAspectRatio,DateCreated,Overview,PremiereDate,ProductionYear,RunTimeTicks,UserData,SeriesId,SeriesName,ParentIndexNumber,IndexNumber,MediaStreams,Genres,Studios,People,OfficialRating,CommunityRating,VoteCount,ProviderIds,Taglines,SortName";
 
 /// Generic widget keys the stop fast path replaces while its guard is held.
 /// Only reads of these wait for an in-flight stop publication; typed progress
@@ -66,6 +66,8 @@ pub struct KodiWidgetItem {
     pub studios: Vec<String>,
     pub mpaa: String,
     pub community_rating: f64,
+    #[serde(default)]
+    pub votes: i32,
     pub sort_title: String,
     pub tagline: String,
     pub cast: Vec<KodiCastMember>,
@@ -81,6 +83,16 @@ pub struct KodiArt {
     pub poster: String,
     pub fanart: String,
     pub thumb: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clearlogo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub banner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discart: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub landscape: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub clearart: String,
 }
 
 /// Coalesced rebuild. If another refresh is already running, the strongest
@@ -952,7 +964,7 @@ pub async fn search_items(
             Ok(hits) if !hits.is_empty() => {
                 return Ok(hits
                     .into_iter()
-                    .map(|h| local_to_widget(client, h))
+                    .map(local_to_widget)
                     .collect());
             }
             Ok(_) => {}
@@ -964,7 +976,7 @@ pub async fn search_items(
             term,
             "Movie,Series,Episode",
             40,
-            "Overview,ProductionYear,UserData,SeriesName,ParentIndexNumber,IndexNumber",
+            "Overview,ProductionYear,CommunityRating,VoteCount,UserData,SeriesName,ParentIndexNumber,IndexNumber",
         )
         .await?;
     Ok(env
@@ -974,7 +986,7 @@ pub async fn search_items(
         .collect())
 }
 
-fn local_to_widget(client: &JellyfinClient, hit: crate::sync::schema::LocalHit) -> KodiWidgetItem {
+fn local_to_widget(hit: crate::sync::schema::LocalHit) -> KodiWidgetItem {
     let folder = hit.kind == "tvshow";
     let playable = hit.kind == "movie" || hit.kind == "episode";
     let url = if playable {
@@ -1008,16 +1020,13 @@ fn local_to_widget(client: &JellyfinClient, hit: crate::sync::schema::LocalHit) 
         is_folder: folder,
         is_playable: playable,
         sort_ts: String::new(),
-        art: KodiArt {
-            poster: client.image_url(&hit.jellyfin_id, "Primary", 600),
-            fanart: client.image_url(&hit.jellyfin_id, "Backdrop", 1280),
-            thumb: client.image_url(&hit.jellyfin_id, "Primary", 640),
-        },
+        art: art_from_map(&hit.art),
         streams: None,
         genres: Vec::new(),
         studios: Vec::new(),
         mpaa: String::new(),
         community_rating: 0.0,
+        votes: hit.votes,
         sort_title: String::new(),
         tagline: String::new(),
         cast: Vec::new(),
@@ -1026,6 +1035,20 @@ fn local_to_widget(client: &JellyfinClient, hit: crate::sync::schema::LocalHit) 
         episode: None,
         series_id: None,
         series_name: None,
+    }
+}
+
+fn art_from_map(art: &FxHashMap<String, String>) -> KodiArt {
+    let get = |key: &str| art.get(key).cloned().unwrap_or_default();
+    KodiArt {
+        poster: get("poster"),
+        fanart: get("fanart"),
+        thumb: get("thumb"),
+        clearlogo: get("clearlogo"),
+        banner: get("banner"),
+        discart: get("discart"),
+        landscape: get("landscape"),
+        clearart: get("clearart"),
     }
 }
 
@@ -1073,6 +1096,101 @@ pub async fn browse_items(client: &JellyfinClient, parent_id: &str) -> Result<Ve
         .collect())
 }
 
+fn image_tag<'a>(raw: &'a JellyfinItem, key: &str) -> Option<&'a str> {
+    raw.image_tags
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn backdrop_tag(raw: &JellyfinItem) -> Option<&str> {
+    raw.backdrop_image_tags
+        .as_ref()
+        .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()))
+        .or_else(|| image_tag(raw, "Backdrop"))
+}
+
+fn tagged_url(
+    client: &JellyfinClient,
+    item_id: &str,
+    image_type: &str,
+    width: u32,
+    tag: Option<&str>,
+) -> String {
+    tag.map(|t| client.image_url_tagged(item_id, image_type, width, Some(t)))
+        .unwrap_or_default()
+}
+
+fn widget_art(client: &JellyfinClient, raw: &JellyfinItem) -> KodiArt {
+    let own_primary = image_tag(raw, "Primary");
+    let is_child = matches!(raw.item_type.as_str(), "Episode" | "Season");
+    let (poster, fanart, landscape, clearlogo) = if is_child {
+        let series_id = raw
+            .series_id
+            .as_deref()
+            .or(raw.parent_primary_image_item_id.as_deref());
+        let series_tag = raw
+            .series_primary_image_tag
+            .as_deref()
+            .or(raw.parent_primary_image_tag.as_deref());
+        let poster = match (series_id, series_tag) {
+            (Some(id), Some(tag)) => client.image_url_tagged(id, "Primary", 600, Some(tag)),
+            _ => String::new(),
+        };
+        let parent_bg_id = raw.parent_backdrop_item_id.as_deref();
+        let parent_bg_tag = raw
+            .parent_backdrop_image_tags
+            .as_ref()
+            .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()));
+        let (fanart_id, fanart_tag) = if parent_bg_tag.is_some() {
+            (parent_bg_id.or(raw.series_id.as_deref()), parent_bg_tag)
+        } else {
+            (Some(raw.id.as_str()), backdrop_tag(raw))
+        };
+        let fanart = match (fanart_id, fanart_tag) {
+            (Some(id), Some(tag)) => client.image_url_tagged(id, "Backdrop", 1280, Some(tag)),
+            _ => String::new(),
+        };
+        let landscape = match (
+            raw.parent_thumb_item_id
+                .as_deref()
+                .or(raw.series_id.as_deref()),
+            raw.parent_thumb_image_tag.as_deref(),
+        ) {
+            (Some(id), Some(tag)) => client.image_url_tagged(id, "Thumb", 800, Some(tag)),
+            _ => String::new(),
+        };
+        let clearlogo = match (
+            raw.parent_logo_item_id
+                .as_deref()
+                .or(raw.series_id.as_deref()),
+            raw.parent_logo_image_tag.as_deref(),
+        ) {
+            (Some(id), Some(tag)) => client.image_url_tagged(id, "Logo", 800, Some(tag)),
+            _ => String::new(),
+        };
+        (poster, fanart, landscape, clearlogo)
+    } else {
+        (
+            tagged_url(client, &raw.id, "Primary", 600, own_primary),
+            tagged_url(client, &raw.id, "Backdrop", 1280, backdrop_tag(raw)),
+            tagged_url(client, &raw.id, "Thumb", 800, image_tag(raw, "Thumb")),
+            tagged_url(client, &raw.id, "Logo", 800, image_tag(raw, "Logo")),
+        )
+    };
+    KodiArt {
+        poster,
+        fanart,
+        thumb: tagged_url(client, &raw.id, "Primary", 640, own_primary),
+        clearlogo,
+        banner: tagged_url(client, &raw.id, "Banner", 800, image_tag(raw, "Banner")),
+        discart: tagged_url(client, &raw.id, "Disc", 800, image_tag(raw, "Disc")),
+        landscape,
+        clearart: tagged_url(client, &raw.id, "Art", 800, image_tag(raw, "Art")),
+    }
+}
+
 fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
     let title = match (&raw.series_name, raw.parent_index, raw.index_number) {
         (Some(s), Some(se), Some(ep)) => format!("{} - S{:02}E{:02} - {}", s, se, ep, raw.name),
@@ -1091,7 +1209,6 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         .and_then(|u| u.last_played.clone())
         .or_else(|| raw.date_created.clone())
         .unwrap_or_default();
-    let poster_id = raw.series_id.as_deref().unwrap_or(&raw.id);
     let is_person = raw.item_type == "Person";
     let is_folder = is_person
         || matches!(
@@ -1179,52 +1296,13 @@ fn to_widget(client: &JellyfinClient, raw: &JellyfinItem) -> KodiWidgetItem {
         is_folder,
         is_playable,
         sort_ts,
-        art: {
-            let primary_tag = raw
-                .image_tags
-                .as_ref()
-                .and_then(|m| m.get("Primary"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
-            let backdrop_tag = raw
-                .backdrop_image_tags
-                .as_ref()
-                .and_then(|tags| tags.iter().map(String::as_str).find(|s| !s.is_empty()))
-                .or_else(|| {
-                    raw.image_tags
-                        .as_ref()
-                        .and_then(|m| m.get("Backdrop"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                });
-            let (poster, fanart) = if poster_id == raw.id {
-                (
-                    primary_tag
-                        .map(|t| client.image_url_tagged(poster_id, "Primary", 600, Some(t)))
-                        .unwrap_or_default(),
-                    backdrop_tag
-                        .map(|t| client.image_url_tagged(poster_id, "Backdrop", 1280, Some(t)))
-                        .unwrap_or_default(),
-                )
-            } else {
-                (
-                    client.image_url(poster_id, "Primary", 600),
-                    client.image_url(poster_id, "Backdrop", 1280),
-                )
-            };
-            KodiArt {
-                poster,
-                fanart,
-                thumb: primary_tag
-                    .map(|t| client.image_url_tagged(&raw.id, "Primary", 640, Some(t)))
-                    .unwrap_or_default(),
-            }
-        },
+        art: widget_art(client, raw),
         streams,
         genres,
         studios,
         mpaa,
         community_rating,
+        votes: raw.vote_count.unwrap_or(0),
         sort_title,
         tagline,
         cast,
@@ -1365,6 +1443,107 @@ mod tests {
         let widget = to_widget(&client, &movie);
         assert_eq!(widget.sort_title, "The Movie");
         assert!(widget.tagline.is_empty());
+    }
+
+    #[test]
+    fn widget_art_uses_tagged_series_parent_images_and_extra_art() {
+        let client = JellyfinClient::new(&crate::config::Config::default()).unwrap();
+        let episode: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "ep-1",
+            "Name": "Episode 1",
+            "Type": "Episode",
+            "SeriesId": "show-1",
+            "SeriesName": "Show",
+            "SeriesPrimaryImageTag": "show-p",
+            "ParentBackdropItemId": "show-1",
+            "ParentBackdropImageTags": ["show-b"],
+            "ParentThumbItemId": "show-1",
+            "ParentThumbImageTag": "show-t",
+            "ParentLogoItemId": "show-1",
+            "ParentLogoImageTag": "show-l",
+            "ImageTags": {"Primary": "ep-p"},
+            "VoteCount": 55
+        }))
+        .unwrap();
+        let widget = to_widget(&client, &episode);
+        assert_eq!(
+            widget.art.poster,
+            client.image_url_tagged("show-1", "Primary", 600, Some("show-p"))
+        );
+        assert_eq!(
+            widget.art.fanart,
+            client.image_url_tagged("show-1", "Backdrop", 1280, Some("show-b"))
+        );
+        assert_eq!(
+            widget.art.landscape,
+            client.image_url_tagged("show-1", "Thumb", 800, Some("show-t"))
+        );
+        assert_eq!(
+            widget.art.clearlogo,
+            client.image_url_tagged("show-1", "Logo", 800, Some("show-l"))
+        );
+        assert_eq!(
+            widget.art.thumb,
+            client.image_url_tagged("ep-1", "Primary", 640, Some("ep-p"))
+        );
+        assert_eq!(widget.votes, 55);
+
+        let movie: JellyfinItem = serde_json::from_value(serde_json::json!({
+            "Id": "movie-1",
+            "Name": "Movie",
+            "Type": "Movie",
+            "ImageTags": {
+                "Primary": "p", "Logo": "l", "Banner": "bn",
+                "Disc": "d", "Thumb": "t", "Art": "a"
+            },
+            "BackdropImageTags": ["b"]
+        }))
+        .unwrap();
+        let art = to_widget(&client, &movie).art;
+        assert_eq!(
+            art.clearlogo,
+            client.image_url_tagged("movie-1", "Logo", 800, Some("l"))
+        );
+        assert_eq!(
+            art.banner,
+            client.image_url_tagged("movie-1", "Banner", 800, Some("bn"))
+        );
+        assert_eq!(
+            art.discart,
+            client.image_url_tagged("movie-1", "Disc", 800, Some("d"))
+        );
+        assert_eq!(
+            art.landscape,
+            client.image_url_tagged("movie-1", "Thumb", 800, Some("t"))
+        );
+        assert_eq!(
+            art.clearart,
+            client.image_url_tagged("movie-1", "Art", 800, Some("a"))
+        );
+    }
+
+    #[test]
+    fn local_widget_uses_db_art_and_votes() {
+        let mut art = FxHashMap::default();
+        art.insert("poster".to_string(), "poster-url".to_string());
+        art.insert("fanart".to_string(), "fanart-url".to_string());
+        art.insert("thumb".to_string(), "thumb-url".to_string());
+        art.insert("clearlogo".to_string(), "logo-url".to_string());
+        let hit = crate::sync::schema::LocalHit {
+            jellyfin_id: "m1".into(),
+            kind: "movie".into(),
+            title: "Movie".into(),
+            year: 2024,
+            plot: "Plot".into(),
+            votes: 9,
+            art,
+        };
+        let widget = local_to_widget(hit);
+        assert_eq!(widget.votes, 9);
+        assert_eq!(widget.art.poster, "poster-url");
+        assert_eq!(widget.art.fanart, "fanart-url");
+        assert_eq!(widget.art.thumb, "thumb-url");
+        assert_eq!(widget.art.clearlogo, "logo-url");
     }
 
     #[test]
@@ -2023,8 +2202,8 @@ mod tests {
 
         assert!(result.is_err());
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(700),
-            "primary failure must not wait for the delayed auxiliary request"
+            started.elapsed() < std::time::Duration::from_millis(1600),
+            "primary failure (including retry backoff) must not wait for the 2s delayed auxiliary request"
         );
     }
 

@@ -1009,7 +1009,18 @@ fn insert_season(
     cache
         .seasons_by_show_and_num
         .insert((show_id, num), season_id);
-    {
+    if cache.caps.has_seasons_plot {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO seasons (idSeason, idShow, season, name, plot) VALUES (?1,?2,?3,?4,?5)",
+        )?;
+        stmt.execute(params![
+            season_id,
+            show_id,
+            num,
+            item.name,
+            item.overview.as_deref().unwrap_or("")
+        ])?;
+    } else {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO seasons (idSeason, idShow, season, name) VALUES (?1,?2,?3,?4)",
         )?;
@@ -2232,6 +2243,8 @@ pub struct LocalHit {
     pub title: String,
     pub year: i32,
     pub plot: String,
+    pub votes: i32,
+    pub art: FxHashMap<String, String>,
 }
 
 fn open_map_db(path: &Path) -> Result<Connection> {
@@ -3184,36 +3197,73 @@ pub fn search_local(
         params![map_path.to_string_lossy()],
     )?;
     let mut stmt = conn.prepare(
-        "SELECT jellyfin_id, kind, title, year, plot FROM (
+        "SELECT jellyfin_id, kind, title, year, plot, media_id, votes FROM (
             SELECT m.jellyfin_id AS jellyfin_id, 'movie' AS kind, mo.c00 AS title,
-                   CAST(mo.c07 AS INTEGER) AS year, mo.c01 AS plot
+                   CAST(mo.c07 AS INTEGER) AS year, mo.c01 AS plot,
+                   mo.idMovie AS media_id, COALESCE(r.votes, 0) AS votes
             FROM movie mo
             JOIN jkmap.map m ON m.kind='movie' AND m.kodi_id = mo.idMovie
+            LEFT JOIN rating r ON r.rating_id = mo.c05
             WHERE mo.c00 LIKE ?1 ESCAPE '\\'
             UNION ALL
-            SELECT m.jellyfin_id, 'tvshow', tv.c00, 0, tv.c01
+            SELECT m.jellyfin_id, 'tvshow', tv.c00, 0, tv.c01,
+                   tv.idShow, COALESCE(r.votes, 0)
             FROM tvshow tv
             JOIN jkmap.map m ON m.kind='tvshow' AND m.kodi_id = tv.idShow
+            LEFT JOIN rating r ON r.rating_id = tv.c04
             WHERE tv.c00 LIKE ?1 ESCAPE '\\'
             UNION ALL
-            SELECT m.jellyfin_id, 'episode', ep.c00, 0, ep.c01
+            SELECT m.jellyfin_id, 'episode', ep.c00, 0, ep.c01,
+                   ep.idEpisode, COALESCE(r.votes, 0)
             FROM episode ep
             JOIN jkmap.map m ON m.kind='episode' AND m.kodi_id = ep.idEpisode
+            LEFT JOIN rating r ON r.rating_id = ep.c03
             WHERE ep.c00 LIKE ?1 ESCAPE '\\'
          ) LIMIT ?2",
     )?;
     let rows = stmt.query_map(params![like, limit], |r| {
-        Ok(LocalHit {
-            jellyfin_id: r.get(0)?,
-            kind: r.get(1)?,
-            title: r.get(2)?,
-            year: r.get(3)?,
-            plot: r.get(4)?,
-        })
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i32>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i32>(6)?,
+        ))
     })?;
-    let mut out = Vec::new();
+    let mut hits = Vec::new();
     for row in rows {
-        out.push(row?);
+        hits.push(row?);
+    }
+    drop(stmt);
+    let mut art_stmt = conn.prepare(
+        "SELECT type, url FROM art WHERE media_type=?1 AND media_id=?2",
+    )?;
+    let mut out = Vec::with_capacity(hits.len());
+    for (jellyfin_id, kind, title, year, plot, media_id, votes) in hits {
+        let media_type = match kind.as_str() {
+            "tvshow" => "tvshow",
+            "episode" => "episode",
+            _ => "movie",
+        };
+        let art_rows = art_stmt.query_map(params![media_type, media_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut art = FxHashMap::default();
+        for row in art_rows {
+            let (kind, url) = row?;
+            art.insert(kind, url);
+        }
+        out.push(LocalHit {
+            jellyfin_id,
+            kind,
+            title,
+            year,
+            plot,
+            votes,
+            art,
+        });
     }
     Ok(out)
 }
@@ -3748,6 +3798,11 @@ mod tests {
             runtime_ticks: Some(7200 * 10_000_000),
             mpaa: Some("PG-13".into()),
             community_rating: Some(8.5),
+            vote_count: Some(77),
+            image_tags: Some(serde_json::Map::from_iter([(
+                "Primary".into(),
+                serde_json::json!("p1"),
+            )])),
             genres: Some(vec!["Action".into()]),
             studios: None,
             people: None,
@@ -3855,6 +3910,11 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].jellyfin_id, "m1");
         assert_eq!(hits[0].kind, "movie");
+        assert_eq!(hits[0].votes, 77);
+        assert_eq!(
+            hits[0].art.get("poster").map(String::as_str),
+            Some(client.image_url_tagged("m1", "Primary", 720, Some("p1")).as_str())
+        );
 
         let old_map = temp.path().join("old_map.db");
         let old = Connection::open(&old_map).unwrap();
@@ -5398,6 +5458,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![MediaStream {
                         stream_type: "Video".into(),
                         width: Some(1920),
@@ -5417,6 +5479,8 @@ mod tests {
                     supports_direct_stream: true,
                     direct_stream_url: None,
                     transcoding_url: None,
+                    default_audio_stream_index: None,
+                    default_subtitle_stream_index: None,
                     media_streams: Some(vec![MediaStream {
                         stream_type: "Video".into(),
                         width: Some(3840),
@@ -5545,6 +5609,37 @@ mod tests {
         assert_eq!(ver, 131);
         assert_eq!(vt_item_type, 0);
         assert_eq!(vv_item_type, 0);
+    }
+
+    #[test]
+    fn insert_season_writes_plot_when_schema_supports_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("season_plot.db");
+        let mut conn = open_fresh_db(&db_path).unwrap();
+        assert!(inspect_schema_caps(&conn).unwrap().has_seasons_plot);
+        let mut cache = FkCache::init(&conn).unwrap();
+        let client = JellyfinClient::new(&Config::default()).unwrap();
+        let season = JellyfinItem {
+            id: "sn-plot".into(),
+            name: "Season 1".into(),
+            item_type: "Season".into(),
+            series_id: Some("show-plot".into()),
+            series_name: Some("Show Plot".into()),
+            index_number: Some(1),
+            overview: Some("Season overview".into()),
+            ..Default::default()
+        };
+        let tx = conn.transaction().unwrap();
+        insert_season(&tx, &mut cache, &client, &season).unwrap();
+        tx.commit().unwrap();
+        let plot: String = conn
+            .query_row(
+                "SELECT plot FROM seasons WHERE name='Season 1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plot, "Season overview");
     }
 
     #[test]
