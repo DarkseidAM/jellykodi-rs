@@ -362,8 +362,12 @@ fn source_track_indices(
     };
     let streams = source.media_streams.as_deref().unwrap_or(&[]);
     (
-        default_audio_stream_index(streams),
-        default_subtitle_stream_index(streams),
+        source
+            .default_audio_stream_index
+            .or_else(|| default_audio_stream_index(streams)),
+        source
+            .default_subtitle_stream_index
+            .or_else(|| default_subtitle_stream_index(streams)),
     )
 }
 
@@ -1082,6 +1086,18 @@ mod tests {
                     }]),
                     ..Default::default()
                 },
+                MediaSource {
+                    id: "src-defaults".into(),
+                    default_audio_stream_index: Some(7),
+                    default_subtitle_stream_index: Some(-1),
+                    media_streams: Some(vec![MediaStream {
+                        stream_type: "Audio".into(),
+                        index: 6,
+                        is_default: true,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
             ]),
             ..Default::default()
         };
@@ -1090,6 +1106,10 @@ mod tests {
         assert_eq!(source_track_indices(&item, Some("missing")), (None, None));
         assert_eq!(source_track_indices(&item, Some("src-1")), (Some(4), None));
         assert_eq!(source_track_indices(&item, Some("SRC-2")), (Some(5), None));
+        assert_eq!(
+            source_track_indices(&item, Some("src-defaults")),
+            (Some(7), Some(-1))
+        );
     }
 
     #[tokio::test]

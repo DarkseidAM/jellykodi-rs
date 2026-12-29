@@ -374,6 +374,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.media_source_id = ""
         self.play_session_id = ""
         self.play_method = "DirectPlay"
+        self.next_media_type = ""
         self.intro_skipped = False
 
     def _capture_ids(self) -> None:
@@ -384,6 +385,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             self.play_session_id = win.getProperty("jellykodi.play_session_id")
             self.play_method = win.getProperty("jellykodi.play_method") or "DirectPlay"
             self.duration = float(win.getProperty("jellykodi.duration") or 0.0)
+            self.next_media_type = win.getProperty("jellykodi.next_media_type")
         except Exception:
             pass
         if not self.item_id:
@@ -618,14 +620,12 @@ class UnifiedJellyPlayer(xbmc.Player):
             version_name = ""
             version_tier = ""
             version_hdr = ""
-            next_media_type = ""
             try:
                 win = xbmcgui.Window(10000)
                 series_id = win.getProperty("jellykodi.series_id")
                 version_name = win.getProperty("jellykodi.version_name")
                 version_tier = win.getProperty("jellykodi.version_tier")
                 version_hdr = win.getProperty("jellykodi.version_hdr")
-                next_media_type = win.getProperty("jellykodi.next_media_type")
             except Exception:
                 pass
             payload = {
@@ -637,8 +637,8 @@ class UnifiedJellyPlayer(xbmc.Player):
                 "pos": report_pos,
                 "duration": self.duration,
             }
-            if event == "ended" and next_media_type:
-                payload["next_media_type"] = next_media_type
+            if event == "ended" and self.next_media_type:
+                payload["next_media_type"] = self.next_media_type
             notify_daemon(payload)
             _refresh_visible_container()
             self._clear_session()
@@ -689,6 +689,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.play_session_id = ""
         self.play_method = "DirectPlay"
         self.duration = 0.0
+        self.next_media_type = ""
         try:
             win = xbmcgui.Window(10000)
             if (

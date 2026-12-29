@@ -599,7 +599,9 @@ class UpNextServiceTest(KodiTest):
             "jellykodi.next_media_type": "Video",
         })
         player = self.service.UnifiedJellyPlayer()
-        player.item_id = "current"
+        player._capture_ids()
+        self.assertEqual(player.next_media_type, "Video")
+        self.properties["jellykodi.next_media_type"] = "Audio"
         player.current_pos = 100.0
         player.duration = 100.0
         player.getTime = Mock(return_value=100.0)
