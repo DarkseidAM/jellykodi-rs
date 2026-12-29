@@ -287,6 +287,7 @@ class UpNextServiceTest(KodiTest):
                 self.properties.update(props)
                 player = self.service.UnifiedJellyPlayer()
                 player.item_id = "current"
+                player.series_id = "show"
                 player.getTime = Mock(return_value=0.0)
                 player.getTotalTime = Mock(return_value=0.0)
                 self.xbmc.getCondVisibility.return_value = installed
@@ -314,6 +315,7 @@ class UpNextServiceTest(KodiTest):
                 self.service.notify_daemon.reset_mock()
                 player = self.service.UnifiedJellyPlayer()
                 player.item_id = "current"
+                player.series_id = "show"
                 player.current_pos = pos
                 player.duration = duration
                 player.getTime = Mock(return_value=pos)
@@ -348,6 +350,7 @@ class UpNextServiceTest(KodiTest):
                 self.service.notify_daemon.reset_mock()
                 player = self.service.UnifiedJellyPlayer()
                 player.item_id = "current"
+                player.series_id = "show"
                 player.current_pos = pos
                 player.duration = duration
                 player.getTime = Mock(return_value=pos)
@@ -382,6 +385,7 @@ class UpNextServiceTest(KodiTest):
         })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
+        player.series_id = "show"
         player.current_pos = 50.0  # stale sample from the last loop tick
         player.duration = 100.0
         player.getTime = Mock(return_value=99.5)
@@ -416,6 +420,7 @@ class UpNextServiceTest(KodiTest):
         })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
+        player.series_id = "show"
         player.current_pos = 88.0
         player.duration = 100.0  # item's stored duration
         player.getTime = Mock(return_value=88.0)
@@ -450,6 +455,7 @@ class UpNextServiceTest(KodiTest):
         })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
+        player.series_id = "show"
         player.current_pos = 88.0
         player.duration = 90.0  # cached from getTotalTime() while playing
         player.getTime = Mock(side_effect=RuntimeError("not playing"))
@@ -602,6 +608,7 @@ class UpNextServiceTest(KodiTest):
         player._capture_ids()
         self.assertEqual(player.next_media_type, "Video")
         self.properties["jellykodi.next_media_type"] = "Audio"
+        self.properties["jellykodi.series_id"] = ""
         player.current_pos = 100.0
         player.duration = 100.0
         player.getTime = Mock(return_value=100.0)
@@ -631,6 +638,7 @@ class UpNextServiceTest(KodiTest):
         })
         player = self.service.UnifiedJellyPlayer()
         player.item_id = "current"
+        player.series_id = "show"
         player.next_media_type = "Video"
         player.current_pos = 100.0
         player.duration = 100.0

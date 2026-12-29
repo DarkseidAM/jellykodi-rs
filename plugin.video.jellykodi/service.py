@@ -374,6 +374,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.media_source_id = ""
         self.play_session_id = ""
         self.play_method = "DirectPlay"
+        self.series_id = ""
         self.next_media_type = ""
         self.intro_skipped = False
 
@@ -385,6 +386,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             self.play_session_id = win.getProperty("jellykodi.play_session_id")
             self.play_method = win.getProperty("jellykodi.play_method") or "DirectPlay"
             self.duration = float(win.getProperty("jellykodi.duration") or 0.0)
+            self.series_id = win.getProperty("jellykodi.series_id")
             self.next_media_type = win.getProperty("jellykodi.next_media_type")
         except Exception:
             pass
@@ -616,13 +618,12 @@ class UnifiedJellyPlayer(xbmc.Player):
                 event = "ended"
                 report_pos = self.duration if self.duration > 0.0 else self.current_pos
             item_id = self.item_id
-            series_id = ""
+            series_id = self.series_id
             version_name = ""
             version_tier = ""
             version_hdr = ""
             try:
                 win = xbmcgui.Window(10000)
-                series_id = win.getProperty("jellykodi.series_id")
                 version_name = win.getProperty("jellykodi.version_name")
                 version_tier = win.getProperty("jellykodi.version_tier")
                 version_hdr = win.getProperty("jellykodi.version_hdr")
@@ -696,6 +697,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.media_source_id = ""
         self.play_session_id = ""
         self.play_method = "DirectPlay"
+        self.series_id = ""
         self.duration = 0.0
         self.next_media_type = ""
         try:
