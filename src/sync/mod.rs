@@ -256,13 +256,15 @@ pub fn resolve_startup_server_id(
 }
 
 /// Refresh the client's playback account key from the library identity that
-/// publication now matches, so stale-account checks track the new server once
-/// the transition fence clears.
-fn sync_client_identity_from_map(client: &JellyfinClient, cfg: &Config) {
-    if let Ok(Some(identity)) = MapDb::library_identity(&cfg.map_db_path)
-        && !identity.server_id.is_empty()
-    {
-        client.adopt_server_identity(&identity.server_id);
+/// publication now matches. Returns false when the identity is unavailable
+/// (read error or absent), so callers keep the transition fence and retry.
+fn sync_client_identity_from_map(client: &JellyfinClient, cfg: &Config) -> bool {
+    match MapDb::library_identity(&cfg.map_db_path) {
+        Ok(Some(identity)) if !identity.server_id.is_empty() => {
+            client.adopt_server_identity(&identity.server_id);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -884,10 +886,20 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
-                    sync_client_identity_from_map(&client, &cfg);
-                    state.set_library_transition_pending(false);
-                    if untagged_playback_blocked(&cfg) {
-                        state.set_reject_untagged_playback(true);
+                    if sync_client_identity_from_map(&client, &cfg) {
+                        state.set_library_transition_pending(false);
+                        if untagged_playback_blocked(&cfg) {
+                            state.set_reject_untagged_playback(true);
+                        }
+                    } else {
+                        warn!("library identity unavailable after verification; deferring");
+                        identity_unresolved = true;
+                        block_delta = true;
+                        skip_initial_delta = true;
+                        transition_retry_failures = 1;
+                        transition_retry_at = Some(Instant::now() + retry_backoff_delay(1));
+                        mark_untagged_playback_blocked(&cfg);
+                        state.set_library_transition_pending(true);
                     }
                 }
                 IdentityCheck::Rebuild(identity) => {
@@ -935,10 +947,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     busy_retry_pending = false;
                     force_rebuild_marker = false;
                     clear_rebuild_markers(&cfg);
-                    sync_client_identity_from_map(&client, &cfg);
-                    state.set_library_transition_pending(false);
-                    if !state.is_shutting_down() && state.take_delta_pending() {
-                        state.delta_notify.notify_one();
+                    if sync_client_identity_from_map(&client, &cfg) {
+                        state.set_library_transition_pending(false);
+                        if !state.is_shutting_down() && state.take_delta_pending() {
+                            state.delta_notify.notify_one();
+                        }
+                    } else {
+                        warn!("published library identity unavailable after initial sync; deferring");
+                        block_delta = true;
+                        identity_unresolved = true;
+                        transition_retry_failures = 1;
+                        transition_retry_at = Some(Instant::now() + retry_backoff_delay(1));
+                        state.set_library_transition_pending(true);
                     }
                 }
                 Err(JellyError::Cancelled) => {
@@ -998,8 +1018,16 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     transition_retry_at = None;
                     transition_retry_failures = 0;
                     clear_rebuild_markers(&cfg);
-                    sync_client_identity_from_map(&client, &cfg);
-                    state.set_library_transition_pending(false);
+                    if sync_client_identity_from_map(&client, &cfg) {
+                        state.set_library_transition_pending(false);
+                    } else {
+                        warn!("published library identity unavailable after rebuild; deferring");
+                        block_delta = true;
+                        identity_unresolved = true;
+                        transition_retry_failures = 1;
+                        transition_retry_at = Some(Instant::now() + retry_backoff_delay(1));
+                        state.set_library_transition_pending(true);
+                    }
                 }
                 Err(JellyError::Cancelled) => {
                     info!("identity rebuild cancelled");
@@ -1149,14 +1177,21 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     } else if identity_unresolved && retry_ready {
                         match resolve_library_identity_check(&client, &cfg, &state).await {
                             IdentityCheck::Ready => {
-                                identity_unresolved = false;
-                                block_delta = false;
-                                transition_retry_at = None;
-                                transition_retry_failures = 0;
-                                sync_client_identity_from_map(&client, &cfg);
-                                state.set_library_transition_pending(false);
-                                info!("library identity verified; resuming delta sync");
-                                state.delta_notify.notify_one();
+                                if sync_client_identity_from_map(&client, &cfg) {
+                                    identity_unresolved = false;
+                                    block_delta = false;
+                                    transition_retry_at = None;
+                                    transition_retry_failures = 0;
+                                    state.set_library_transition_pending(false);
+                                    info!("library identity verified; resuming delta sync");
+                                    state.delta_notify.notify_one();
+                                } else {
+                                    warn!("library identity unavailable after verification; deferring");
+                                    schedule_retry_backoff(
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                }
                             }
                             IdentityCheck::Rebuild(identity) => {
                                 info!("library identity changed; scheduling staged rebuild");
@@ -1223,17 +1258,27 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     pending_identity = None;
                                     busy_retry_pending = false;
                                     force_rebuild_marker = false;
-                                    sync_client_identity_from_map(&client, &cfg);
-                                    state.set_library_transition_pending(false);
                                     clear_rebuild_markers(&cfg);
-                                    transition_retry_at = None;
-                                    transition_retry_failures = 0;
                                     last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
                                         .ok()
                                         .flatten()
                                         .unwrap_or_else(|| Utc::now().to_rfc3339());
-                                    if state.take_delta_pending() {
-                                        state.delta_notify.notify_one();
+                                    if sync_client_identity_from_map(&client, &cfg) {
+                                        state.set_library_transition_pending(false);
+                                        transition_retry_at = None;
+                                        transition_retry_failures = 0;
+                                        if state.take_delta_pending() {
+                                            state.delta_notify.notify_one();
+                                        }
+                                    } else {
+                                        warn!("published library identity unavailable after sync; deferring");
+                                        block_delta = true;
+                                        identity_unresolved = true;
+                                        transition_retry_failures = 1;
+                                        transition_retry_at = Some(
+                                            Instant::now() + retry_backoff_delay(1),
+                                        );
+                                        state.set_library_transition_pending(true);
                                     }
                                 }
                                 Err(JellyError::Cancelled) => {
@@ -3258,6 +3303,38 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(resolve_startup_server_id(&no_cfg, None), None);
+    }
+
+    #[test]
+    fn client_identity_refresh_requires_published_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            user_id: "u1".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&Config {
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        client.adopt_server_identity("old-srv");
+        assert!(!sync_client_identity_from_map(&client, &cfg));
+        assert_eq!(client.account_key(), "old-srv|u1");
+
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "new-srv".into(),
+                user_id: "u1".into(),
+                server_url: "https://jf.test".into(),
+            },
+        )
+        .unwrap();
+        assert!(sync_client_identity_from_map(&client, &cfg));
+        assert_eq!(client.account_key(), "new-srv|u1");
     }
 
     #[test]
