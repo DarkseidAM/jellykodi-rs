@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import quote
@@ -16,7 +17,9 @@ from urllib.parse import quote
 import xbmc
 import xbmcaddon
 import xbmcgui
-import xbmcvfs
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import addon_config
 
 ADDON = xbmcaddon.Addon()
 # Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
@@ -25,76 +28,35 @@ xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
 def profile() -> str:
-    return xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
+    return addon_config.profile_dir(ADDON)
 
 
 def sock_path() -> str:
-    return os.path.join(profile(), "jellykodi.sock")
+    return addon_config.sock_path(ADDON)
 
 
 def config_path() -> str:
-    return os.path.join(profile(), "config.json")
+    return addon_config.config_path(ADDON)
 
 
 def binary_path() -> str:
-    base = xbmcvfs.translatePath(ADDON.getAddonInfo("path"))
-    return os.path.join(base, "bin", "jellykodi-rs")
+    return addon_config.binary_path(ADDON)
 
 
 def daemon_log_path() -> str:
-    return os.path.join(profile(), "daemon.log")
+    return addon_config.daemon_log_path(ADDON)
 
 
-def ensure_config() -> str:
-    os.makedirs(profile(), exist_ok=True)
+def ensure_config() -> str | None:
     path = config_path()
-    if os.path.exists(path):
+    cfg = addon_config.load_config(path)
+    if addon_config.config_complete(cfg):
         return path
-
-    server = ADDON.getSetting("server_url") or "https://jellyfin.example.com"
-    user_id = ADDON.getSetting("user_id") or ""
-    username = ADDON.getSetting("username") or ""
-    app_password = ADDON.getSetting("app_password") or ""
-    token = ADDON.getSetting("access_token") or ""
-    device_id = ADDON.getSetting("device_id") or "jellykodi-coreelec"
-    cfg = {
-        "server_url": server.rstrip("/"),
-        "user_id": user_id,
-        "username": username,
-        "app_password": app_password,
-        "access_token": token,
-        "device_id": device_id,
-        "device_name": "CoreELEC",
-        "socket_path": sock_path(),
-        "kodi_db_dir": xbmcvfs.translatePath("special://database"),
-        "staging_dir": xbmcvfs.translatePath("special://temp"),
-        "map_db_path": os.path.join(profile(), "jellykodi_map.db"),
-        "playback_timeout_secs": 20,
-        "http_timeout_secs": 60,
-        "sync_page_size": 300,
-        "sync_concurrency": 4,
-        "sync_concurrency_playing": 1,
-        "cast_limit": 15,
-        "kodisync_poll_secs": 300,
-    }
-    tmp = os.path.join(profile(), f".config.json.tmp.{os.getpid()}")
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return path
+    candidate = addon_config.build_addon_config(ADDON)
+    if addon_config.config_complete(candidate):
+        addon_config.write_config(candidate, path, ADDON)
+        return path
+    return None
 
 
 def daemon_status() -> dict | None:
@@ -860,22 +822,24 @@ def run_service() -> None:
     _cleanup_stale_skin_flags()
     cfg = ensure_config()
     bin_path = binary_path()
-    stop_stale_daemon()
+    setup_notified = False
+    if cfg is not None:
+        stop_stale_daemon()
     proc = None
     log_writer = _RotatingDaemonLog(daemon_log_path())
     last_spawn_at = 0.0
     restart_backoff = 2.0
     next_spawn_at = 0.0
     restart_requested = False
-    adopted = daemon_healthy()
+    adopted = daemon_healthy() if cfg is not None else False
     if adopted:
         xbmc.log("[jellykodi] adopting already-running daemon", xbmc.LOGINFO)
-    elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+    elif cfg is not None and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
         proc = _spawn_daemon(bin_path, cfg, log_writer)
         _write_pid_file(proc.pid)
         last_spawn_at = time.monotonic()
         xbmc.log(f"[jellykodi] started daemon pid={proc.pid} bin={bin_path}", xbmc.LOGINFO)
-    else:
+    elif cfg is not None:
         xbmc.log(f"[jellykodi] missing binary at {bin_path}", xbmc.LOGERROR)
 
     player = UnifiedJellyPlayer()
@@ -892,6 +856,30 @@ def run_service() -> None:
     try:
         while not monitor.abortRequested():
             _tick += 1
+            if cfg is None:
+                cfg = ensure_config()
+                if cfg is None:
+                    if not setup_notified:
+                        setup_notified = True
+                        xbmc.log(
+                            "[jellykodi] setup required; waiting for a complete config",
+                            xbmc.LOGWARNING,
+                        )
+                        try:
+                            xbmcgui.Dialog().notification(
+                                "JellyKodi",
+                                "Setup required in Settings -> Jellyfin -> Setup wizard",
+                                xbmcgui.NOTIFICATION_INFO,
+                                5000,
+                            )
+                        except Exception:
+                            pass
+                    if monitor.waitForAbort(2.0):
+                        break
+                    continue
+                xbmc.log("[jellykodi] setup completed; starting daemon", xbmc.LOGINFO)
+                restart_requested = True
+                next_spawn_at = 0.0
             if not pid_registered and register_kodi_pid():
                 pid_registered = True
             # Capture library baseline before widget prime (which can block up to 90s)
@@ -977,7 +965,7 @@ def run_service() -> None:
                     last_spawn_at = time.monotonic()
                     pid_registered = False
                     force_widget_refresh = True
-            elif proc is None and not daemon_healthy():
+            elif proc is None and cfg is not None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back with backoff.
                 # Wait for the previous process to exit so a replacement never
                 # overlaps its staging build or live-DB swap.

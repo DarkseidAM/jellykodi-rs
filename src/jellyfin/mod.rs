@@ -517,14 +517,22 @@ impl JellyfinClient {
         }
     }
 
-    pub async fn ping(&self) -> Result<()> {
-        match self.get_json::<serde_json::Value>("/System/Info/Public").await {
-            Ok(_) => Ok(()),
+    pub async fn public_server_info(&self) -> Result<PublicServerInfo> {
+        let token = self.token();
+        match self
+            .get_json_once::<PublicServerInfo>("/System/Info/Public", &token)
+            .await
+        {
+            Ok(info) => Ok(info),
             Err(JellyError::Http(e)) if e.is_connect() || e.is_timeout() => {
                 Err(JellyError::Offline)
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn ping(&self) -> Result<()> {
+        self.public_server_info().await.map(|_| ())
     }
 
     /// Paginated library items (Movie/Series/Season/Episode/BoxSet).

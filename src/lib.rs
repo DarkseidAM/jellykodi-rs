@@ -4,6 +4,7 @@ pub mod error;
 pub mod ipc;
 pub mod jellyfin;
 pub mod playback;
+pub mod setup;
 pub mod state;
 pub mod sync;
 pub mod widgets;

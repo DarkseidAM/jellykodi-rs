@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub struct AuthenticationUser {
     #[serde(rename = "Id")]
     pub id: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -12,6 +14,18 @@ pub struct AuthenticationResult {
     pub access_token: String,
     #[serde(rename = "User")]
     pub user: AuthenticationUser,
+    #[serde(rename = "ServerId", default)]
+    pub server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PublicServerInfo {
+    #[serde(rename(deserialize = "Id", serialize = "id"), default)]
+    pub id: String,
+    #[serde(rename(deserialize = "ServerName", serialize = "server_name"), default)]
+    pub server_name: String,
+    #[serde(rename(deserialize = "Version", serialize = "version"), default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

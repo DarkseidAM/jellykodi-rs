@@ -22,6 +22,12 @@ struct Args {
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("setup") {
+        let code = jellykodi_rs::setup::run_cli(&raw_args[2..]).await;
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive(tracing::Level::INFO.into()))
         .init();

@@ -1,5 +1,6 @@
 pub mod schema;
 
+use crate::auth::normalize_user_id;
 use crate::config::Config;
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
@@ -9,9 +10,9 @@ use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
-    FkCache, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped, finalize_staging_db,
-    insert_live_items, open_staging_db, refresh_item_versions, replace_boxset_membership,
-    swap_into_place,
+    FkCache, LibraryIdentity, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped,
+    finalize_staging_db, insert_live_items, open_staging_db, refresh_item_versions,
+    replace_boxset_membership, rewrite_art_urls_in_place, swap_into_place,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +50,14 @@ fn delta_checkpoint_at(started: chrono::DateTime<Utc>, delay_secs: i64) -> Strin
 /// server response / wrong server), which would make items vanish until the next sync.
 fn should_abort_swap(previous_count: u64, current_count: u64) -> bool {
     previous_count > 0 && (current_count as f64) < previous_count as f64 * 0.5
+}
+
+fn should_abort_swap_for_rebuild(
+    previous_count: u64,
+    current_count: u64,
+    force_rebuild: bool,
+) -> bool {
+    !force_rebuild && should_abort_swap(previous_count, current_count)
 }
 
 /// Distinct item ids in the rebuilt map. Compared against the live map row count so both
@@ -205,6 +214,93 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     }
 
     let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
+    let mut skip_initial_delta = false;
+    let mut force_identity_rebuild = false;
+    let mut block_delta = false;
+    let mut pending_identity: Option<LibraryIdentity> = None;
+
+    let force_rebuild_marker =
+        MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+    if !map_empty {
+        match client.public_server_info().await {
+            Ok(info) if !info.id.is_empty() => {
+                let current = LibraryIdentity {
+                    server_id: info.id,
+                    user_id: cfg.user_id.clone(),
+                    server_url: cfg.server_url.clone(),
+                };
+                if force_rebuild_marker {
+                    info!("library rebuild marker present; scheduling staged rebuild");
+                    force_identity_rebuild = true;
+                    block_delta = true;
+                    skip_initial_delta = true;
+                    pending_identity = Some(current);
+                } else {
+                    match MapDb::library_identity(&cfg.map_db_path) {
+                        Ok(None) => {
+                            if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current)
+                            {
+                                warn!("failed to adopt library identity: {e}");
+                            }
+                        }
+                        Ok(Some(stored)) => {
+                            let same_user = normalize_user_id(&stored.user_id)
+                                == normalize_user_id(&current.user_id);
+                            if stored.server_id != current.server_id || !same_user {
+                                info!(
+                                    old_server_id = %stored.server_id,
+                                    new_server_id = %current.server_id,
+                                    "library identity changed; scheduling staged rebuild"
+                                );
+                                force_identity_rebuild = true;
+                                block_delta = true;
+                                skip_initial_delta = true;
+                                pending_identity = Some(current);
+                            } else if stored.server_url != current.server_url
+                                && !stored.server_url.is_empty()
+                            {
+                                match find_or_create_myvideos_path(&cfg.kodi_db_dir).and_then(
+                                    |p| {
+                                        rewrite_art_urls_in_place(
+                                            &p,
+                                            &stored.server_url,
+                                            &current.server_url,
+                                        )
+                                    },
+                                ) {
+                                    Ok(updated) => {
+                                        info!(
+                                            updated,
+                                            old = %stored.server_url,
+                                            new = %current.server_url,
+                                            "rewrote stored art URLs for new server address"
+                                        );
+                                        if let Err(e) = MapDb::set_library_identity(
+                                            &cfg.map_db_path,
+                                            &current,
+                                        ) {
+                                            warn!("failed to update library server_url: {e}");
+                                        } else {
+                                            state.bump_library_gen();
+                                        }
+                                    }
+                                    Err(e) => warn!("failed to rewrite art URLs: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => warn!("failed to read library identity: {e}"),
+                    }
+                }
+            }
+            Ok(_) => warn!("server info missing Id; skipping library identity check"),
+            Err(e) => warn!("library identity probe skipped: {e}"),
+        }
+    }
+
     if map_empty {
         info!("map db empty — starting initial full sync");
         if state.is_playing() {
@@ -226,6 +322,34 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 }
             }
         }
+    } else if force_identity_rebuild {
+        if state.is_playing() {
+            state.request_resync();
+        } else {
+            match full_sync_with_options(
+                &client,
+                &cfg,
+                &state,
+                true,
+                pending_identity.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    force_identity_rebuild = false;
+                    block_delta = false;
+                    pending_identity = None;
+                    let _ = MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
+                }
+                Err(JellyError::Cancelled) => {
+                    info!("identity rebuild cancelled");
+                }
+                Err(e) => {
+                    warn!("identity rebuild failed; keeping existing library: {e}");
+                    state.set_last_error(e.to_string()).await;
+                }
+            }
+        }
     }
     if state.is_shutting_down() {
         info!("sync worker shutting down");
@@ -241,7 +365,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 .flatten()
         })
         .unwrap_or_else(|| Utc::now().to_rfc3339());
-    if !map_empty && !state.has_pending_resync() {
+    if !map_empty && !skip_initial_delta && !state.has_pending_resync() {
         if let Err(e) = ensure_sibling_map_backfilled(&client, &cfg.map_db_path).await {
             warn!("startup sibling_map backfill failed: {e}");
         }
@@ -315,8 +439,17 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     && !state.is_playing()
                 {
                     state.take_pending_resync();
-                    match full_sync(&client, &cfg, &state).await {
+                    let force = force_identity_rebuild;
+                    let identity = pending_identity.clone();
+                    match full_sync_with_options(&client, &cfg, &state, force, identity).await {
                         Ok(()) => {
+                            if force {
+                                force_identity_rebuild = false;
+                                block_delta = false;
+                                pending_identity = None;
+                                let _ =
+                                    MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
+                            }
                             last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
                                 .ok()
                                 .flatten()
@@ -348,6 +481,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 if state.is_shutting_down() {
                     info!("sync worker shutting down");
                     break;
+                }
+                if block_delta {
+                    continue;
                 }
                 if state.syncing.load(Ordering::Relaxed) {
                     state.mark_delta_pending();
@@ -394,6 +530,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     info!("sync worker shutting down");
                     break;
                 }
+                if block_delta {
+                    continue;
+                }
                 if state.syncing.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -433,12 +572,22 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
 }
 
 pub async fn full_sync(client: &JellyfinClient, cfg: &Config, state: &Arc<AppState>) -> Result<()> {
+    full_sync_with_options(client, cfg, state, false, None).await
+}
+
+async fn full_sync_with_options(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+    force_rebuild: bool,
+    identity: Option<LibraryIdentity>,
+) -> Result<()> {
     if state.is_shutting_down() {
         return Err(JellyError::Cancelled);
     }
     state.clear_cancel();
     let _guard = state.begin_sync();
-    let result = full_sync_inner(client, cfg, state).await;
+    let result = full_sync_inner(client, cfg, state, force_rebuild, identity).await;
     state.clear_sync_progress();
     result
 }
@@ -447,6 +596,8 @@ async fn full_sync_inner(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
+    force_rebuild: bool,
+    identity: Option<LibraryIdentity>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
     // Probe reachability regardless of the cached websocket flag, which can be stale. A
@@ -460,6 +611,19 @@ async fn full_sync_inner(
             warn!("jellyfin preflight ping failed: {e}");
         }
     }
+    let library_identity = match identity {
+        Some(identity) => Some(identity),
+        None => client
+            .public_server_info()
+            .await
+            .ok()
+            .filter(|info| !info.id.is_empty())
+            .map(|info| LibraryIdentity {
+                server_id: info.id,
+                user_id: cfg.user_id.clone(),
+                server_url: cfg.server_url.clone(),
+            }),
+    };
     // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
     std::fs::create_dir_all(&cfg.staging_dir)?;
@@ -549,7 +713,7 @@ async fn full_sync_inner(
         }
     };
     let new_map_count = distinct_map_item_count(&map_rows);
-    if should_abort_swap(previous_count, new_map_count) {
+    if should_abort_swap_for_rebuild(previous_count, new_map_count, force_rebuild) {
         drop(conn);
         let _ = std::fs::remove_file(&staging);
         return Err(JellyError::Other(format!(
@@ -594,14 +758,25 @@ async fn full_sync_inner(
                 }
             };
             drop(_staging_cleanup);
-            let map_result = MapDb::rebuild_and_finalize(
-                &map_path,
-                total_seen,
-                &map_rows,
-                &sibling_rows,
-                sibling_sources_complete,
-                &boundary_for_map,
-            );
+            let map_result = match library_identity.as_ref() {
+                Some(identity) => MapDb::rebuild_and_finalize_with_identity(
+                    &map_path,
+                    total_seen,
+                    &map_rows,
+                    &sibling_rows,
+                    sibling_sources_complete,
+                    &boundary_for_map,
+                    identity,
+                ),
+                None => MapDb::rebuild_and_finalize(
+                    &map_path,
+                    total_seen,
+                    &map_rows,
+                    &sibling_rows,
+                    sibling_sources_complete,
+                    &boundary_for_map,
+                ),
+            };
             Ok((live, map_result))
         })
         .await
@@ -2344,6 +2519,11 @@ mod tests {
         assert!(should_abort_swap(1000, 499), "more than half gone");
         assert!(!should_abort_swap(1000, 500), "exactly half is allowed");
         assert!(!should_abort_swap(1000, 1500), "growth is fine");
+        assert!(
+            !should_abort_swap_for_rebuild(1000, 10, true),
+            "identity rebuild must not be blocked by shrink protection"
+        );
+        assert!(should_abort_swap_for_rebuild(1000, 10, false));
     }
 
     #[tokio::test]

@@ -14,8 +14,9 @@ class KodiHome:
 
     def install_addon(self, repo_root: pathlib.Path, binary: pathlib.Path) -> None:
         src = repo_root / "plugin.video.jellykodi"
-        for name in ("default.py", "service.py", "context.py", "version_match.py", "addon.xml"):
-            shutil.copy2(src / name, self.addon_dir / name)
+        for path in src.glob("*.py"):
+            shutil.copy2(path, self.addon_dir / path.name)
+        shutil.copy2(src / "addon.xml", self.addon_dir / "addon.xml")
         shutil.copytree(src / "resources", self.addon_dir / "resources", dirs_exist_ok=True)
         bin_dir = self.addon_dir / "bin"
         bin_dir.mkdir(exist_ok=True)

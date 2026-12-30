@@ -41,6 +41,8 @@ struct TokenCache {
     #[serde(default)]
     server_url: String,
     #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
     user_id: String,
     #[serde(default)]
     device_id: String,
@@ -81,6 +83,7 @@ pub struct TokenStore {
     username: Option<String>,
     app_password: Option<String>,
     server_url: String,
+    server_id: Option<String>,
     user_id: String,
     device_id: String,
     initial_backoff: Duration,
@@ -98,6 +101,7 @@ impl TokenStore {
             cfg.token_cache_path.as_deref(),
             cfg.config_mtime,
             &cfg.server_url,
+            cfg.server_id.as_deref(),
             &cfg.user_id,
             &cfg.device_id,
             &cfg.access_token,
@@ -108,6 +112,7 @@ impl TokenStore {
             username,
             app_password,
             server_url: cfg.server_url.clone(),
+            server_id: cfg.server_id.clone(),
             user_id: cfg.user_id.clone(),
             device_id: cfg.device_id.clone(),
             initial_backoff: Duration::from_millis(cfg.reauth_initial_backoff_ms),
@@ -201,6 +206,7 @@ impl TokenStore {
                         path,
                         &new_token,
                         &self.server_url,
+                        self.server_id.as_deref(),
                         &self.user_id,
                         &self.device_id,
                     )
@@ -249,38 +255,7 @@ impl TokenStore {
         app_password: &str,
     ) -> Result<String> {
         validate_credential_transport(base)?;
-        let url = format!("{}/Users/AuthenticateByName", base.trim_end_matches('/'));
-        let auth_hdr = HeaderValue::from_str(&device.authorization_header_without_token())
-            .map_err(|e| JellyError::Other(format!("auth header: {e}")))?;
-        let resp = http
-            .post(&url)
-            .header(AUTHORIZATION, auth_hdr)
-            .json(&serde_json::json!({
-                "Username": username,
-                "Pw": app_password,
-            }))
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let short = sanitize_error(&body);
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                return Err(JellyError::Unauthorized {
-                    status: status.as_u16(),
-                    body: short,
-                });
-            }
-            return Err(JellyError::Api(format!("{status} {url}: {short}")));
-        }
-
-        let bytes = resp.bytes().await?;
-        let parsed: AuthenticationResult = serde_json::from_slice(&bytes)?;
-        if parsed.access_token.is_empty() {
-            return Err(JellyError::Api("AuthenticateByName returned empty AccessToken".into()));
-        }
+        let parsed = authenticate_by_name(http, base, device, username, app_password).await?;
         if normalize_user_id(&parsed.user.id) != normalize_user_id(&self.user_id) {
             return Err(JellyError::Config(format!(
                 "authenticated user_id {} does not match configured user_id {}",
@@ -291,7 +266,49 @@ impl TokenStore {
     }
 }
 
-fn normalize_user_id(id: &str) -> String {
+pub(crate) async fn authenticate_by_name(
+    http: &Client,
+    base: &str,
+    device: &DeviceInfo,
+    username: &str,
+    app_password: &str,
+) -> Result<AuthenticationResult> {
+    let url = format!("{}/Users/AuthenticateByName", base.trim_end_matches('/'));
+    let auth_hdr = HeaderValue::from_str(&device.authorization_header_without_token())
+        .map_err(|e| JellyError::Other(format!("auth header: {e}")))?;
+    let resp = http
+        .post(&url)
+        .header(AUTHORIZATION, auth_hdr)
+        .json(&serde_json::json!({
+            "Username": username,
+            "Pw": app_password,
+        }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let short = sanitize_error(&body);
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(JellyError::Unauthorized {
+                status: status.as_u16(),
+                body: short,
+            });
+        }
+        return Err(JellyError::Api(format!("{status} {url}: {short}")));
+    }
+
+    let bytes = resp.bytes().await?;
+    let parsed: AuthenticationResult = serde_json::from_slice(&bytes)?;
+    if parsed.access_token.is_empty() {
+        return Err(JellyError::Api("AuthenticateByName returned empty AccessToken".into()));
+    }
+    Ok(parsed)
+}
+
+pub(crate) fn normalize_user_id(id: &str) -> String {
     id.chars()
         .filter(|c| *c != '-' && *c != '{' && *c != '}')
         .flat_map(|c| c.to_lowercase())
@@ -336,6 +353,7 @@ fn load_initial_token(
     cache_path: Option<&Path>,
     config_mtime: Option<SystemTime>,
     server_url: &str,
+    server_id: Option<&str>,
     user_id: &str,
     device_id: &str,
     fallback: &str,
@@ -347,11 +365,25 @@ fn load_initial_token(
         && let Ok(raw) = std::fs::read_to_string(path)
         && let Ok(parsed) = serde_json::from_str::<TokenCache>(&raw)
         && !parsed.token.is_empty()
-        && parsed.server_url == server_url
-        && normalize_user_id(&parsed.user_id) == normalize_user_id(user_id)
-        && parsed.device_id == device_id
     {
-        return parsed.token;
+        let configured_server_id = server_id.filter(|s| !s.is_empty());
+        let cached_server_id = parsed.server_id.as_deref().filter(|s| !s.is_empty());
+        let server_id_mismatch = matches!(
+            (configured_server_id, cached_server_id),
+            (Some(a), Some(b)) if a != b
+        );
+        let server_id_match = matches!(
+            (configured_server_id, cached_server_id),
+            (Some(a), Some(b)) if a == b
+        );
+        let identity_ok =
+            !server_id_mismatch && (server_id_match || parsed.server_url == server_url);
+        if identity_ok
+            && normalize_user_id(&parsed.user_id) == normalize_user_id(user_id)
+            && parsed.device_id == device_id
+        {
+            return parsed.token;
+        }
     }
     fallback.to_string()
 }
@@ -360,6 +392,7 @@ fn write_token_cache(
     path: &Path,
     token: &str,
     server_url: &str,
+    server_id: Option<&str>,
     user_id: &str,
     device_id: &str,
 ) -> Result<()> {
@@ -376,6 +409,7 @@ fn write_token_cache(
     let payload = serde_json::to_vec(&TokenCache {
         token: token.to_string(),
         server_url: server_url.to_string(),
+        server_id: server_id.map(str::to_string),
         user_id: normalize_user_id(user_id),
         device_id: device_id.to_string(),
     })?;
@@ -420,8 +454,16 @@ mod tests {
     fn cache_write_is_atomic_and_mode_0600() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token_cache.json");
-        write_token_cache(&path, "secret-tok", "https://jf.test", "u1", "d1").unwrap();
-        let loaded = load_initial_token(Some(&path), None, "https://jf.test", "u1", "d1", "fallback");
+        write_token_cache(&path, "secret-tok", "https://jf.test", None, "u1", "d1").unwrap();
+        let loaded = load_initial_token(
+            Some(&path),
+            None,
+            "https://jf.test",
+            None,
+            "u1",
+            "d1",
+            "fallback",
+        );
         assert_eq!(loaded, "secret-tok");
 
         #[cfg(unix)]
@@ -436,17 +478,33 @@ mod tests {
     fn cache_newer_than_config_wins_and_older_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token_cache.json");
-        write_token_cache(&path, "cached-tok", "https://jf.test", "u1", "d1").unwrap();
+        write_token_cache(&path, "cached-tok", "https://jf.test", None, "u1", "d1").unwrap();
 
         let past = UNIX_EPOCH + Duration::from_secs(1_000_000);
         assert_eq!(
-            load_initial_token(Some(&path), Some(past), "https://jf.test", "u1", "d1", "cfg-tok"),
+            load_initial_token(
+                Some(&path),
+                Some(past),
+                "https://jf.test",
+                None,
+                "u1",
+                "d1",
+                "cfg-tok"
+            ),
             "cached-tok"
         );
 
         let future = SystemTime::now() + Duration::from_secs(3600);
         assert_eq!(
-            load_initial_token(Some(&path), Some(future), "https://jf.test", "u1", "d1", "cfg-tok"),
+            load_initial_token(
+                Some(&path),
+                Some(future),
+                "https://jf.test",
+                None,
+                "u1",
+                "d1",
+                "cfg-tok"
+            ),
             "cfg-tok"
         );
     }
@@ -455,18 +513,81 @@ mod tests {
     fn cache_ignores_token_from_mismatched_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token_cache.json");
-        write_token_cache(&path, "account-a-tok", "https://jf.test", "user-a", "dev-1").unwrap();
+        write_token_cache(&path, "account-a-tok", "https://jf.test", None, "user-a", "dev-1").unwrap();
 
         assert_eq!(
-            load_initial_token(Some(&path), None, "https://jf.test", "user-b", "dev-1", "cfg-tok"),
+            load_initial_token(
+                Some(&path),
+                None,
+                "https://jf.test",
+                None,
+                "user-b",
+                "dev-1",
+                "cfg-tok"
+            ),
             "cfg-tok"
         );
         assert_eq!(
-            load_initial_token(Some(&path), None, "https://other.test", "user-a", "dev-1", "cfg-tok"),
+            load_initial_token(
+                Some(&path),
+                None,
+                "https://other.test",
+                None,
+                "user-a",
+                "dev-1",
+                "cfg-tok"
+            ),
             "cfg-tok"
         );
         assert_eq!(
-            load_initial_token(Some(&path), None, "https://jf.test", "user-a", "dev-2", "cfg-tok"),
+            load_initial_token(
+                Some(&path),
+                None,
+                "https://jf.test",
+                None,
+                "user-a",
+                "dev-2",
+                "cfg-tok"
+            ),
+            "cfg-tok"
+        );
+    }
+
+    #[test]
+    fn cache_accepts_matching_server_id_after_url_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token_cache.json");
+        write_token_cache(
+            &path,
+            "same-server-tok",
+            "http://192.168.1.10:8096",
+            Some("srv-1"),
+            "u1",
+            "d1",
+        )
+        .unwrap();
+        assert_eq!(
+            load_initial_token(
+                Some(&path),
+                None,
+                "http://192.168.1.20:8096",
+                Some("srv-1"),
+                "u1",
+                "d1",
+                "cfg-tok"
+            ),
+            "same-server-tok"
+        );
+        assert_eq!(
+            load_initial_token(
+                Some(&path),
+                None,
+                "http://192.168.1.20:8096",
+                Some("srv-2"),
+                "u1",
+                "d1",
+                "cfg-tok"
+            ),
             "cfg-tok"
         );
     }

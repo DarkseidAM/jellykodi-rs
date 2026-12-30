@@ -77,3 +77,7 @@ msgstr "Ask to select version"
 msgctxt "#32040"
 msgid "JellyKodi actions"
 msgstr "JellyKodi actions"
+
+msgctxt "#32041"
+msgid "Setup wizard (discover server / sign in)"
+msgstr "Setup wizard (discover server / sign in)"

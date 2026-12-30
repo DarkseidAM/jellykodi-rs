@@ -34,13 +34,18 @@ Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemo
 1. Download [`repository.jellykodi-1.0.0.zip`](https://github.com/DarkseidAM/jellykodi-rs/releases/latest) from the latest GitHub Release (or from the [GitHub Pages feed](https://darkseidam.github.io/jellykodi-rs/)).
 2. In Kodi: **Add-ons → Install from zip file** → install `repository.jellykodi-1.0.0.zip` once.
 3. **Add-ons → Install from repository → JellyKodi Repository → Video add-ons → jellykodi**.
-4. Open **jellykodi** settings:
-   - **Jellyfin**: set **Server URL** (e.g. `https://jellyfin.example`, no `/emby` prefix), **User ID**, **Access token** (can be copied from JellyCon `auth.json` if migrating), and optional **Device ID** (defaults to `jellykodi-coreelec`).
-   - Select **Save and restart service** to write `config.json` and restart `jellykodi-rs` immediately (no full Kodi reboot required; `service.py` also manages the daemon on boot).
+4. Open **jellykodi** settings and run **Setup wizard (discover server / sign in)**:
+   - Pick a server found by UDP discovery on the LAN or enter the server URL manually.
+   - Sign in with **Quick Connect** (enter the code shown in Kodi on the server dashboard), or with username/password.
+   - Plain `http://` on a private LAN is allowed only after a warning; the password is used once and not saved, so the daemon will not auto-reauthenticate over that server. HTTPS (and loopback HTTP) keeps credentials for reactive re-auth.
+   - The wizard writes `config.json` and restarts `jellykodi-rs` immediately.
+   - Manual fields remain available: **Server URL** (e.g. `https://jellyfin.example`, no `/emby` prefix), **User ID**, **Access token** (can be copied from JellyCon `auth.json` if migrating), optional **Device ID**, then **Save and restart service**.
 5. Optional **Playback** toggles in settings: **Skip intros**, **Play next episode**, **Ask before resuming**, and **Ask to select version**.
 
 > [!IMPORTANT]
-> On a fresh install, **Server URL** defaults to the placeholder `https://jellyfin.example.com`. You **must** configure your actual Jellyfin **Server URL**, **User ID**, and **Access token** and select **Save and restart service** before sync or playback will work—leaving it unconfigured will fail with connection errors against the placeholder host.
+> On a fresh install, **Server URL** defaults to the placeholder `https://jellyfin.example.com`. The service waits for a complete config instead of crash-looping; use the setup wizard (or fill the manual fields and select **Save and restart service**) before sync or playback will work.
+
+Changing the server address in the setup wizard keeps the existing library database. If the server ID and user match, stored art URLs are rewritten to the new address and normal delta sync continues. If a different server or user is selected, the wizard asks for confirmation first and the current library stays in place until a staged full resync succeeds; the existing `.jellykodi.bak` backup is kept.
 
 Kodi automatically pulls newer `plugin.video.jellykodi` releases from `https://darkseidam.github.io/jellykodi-rs/` on update checks.
 
@@ -82,6 +87,7 @@ plugin://plugin.video.jellykodi/?mode=widget&type=recently_added_episodes
 
 | Plugin URL | Action |
 | --- | --- |
+| `plugin://plugin.video.jellykodi/?mode=setup_wizard` | Discover server / Quick Connect / username-password setup |
 | `plugin://plugin.video.jellykodi/?mode=resync` | Queue a full `MyVideos` library resync |
 | `plugin://plugin.video.jellykodi/?mode=refresh_widgets` | Rebuild cached widgets immediately |
 | `plugin://plugin.video.jellykodi/?mode=search` | Search Jellyfin items (`&q=` optional) |

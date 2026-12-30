@@ -31,12 +31,17 @@ _MEDIA_BROWSER_RE = re.compile(r"^MediaBrowser\b")
 # Match the complete `Token` parameter, not the `Token` suffix in
 # `X-Emby-Token` (a parameter boundary is required before the name).
 _TOKEN_RE = re.compile(r'(?<![-\w])Token="([^"]+)"')
+_LEGACY_TOKEN_RE = re.compile(r'(?<![-\w])(?:X-Emby-Token|api_key|ApiKey)\s*=', re.IGNORECASE)
 
 
 def _valid_auth(header: str) -> bool:
     if not _MEDIA_BROWSER_RE.match(header):
         return False
     return any(token.strip() for token in _TOKEN_RE.findall(header))
+
+
+def _public_auth_ok(header: str) -> bool:
+    return bool(_MEDIA_BROWSER_RE.match(header)) and not _LEGACY_TOKEN_RE.search(header)
 
 
 def _make_png_1x1() -> bytes:
@@ -96,6 +101,10 @@ class FakeJellyfin:
         self.auth_user_id: str = "u1"
         self.valid_tokens: set[str] = set()
         self._token_counter: int = 0
+        self.server_id: str = "jf-server"
+        self.quick_connect: dict[str, dict] = {}
+        self._quick_connect_counter: int = 0
+        self.quick_connect_auto_authorize: bool = False
 
     def mint_token(self) -> str:
         self._token_counter += 1
@@ -173,6 +182,10 @@ class FakeJellyfin:
         self.auth_user_id = "u1"
         self.valid_tokens.clear()
         self._token_counter = 0
+        self.server_id = "jf-server"
+        self.quick_connect.clear()
+        self._quick_connect_counter = 0
+        self.quick_connect_auto_authorize = False
 
     def next_play_session_id(self, item_id: str) -> str:
         self._ps_counter += 1
@@ -314,16 +327,21 @@ def _middleware(fake: FakeJellyfin):
                     "authorization": auth,
                 }
             )
+            public_paths = {
+                "/System/Info/Public",
+                "/Users/Public",
+                "/Users/AuthenticateByName",
+                "/QuickConnect/Initiate",
+                "/QuickConnect/Connect",
+                "/Users/AuthenticateWithQuickConnect",
+            }
             if auth is not None:
-                if request.path == "/Users/AuthenticateByName":
-                    if not _MEDIA_BROWSER_RE.match(auth):
+                if request.path in public_paths:
+                    if not _public_auth_ok(auth):
                         return web.json_response({"Error": "invalid Authorization header"}, status=401)
                 elif not _valid_auth(auth):
                     return web.json_response({"Error": "invalid Authorization header"}, status=401)
-            if fake.auth_enforced and request.path not in (
-                "/System/Info/Public",
-                "/Users/AuthenticateByName",
-            ):
+            if fake.auth_enforced and request.path not in public_paths:
                 token = _extract_token(request)
                 if not token or token not in fake.valid_tokens:
                     return web.json_response({"twoFactorRequired": True}, status=403)
@@ -368,10 +386,11 @@ async def _json_body(request: web.Request):
 
 
 async def system_info(request: web.Request) -> web.Response:
+    fake = _fake(request)
     # The full JF 12 /System/Info/Public field set (all values synthetic).
     return web.json_response({
         "Version": "12.4.0",
-        "Id": "jf-server",
+        "Id": fake.server_id,
         "ServerName": "jf-fake-server",
         "LocalAddress": "http://jf-fake.invalid",
         "ProductName": "Jellyfin Fake Server",
@@ -683,7 +702,80 @@ async def authenticate_by_name(request: web.Request) -> web.Response:
         {
             "User": {"Id": fake.auth_user_id, "Name": fake.auth_username},
             "AccessToken": token,
-            "ServerId": "jf-server",
+            "ServerId": fake.server_id,
+            "SessionInfo": {},
+        }
+    )
+
+
+async def public_users(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    return web.json_response(
+        [
+            {
+                "Id": fake.auth_user_id,
+                "Name": fake.auth_username or "e2e-user",
+                "HasPassword": bool(fake.auth_app_password),
+            }
+        ]
+    )
+
+
+def _quick_connect_payload(state: dict) -> dict:
+    return {
+        "Code": state["Code"],
+        "Secret": state["Secret"],
+        "Authenticated": bool(state["Authenticated"]),
+        "DeviceId": state.get("DeviceId", ""),
+        "DeviceName": state.get("DeviceName", ""),
+        "AppName": "jellykodi-rs",
+        "AppVersion": "e2e",
+    }
+
+
+async def quick_connect_initiate(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    fake._quick_connect_counter += 1
+    code = f"{fake._quick_connect_counter:06d}"
+    secret = f"e2e-qc-secret-{fake._quick_connect_counter}"
+    state = {
+        "Code": code,
+        "Secret": secret,
+        "Authenticated": False,
+        "Polls": 0,
+        "DeviceId": _extract_device_id(request),
+        "DeviceName": "",
+    }
+    fake.quick_connect[secret] = state
+    return web.json_response(_quick_connect_payload(state))
+
+
+async def quick_connect_connect(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    secret = request.query.get("secret", "")
+    state = fake.quick_connect.get(secret)
+    if state is None:
+        return web.json_response({"Error": "unknown Quick Connect secret"}, status=404)
+    state["Polls"] += 1
+    if fake.quick_connect_auto_authorize:
+        state["Authenticated"] = True
+    return web.json_response(_quick_connect_payload(state))
+
+
+async def authenticate_with_quick_connect(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    body = (await _json_body(request)) or {}
+    secret = body.get("Secret") or body.get("secret") or ""
+    state = fake.quick_connect.get(secret)
+    if state is None or not state.get("Authenticated"):
+        return web.json_response({"Error": "Quick Connect is not authorized"}, status=401)
+    token = fake.mint_token()
+    user_name = fake.auth_username or "e2e-user"
+    return web.json_response(
+        {
+            "User": {"Id": fake.auth_user_id, "Name": user_name},
+            "AccessToken": token,
+            "ServerId": fake.server_id,
             "SessionInfo": {},
         }
     )
@@ -725,7 +817,11 @@ def _routes() -> list:
     return [
         web.get("/System/Info/Public", system_info),
         web.get("/System/Info", system_info),
+        web.get("/Users/Public", public_users),
         web.post("/Users/AuthenticateByName", authenticate_by_name),
+        web.post("/QuickConnect/Initiate", quick_connect_initiate),
+        web.get("/QuickConnect/Connect", quick_connect_connect),
+        web.post("/Users/AuthenticateWithQuickConnect", authenticate_with_quick_connect),
         web.get("/Users/{uid}/Items", user_items),
         # Latest must be registered before the {id} route.
         web.get("/Users/{uid}/Items/Latest", user_items_latest),

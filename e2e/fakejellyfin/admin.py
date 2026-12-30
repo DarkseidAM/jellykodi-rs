@@ -26,6 +26,7 @@ def setup_admin(app: web.Application, fake) -> None:
     app.router.add_post("/__admin/fault", _fault)
     app.router.add_post("/__admin/faults/clear", _faults_clear)
     app.router.add_post("/__admin/auth", _auth)
+    app.router.add_post("/__admin/quickconnect", _quickconnect)
     app.router.add_get("/__admin/requests", _requests)
     app.router.add_get("/__admin/state", _state)
 
@@ -111,11 +112,49 @@ async def _auth(request: web.Request) -> web.Response:
             fake.auth_app_password = str(body["app_password"])
         if "user_id" in body:
             fake.auth_user_id = str(body["user_id"])
+        if "server_id" in body:
+            fake.server_id = str(body["server_id"])
         if "valid_tokens" in body:
             fake.valid_tokens = {str(t) for t in body["valid_tokens"]}
         if body.get("revoke"):
             fake.valid_tokens.clear()
     return web.json_response({"ok": True, "auth": fake.auth_state()})
+
+
+async def _quickconnect(request: web.Request) -> web.Response:
+    fake = _fake(request)
+    try:
+        body = await _json_body(request)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    if body.get("clear"):
+        fake.quick_connect.clear()
+        fake.quick_connect_auto_authorize = False
+    if "auto_authorize" in body:
+        fake.quick_connect_auto_authorize = bool(body["auto_authorize"])
+    if body.get("authenticated"):
+        secret = body.get("secret")
+        if secret:
+            state = fake.quick_connect.get(str(secret))
+            if state is not None:
+                state["Authenticated"] = True
+        else:
+            for state in fake.quick_connect.values():
+                state["Authenticated"] = True
+    return web.json_response(
+        {
+            "ok": True,
+            "auto_authorize": fake.quick_connect_auto_authorize,
+            "sessions": [
+                {
+                    "code": state["Code"],
+                    "authenticated": bool(state["Authenticated"]),
+                    "polls": state.get("Polls", 0),
+                }
+                for state in fake.quick_connect.values()
+            ],
+        }
+    )
 
 
 async def _requests(request: web.Request) -> web.Response:

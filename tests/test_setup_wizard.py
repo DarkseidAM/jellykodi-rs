@@ -1,0 +1,226 @@
+"""Unit tests for setup wizard config persistence and identity decisions."""
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+ADDON_DIR = Path(__file__).resolve().parents[1] / "plugin.video.jellykodi"
+
+
+class SetupWizardTest(unittest.TestCase):
+    def setUp(self):
+        kodi = {
+            name: Mock(name=name)
+            for name in ("xbmc", "xbmcaddon", "xbmcgui", "xbmcplugin", "xbmcvfs")
+        }
+        kodi["xbmcvfs"].translatePath.side_effect = lambda path: path
+        self.xbmc = kodi["xbmc"]
+        self.gui = kodi["xbmcgui"]
+        self.enterContext(patch.dict(sys.modules, kodi))
+        self.enterContext(patch.object(sys, "path", sys.path.copy()))
+        self.tempdir = self.enterContext(tempfile.TemporaryDirectory())
+        self.profile = os.path.join(self.tempdir, "profile")
+        os.makedirs(self.profile)
+        self.addon = Mock(name="addon")
+        self.settings = {
+            "server_url": "https://jellyfin.example.com",
+            "user_id": "",
+            "username": "",
+            "app_password": "",
+            "access_token": "",
+            "device_id": "jellykodi-coreelec",
+        }
+        self.addon.getAddonInfo.side_effect = lambda info: (
+            self.profile if info == "profile" else "/addon"
+        )
+        self.addon.getSetting.side_effect = lambda key: self.settings.get(key, "")
+        self.addon.setSetting.side_effect = lambda key, value: self.settings.__setitem__(
+            key, str(value)
+        )
+        self.config_store = self.load_addon("addon_config")
+        self.wizard = self.load_addon("setup_wizard")
+        self.config_path = os.path.join(self.profile, "config.json")
+
+    def load_addon(self, name):
+        spec = importlib.util.spec_from_file_location(
+            f"test_setup_{name}", ADDON_DIR / f"{name}.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_config_complete_requires_real_url_user_and_auth(self):
+        complete = self.config_store.config_complete
+        self.assertFalse(complete({}))
+        self.assertFalse(
+            complete(
+                {
+                    "server_url": "https://jellyfin.example.com",
+                    "user_id": "u1",
+                    "access_token": "tok",
+                }
+            )
+        )
+        self.assertFalse(
+            complete(
+                {
+                    "server_url": "https://jf.test",
+                    "user_id": "",
+                    "access_token": "tok",
+                }
+            )
+        )
+        self.assertTrue(
+            complete(
+                {
+                    "server_url": "https://jf.test",
+                    "user_id": "u1",
+                    "access_token": "tok",
+                }
+            )
+        )
+        self.assertTrue(
+            complete(
+                {
+                    "server_url": "http://192.168.1.2:8096",
+                    "user_id": "u1",
+                    "username": "alice",
+                    "app_password": "pw",
+                }
+            )
+        )
+
+    def test_build_addon_config_preserves_tuning_and_drops_server_id_on_url_change(self):
+        self.config_store.write_config(
+            {
+                "server_url": "https://old.test",
+                "server_id": "srv-old",
+                "custom_knob": 7,
+                "playback_timeout_secs": 99,
+            },
+            self.config_path,
+            self.addon,
+        )
+        self.settings["server_url"] = "https://new.test"
+        cfg = self.config_store.build_addon_config(self.addon)
+        self.assertEqual(cfg["server_url"], "https://new.test")
+        self.assertNotIn("server_id", cfg)
+        self.assertEqual(cfg["custom_knob"], 7)
+        self.assertEqual(cfg["playback_timeout_secs"], 99)
+        self.assertIn("map_db_path", cfg)
+
+    def test_build_addon_config_preserves_server_id_when_url_unchanged(self):
+        self.config_store.write_config(
+            {"server_url": "https://same.test", "server_id": "srv-1"},
+            self.config_path,
+            self.addon,
+        )
+        self.settings["server_url"] = "https://same.test/"
+        cfg = self.config_store.build_addon_config(self.addon)
+        self.assertEqual(cfg["server_id"], "srv-1")
+
+    def test_save_setup_result_private_http_clears_password(self):
+        cache_path = os.path.join(self.profile, "token_cache.json")
+        Path(cache_path).write_text('{"token":"stale"}', encoding="utf-8")
+        cfg = self.config_store.save_setup_result(
+            "http://192.168.1.2:8096/",
+            "srv-1",
+            {"access_token": "tok-1", "user_id": "u1"},
+            keep_account=False,
+            store_password=False,
+            username="alice",
+            password="secret",
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["server_url"], "http://192.168.1.2:8096")
+        self.assertEqual(stored["server_id"], "srv-1")
+        self.assertEqual(stored["access_token"], "tok-1")
+        self.assertEqual(stored["user_id"], "u1")
+        self.assertEqual(stored["username"], "")
+        self.assertEqual(stored["app_password"], "")
+        self.assertEqual(stored, cfg)
+        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(cache_path))
+        self.assertTrue(os.path.exists(os.path.join(self.profile, ".restart_daemon")))
+        self.assertEqual(self.settings["server_url"], "http://192.168.1.2:8096")
+        self.assertEqual(self.settings["app_password"], "")
+
+    def test_keep_account_address_update_preserves_token_and_clears_http_password(self):
+        self.config_store.write_config(
+            {
+                "server_url": "http://192.168.1.2:8096",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "username": "alice",
+                "app_password": "secret",
+                "access_token": "old-tok",
+                "custom_knob": 7,
+            },
+            self.config_path,
+            self.addon,
+        )
+        self.config_store.save_setup_result(
+            "http://192.168.1.3:8096",
+            "srv-1",
+            {},
+            keep_account=True,
+            store_password=False,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["server_url"], "http://192.168.1.3:8096")
+        self.assertEqual(stored["server_id"], "srv-1")
+        self.assertEqual(stored["user_id"], "u1")
+        self.assertEqual(stored["access_token"], "old-tok")
+        self.assertEqual(stored["username"], "")
+        self.assertEqual(stored["app_password"], "")
+        self.assertEqual(stored["custom_knob"], 7)
+
+    def test_identity_confirmation_for_unknown_mismatched_or_empty_library(self):
+        confirm = self.wizard._needs_rebuild_confirmation
+        self.assertFalse(confirm("srv-1", "u1", {}))
+        self.assertFalse(
+            confirm(
+                "srv-1",
+                "u1",
+                {"present": True, "count": 0, "server_id": "other", "user_id": "u2"},
+            )
+        )
+        self.assertFalse(
+            confirm(
+                "srv-1",
+                "u1",
+                {"present": True, "count": 5, "server_id": "srv-1", "user_id": "u1"},
+            )
+        )
+        self.assertTrue(
+            confirm(
+                "srv-1",
+                "u1",
+                {"present": True, "count": 5, "server_id": "srv-2", "user_id": "u1"},
+            )
+        )
+        self.assertTrue(
+            confirm(
+                "srv-1",
+                "u1",
+                {"present": True, "count": 5, "server_id": "srv-1", "user_id": "u2"},
+            )
+        )
+        self.assertTrue(
+            confirm(
+                "srv-1",
+                "u1",
+                {"present": True, "count": 5, "server_id": None, "user_id": None},
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,6 +9,8 @@ const MAX_KODISYNC_PUBLISH_DELAY_SECS: i64 = 3_600;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub user_id: String,
     #[serde(default)]
     pub access_token: String,
@@ -96,6 +98,7 @@ impl Default for Config {
         let addon_data = PathBuf::from("/storage/.kodi/userdata/addon_data/plugin.video.jellykodi");
         Self {
             server_url: "https://jellyfin.example.com".into(),
+            server_id: None,
             user_id: String::new(),
             access_token: String::new(),
             username: None,

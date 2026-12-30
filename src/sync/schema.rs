@@ -3294,6 +3294,58 @@ fn escape_like(term: &str) -> String {
         .replace('_', "\\_")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryIdentity {
+    pub server_id: String,
+    pub user_id: String,
+    pub server_url: String,
+}
+
+pub fn rewrite_art_urls_in_place(
+    kodi_db_path: &Path,
+    old_base: &str,
+    new_base: &str,
+) -> Result<usize> {
+    let old_base = old_base.trim_end_matches('/');
+    let new_base = new_base.trim_end_matches('/');
+    if old_base.is_empty() || new_base.is_empty() || old_base == new_base {
+        return Ok(0);
+    }
+    if !kodi_db_path.exists() {
+        return Ok(0);
+    }
+    let mut conn = Connection::open(kodi_db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    let tx = conn.transaction()?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT rowid, url FROM art")?;
+        let mapped = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in mapped {
+            let (rowid, url) = row?;
+            let matches_origin = url == old_base
+                || url
+                    .strip_prefix(old_base)
+                    .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
+            if matches_origin {
+                out.push((rowid, url));
+            }
+        }
+        out
+    };
+    let mut updated = 0usize;
+    {
+        let mut stmt = tx.prepare("UPDATE art SET url=?1 WHERE rowid=?2")?;
+        for (rowid, url) in rows {
+            let replacement = format!("{new_base}{}", &url[old_base.len()..]);
+            stmt.execute(params![replacement, rowid])?;
+            updated += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 pub struct MapDb;
 
 impl MapDb {
@@ -3355,6 +3407,46 @@ impl MapDb {
         sibling_map_complete: bool,
         delta_boundary: &str,
     ) -> Result<()> {
+        Self::rebuild_and_finalize_inner(
+            path,
+            count,
+            rows,
+            siblings,
+            sibling_map_complete,
+            delta_boundary,
+            None,
+        )
+    }
+
+    pub fn rebuild_and_finalize_with_identity(
+        path: &Path,
+        count: u64,
+        rows: &[MapEntry],
+        siblings: &[(String, String)],
+        sibling_map_complete: bool,
+        delta_boundary: &str,
+        identity: &LibraryIdentity,
+    ) -> Result<()> {
+        Self::rebuild_and_finalize_inner(
+            path,
+            count,
+            rows,
+            siblings,
+            sibling_map_complete,
+            delta_boundary,
+            Some(identity),
+        )
+    }
+
+    fn rebuild_and_finalize_inner(
+        path: &Path,
+        count: u64,
+        rows: &[MapEntry],
+        siblings: &[(String, String)],
+        sibling_map_complete: bool,
+        delta_boundary: &str,
+        identity: Option<&LibraryIdentity>,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -3409,6 +3501,61 @@ impl MapDb {
             tx.execute(
                 "INSERT OR REPLACE INTO meta (k,v) VALUES ('sibling_map_v','1')",
                 [],
+            )?;
+        }
+        if let Some(identity) = identity {
+            for (key, value) in [
+                ("server_id", &identity.server_id),
+                ("user_id", &identity.user_id),
+                ("server_url", &identity.server_url),
+            ] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+                    params![key, value],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn library_identity(path: &Path) -> Result<Option<LibraryIdentity>> {
+        let Some(server_id) = Self::get_meta(path, "server_id")? else {
+            return Ok(None);
+        };
+        if server_id.is_empty() {
+            return Ok(None);
+        }
+        let user_id = Self::get_meta(path, "user_id")?.unwrap_or_default();
+        if user_id.is_empty() {
+            return Ok(None);
+        }
+        let server_url = Self::get_meta(path, "server_url")?.unwrap_or_default();
+        Ok(Some(LibraryIdentity {
+            server_id,
+            user_id,
+            server_url,
+        }))
+    }
+
+    pub fn set_library_identity(path: &Path, identity: &LibraryIdentity) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = open_map_db(path)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
+            [],
+        )?;
+        for (key, value) in [
+            ("server_id", &identity.server_id),
+            ("user_id", &identity.user_id),
+            ("server_url", &identity.server_url),
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+                params![key, value],
             )?;
         }
         tx.commit()?;
@@ -6205,5 +6352,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(linked, 1, "recreated tag must be joined to the second movie");
+    }
+
+    #[test]
+    fn library_identity_round_trips_and_old_rebuild_keeps_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("jellykodi_map.db");
+        let ident = LibraryIdentity {
+            server_id: "srv-1".into(),
+            user_id: "u1".into(),
+            server_url: "http://old.test:8096".into(),
+        };
+        MapDb::set_library_identity(&path, &ident).unwrap();
+        assert_eq!(MapDb::library_identity(&path).unwrap(), Some(ident.clone()));
+
+        MapDb::rebuild_and_finalize(&path, 0, &[], &[], true, "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(MapDb::library_identity(&path).unwrap(), Some(ident));
+
+        let updated = LibraryIdentity {
+            server_id: "srv-2".into(),
+            user_id: "u2".into(),
+            server_url: "https://new.test".into(),
+        };
+        MapDb::rebuild_and_finalize_with_identity(
+            &path,
+            0,
+            &[],
+            &[],
+            true,
+            "2026-01-02T00:00:00Z",
+            &updated,
+        )
+        .unwrap();
+        assert_eq!(MapDb::library_identity(&path).unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn rewrite_art_urls_replaces_only_matching_origin() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE art (media_id INTEGER, media_type TEXT, type TEXT, url TEXT);
+             INSERT INTO art VALUES (1,'movie','poster','http://old.test:8096/Items/a/Images/Primary?tag=1');
+             INSERT INTO art VALUES (2,'movie','fanart','http://old.test:8096?x=1');
+             INSERT INTO art VALUES (3,'movie','poster','http://old.test:8096.evil/x');
+             INSERT INTO art VALUES (4,'movie','poster','https://unrelated.test/x');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let updated = rewrite_art_urls_in_place(
+            &db_path,
+            "http://old.test:8096/",
+            "http://new.test:8096",
+        )
+        .unwrap();
+        assert_eq!(updated, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let urls: Vec<String> = conn
+            .prepare("SELECT url FROM art ORDER BY media_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://new.test:8096/Items/a/Images/Primary?tag=1",
+                "http://new.test:8096?x=1",
+                "http://old.test:8096.evil/x",
+                "https://unrelated.test/x",
+            ]
+        );
     }
 }
