@@ -445,26 +445,37 @@ def test_swap_fallback_or_online_backup_stays_coherent(repo_root, kodi_home, fak
     base = fake_jellyfin.base_url
     db = live_db(kodi_home)
 
-    # Hold a write transaction on MyVideos150.db across the whole sync.  The
-    # lock is taken BEFORE the daemon starts, so it is guaranteed to be held
-    # when the finalize-time swap fires (no fetch-delay fault needed): the
-    # in-place SQLite online backup into the live DB hits the RESERVED lock and,
-    # after its 20s + 20s retries, falls back to the rename path — or the
-    # online-backup path wins if the lock ever yields first.  Either outcome is
-    # coherent per the brief.
+    # Hold a write transaction and an open connection on MyVideos150.db across
+    # the sync. The in-place SQLite online backup hits the write lock, and the
+    # file-replacement fallback must defer until the live DB is quiesced rather
+    # than renaming/unlinking sidecars under an open connection. Once the
+    # connection closes, the daemon's retry publishes coherently.
     lock = sqlite3.connect(db, isolation_level=None)
     lock.execute("BEGIN IMMEDIATE")
     inode_before = db.stat().st_ino
     sc = build_sidecar(repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base)
     try:
         sc.wait_ready()
-        status = wait_full_synced(sc.send, timeout=120)
+        deferred = wait_status(
+            sc.send,
+            lambda s: bool(s.get("last_error"))
+            and "busy with open connections" in str(s.get("last_error")),
+            timeout=90,
+            what="deferred replacement while live DB has open connections",
+        )
+        assert deferred["last_full_sync"] is None
+        assert db.stat().st_ino == inode_before
+        lock.execute("ROLLBACK")
+        lock.close()
+        lock = None
+        status = wait_full_synced(sc.send, timeout=60)
     finally:
         sc.stop()
-        try:
-            lock.execute("ROLLBACK")
-        finally:
-            lock.close()
+        if lock is not None:
+            try:
+                lock.execute("ROLLBACK")
+            finally:
+                lock.close()
 
     # Third state guard: a fresh last_full_sync coexisting with a last_error is
     # a genuine third outcome outside the brief's pair (a swap-time daemon error

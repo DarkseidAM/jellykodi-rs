@@ -224,6 +224,7 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["app_password"], "")
         self.assertEqual(stored["access_token"], "tok-1")
         self.assertTrue(stored["pending_library_rebuild"])
+        self.assertTrue(stored["pending_library_rebuild_generation"])
         self.assertTrue(self.config_store.config_complete(stored))
         self.assertEqual(stored, cfg)
 
@@ -240,6 +241,7 @@ class SetupWizardTest(unittest.TestCase):
         )
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertNotIn("pending_library_rebuild", stored)
+        self.assertNotIn("pending_library_rebuild_generation", stored)
 
     def _write_config_with_age(self, cfg: dict, age_seconds: float = 50.0) -> None:
         self.config_store.write_config(cfg, self.config_path, self.addon)
@@ -377,6 +379,38 @@ class SetupWizardTest(unittest.TestCase):
         credentials_only["app_password"] = "pw"
         self.assertTrue(keep(credentials_only, server, {}, "https://jf.test", True))
         self.assertFalse(keep(credentials_only, server, {}, "https://jf.test", False))
+
+    def test_write_config_honors_shared_lock(self):
+        import fcntl
+        import threading
+
+        lock_path = self.config_path + ".lock"
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        lock_file = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        started = threading.Event()
+        done = threading.Event()
+
+        def writer():
+            started.set()
+            self.config_store.write_config(
+                {"server_url": "https://locked.test"}, self.config_path, self.addon
+            )
+            done.set()
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(2))
+            time.sleep(0.05)
+            self.assertFalse(done.is_set(), "write must wait for the config lock")
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        thread.join(5)
+        self.assertTrue(done.is_set())
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["server_url"], "https://locked.test")
 
     def test_library_status_unreadable_map_propagates_error(self):
         err = self.wizard.WizardError("library_read_failed", "Library read failed")

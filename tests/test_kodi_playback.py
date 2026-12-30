@@ -185,6 +185,17 @@ class ResolvePlaybackTest(KodiTest):
         self.assertEqual(self.properties["jellykodi.play_method"], "DirectStream")
         self.assertNotIn("jellykodi.stream_url", self.properties)
 
+    def test_resolve_play_carries_daemon_account_key_across_config_change(self):
+        self.argv[2] = "?source=uhd&resume=false"
+        self.play["account_key"] = "old-server|old-user"
+        self.default.addon_config.load_config = Mock(
+            return_value={"server_id": "new-server", "user_id": "new-user"}
+        )
+        self.default.resolve_play("current")
+        self.assertEqual(
+            self.properties["jellykodi.account_key"], "old-server|old-user"
+        )
+
 
 class UpNextServiceTest(KodiTest):
     def setUp(self):

@@ -240,6 +240,10 @@ pub struct AppState {
     /// configured one, or a rebuild transition is pending. Account-bound IPC is
     /// gated and stale playback events are discarded until the pair is consistent.
     library_transition_pending: AtomicBool,
+    /// Set once this process has entered an account/library transition; untagged
+    /// legacy playback events are then rejected for the rest of the process so
+    /// pre-switch playback can never be attributed to the new account.
+    reject_untagged_playback: AtomicBool,
     swap_done: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
@@ -322,6 +326,7 @@ impl AppState {
             shutdown_notify: Notify::new(),
             swap_in_flight: AtomicBool::new(false),
             library_transition_pending: AtomicBool::new(false),
+            reject_untagged_playback: AtomicBool::new(false),
             swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
@@ -638,10 +643,21 @@ impl AppState {
 
     pub fn set_library_transition_pending(&self, v: bool) {
         self.library_transition_pending.store(v, Ordering::SeqCst);
+        if v {
+            self.reject_untagged_playback.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn library_transition_pending(&self) -> bool {
         self.library_transition_pending.load(Ordering::SeqCst)
+    }
+
+    pub fn reject_untagged_playback(&self) -> bool {
+        self.reject_untagged_playback.load(Ordering::SeqCst)
+    }
+
+    pub fn set_reject_untagged_playback(&self, v: bool) {
+        self.reject_untagged_playback.store(v, Ordering::SeqCst);
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {

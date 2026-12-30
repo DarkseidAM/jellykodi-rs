@@ -11,11 +11,13 @@ use crate::jellyfin::JellyfinClient;
 use crate::state::{AppState, Tuning};
 use serde_json::json;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct MockJellyfin {
     pub base: String,
     paths: Arc<Mutex<Vec<String>>>,
+    fail_flag: Option<Arc<AtomicBool>>,
 }
 
 impl MockJellyfin {
@@ -27,6 +29,12 @@ impl MockJellyfin {
         self.paths().iter().any(|p| p.contains(needle))
     }
 
+    pub fn set_failing(&self, failing: bool) {
+        if let Some(flag) = &self.fail_flag {
+            flag.store(failing, Ordering::SeqCst);
+        }
+    }
+
     pub fn boxset_crawl_seen(&self) -> bool {
         self.paths()
             .iter()
@@ -35,28 +43,46 @@ impl MockJellyfin {
 }
 
 pub fn spawn_mock() -> MockJellyfin {
-    spawn_mock_with(None, None)
+    spawn_mock_internal(None, None, None)
 }
 
 /// `fail` makes matching requests return 503.
 pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
-    spawn_mock_with(fail, None)
+    spawn_mock_internal(fail, None, None)
+}
+
+/// A mock where matching requests fail with 503 while `set_failing(true)` is set.
+pub fn spawn_mock_toggle(fail: &str) -> MockJellyfin {
+    spawn_mock_internal(None, None, Some(fail))
 }
 
 /// `delay` sleeps before responding to matching requests.
 pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
+    spawn_mock_internal(fail, delay, None)
+}
+
+fn spawn_mock_internal(
+    fail: Option<&str>,
+    delay: Option<(&str, u64)>,
+    toggle_needle: Option<&str>,
+) -> MockJellyfin {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let paths = Arc::new(Mutex::new(Vec::new()));
     let server_paths = Arc::clone(&paths);
     let fail = fail.map(str::to_string);
     let delay = delay.map(|(needle, ms)| (needle.to_string(), ms));
+    let toggle_needle = toggle_needle.map(str::to_string);
+    let fail_flag = toggle_needle.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+    let server_flag = fail_flag.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut socket) = stream else { break };
             let paths = Arc::clone(&server_paths);
             let fail = fail.clone();
             let delay = delay.clone();
+            let toggle_needle = toggle_needle.clone();
+            let flag = server_flag.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 2048];
@@ -81,8 +107,19 @@ pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJe
                 {
                     std::thread::sleep(std::time::Duration::from_millis(*ms));
                 }
+                let toggle_failed = toggle_needle
+                    .as_deref()
+                    .is_some_and(|needle| line.contains(needle))
+                    && flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
                 let failed = fail.as_deref().is_some_and(|needle| line.contains(needle));
-                let (status, body) = if failed {
+                let (status, body) = if toggle_failed {
+                    (
+                        "401 Unauthorized",
+                        "{\"error\":\"mock toggle failure\"}".to_string(),
+                    )
+                } else if failed {
                     (
                         "503 Service Unavailable",
                         "{\"error\":\"mock failure\"}".to_string(),
@@ -102,6 +139,7 @@ pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJe
     MockJellyfin {
         base: format!("http://{addr}"),
         paths,
+        fail_flag,
     }
 }
 

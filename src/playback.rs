@@ -44,6 +44,7 @@ pub struct SourceOption {
 pub struct PlayResolve {
     pub stream_url: String,
     pub subtitles: Vec<SubtitleTrackInfo>,
+    pub account_key: String,
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: String,
@@ -270,6 +271,7 @@ pub async fn resolve_play(
     Ok(PlayResolve {
         stream_url,
         subtitles,
+        account_key: client.account_key(),
         item_id: item_id.to_string(),
         media_source_id: source.id.clone(),
         play_session_id,

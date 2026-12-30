@@ -121,6 +121,16 @@ async fn library_transition_gates_playback_events_and_actions() {
     assert!(mock.paths().is_empty());
 
     state.set_library_transition_pending(false);
+    let untagged = ipc::dispatch(
+        "EVENT {\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":1.0,\"duration\":10.0}",
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(untagged["ignored"], "untagged_account");
+    assert!(mock.paths().is_empty(), "untagged event must not reach the client");
+
     let reply = ipc::dispatch(
         "EVENT {\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"other|u1\"}",
         &client,

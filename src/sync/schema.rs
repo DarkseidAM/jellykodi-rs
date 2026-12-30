@@ -2161,6 +2161,83 @@ fn remove_db_sidecars(path: &Path) {
     }
 }
 
+/// True when any process (Kodi, the daemon, or a test) currently holds the
+/// database file open. Replacing or unlinking SQLite sidecars is only safe when
+/// no connection can still be using them.
+pub fn database_has_open_handles(target: &Path) -> bool {
+    let Ok(canonical) = std::fs::canonicalize(target) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|s| s.chars().all(|c| c.is_ascii_digit())) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(link) = std::fs::read_link(fd.path())
+                && link == canonical
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ensure_database_quiesced(target: &Path) -> Result<()> {
+    if target.try_exists()? && database_has_open_handles(target) {
+        return Err(JellyError::Other(format!(
+            "live database {} is busy with open connections; defer file replacement until Kodi closes it",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {
+    ensure_database_quiesced(target)?;
+    match std::fs::rename(staging, target) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => copy_replace_atomic(staging, target).map_err(|copy_err| {
+            JellyError::Other(format!(
+                "atomic rename into {} failed ({rename_err}); temp copy failed ({copy_err})",
+                target.display()
+            ))
+        }),
+    }
+}
+
+/// Safely remove a live database installed at a previously absent path.
+pub fn remove_database_file(target: &Path) -> Result<()> {
+    if target.try_exists()? {
+        ensure_database_quiesced(target)?;
+        std::fs::remove_file(target)?;
+    }
+    remove_db_sidecars(target);
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Create the pre-swap recovery snapshot before any live file is touched.
+/// Returns false when the target did not exist (no snapshot needed/created).
+pub fn prepare_swap_backup(target: &Path, backup: &Path) -> Result<bool> {
+    if !target.try_exists()? {
+        return Ok(false);
+    }
+    snapshot_to_backup(target, backup)?;
+    Ok(true)
+}
+
 /// Path for the pre-swap recovery snapshot. Address edits share the normal
 /// `.jellykodi.bak`; an identity-switch rebuild uses a distinct path so an older
 /// user recovery point in `.jellykodi.bak` is preserved.
@@ -2173,13 +2250,14 @@ pub fn swap_backup_path(target: &Path, identity_switch: bool) -> PathBuf {
 }
 
 /// Restore `target` from a pre-swap recovery snapshot. Prefers the online backup
-/// API so an open Kodi reader sees the old data in place, then falls back to an
-/// atomic copy-replace.
+/// API so an open Kodi reader sees the old data in place; the atomic file-copy
+/// fallback only runs once all open connections have closed.
 pub fn restore_from_backup(backup: &Path, target: &Path) -> Result<()> {
     if backup_sqlite(backup, target, std::time::Duration::from_secs(15)).is_ok() {
         let _ = checkpoint_target(target);
         return Ok(());
     }
+    ensure_database_quiesced(target)?;
     copy_replace_atomic(backup, target)?;
     remove_db_sidecars(target);
     Ok(())
@@ -2187,6 +2265,7 @@ pub fn restore_from_backup(backup: &Path, target: &Path) -> Result<()> {
 
 /// Parameters for building a staged replacement map database.
 pub struct MapRebuildPlan<'a> {
+    pub publication_id: &'a str,
     pub count: u64,
     pub rows: &'a [MapEntry],
     pub siblings: &'a [(String, String)],
@@ -2218,6 +2297,7 @@ pub fn stage_map_rebuild(live: &Path, staging: &Path, plan: &MapRebuildPlan<'_>)
         plan.delta_boundary,
         plan.identity,
     )?;
+    MapDb::set_meta(staging, "publication_id", plan.publication_id)?;
     {
         let conn = Connection::open(staging)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -2250,11 +2330,13 @@ fn checkpoint_target(target: &Path) -> Result<()> {
 }
 
 /// Failure from [`swap_into_place`], tagged with whether the live target may
-/// already have been replaced or moved.
+/// already have been replaced or moved, or whether replacement was deferred
+/// because another process still holds the database open.
 #[derive(Debug)]
 pub enum SwapError {
     Refused(JellyError),
     NeedsRestart(JellyError),
+    Deferred(JellyError),
 }
 
 impl SwapError {
@@ -2266,9 +2348,17 @@ impl SwapError {
 impl From<SwapError> for JellyError {
     fn from(err: SwapError) -> Self {
         match err {
-            SwapError::Refused(e) | SwapError::NeedsRestart(e) => e,
+            SwapError::Refused(e) | SwapError::NeedsRestart(e) | SwapError::Deferred(e) => e,
         }
     }
+}
+
+/// Outcome of installing a staged database over the live target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapOutcome {
+    pub live_updated: bool,
+    pub target_existed: bool,
+    pub backup_created: bool,
 }
 
 /// Replace `target` with `staging`.
@@ -2289,6 +2379,21 @@ pub fn swap_into_place_with_backup(
     target: &Path,
     backup: Option<&Path>,
 ) -> std::result::Result<bool, SwapError> {
+    let bak = backup
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| swap_backup_path(target, false));
+    swap_into_place_with_snapshot(staging, target, &bak, false).map(|o| o.live_updated)
+}
+
+/// Install `staging` over `target` and report whether a snapshot was created for
+/// this swap (or whether the target was originally absent). `backup_already_created`
+/// lets a caller create the snapshot before writing a publication journal.
+pub fn swap_into_place_with_snapshot(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+    backup_already_created: bool,
+) -> std::result::Result<SwapOutcome, SwapError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| SwapError::Refused(e.into()))?;
     }
@@ -2298,17 +2403,16 @@ pub fn swap_into_place_with_backup(
         if let Err(e) = checkpoint_target(target) {
             tracing::debug!("pre-swap wal checkpoint skipped ({e})");
         }
-        let bak = backup
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| swap_backup_path(target, false));
-        snapshot_to_backup(target, &bak).map_err(|e| {
-            tracing::warn!(
-                "recovery backup of {} to {} failed ({e}); aborting swap",
-                target.display(),
-                bak.display()
-            );
-            SwapError::Refused(e)
-        })?;
+        if !backup_already_created {
+            snapshot_to_backup(target, backup).map_err(|e| {
+                tracing::warn!(
+                    "recovery backup of {} to {} failed ({e}); aborting swap",
+                    target.display(),
+                    backup.display()
+                );
+                SwapError::Refused(e)
+            })?;
+        }
         let mut attempt = 0u32;
         let backup_result = loop {
             attempt += 1;
@@ -2329,28 +2433,22 @@ pub fn swap_into_place_with_backup(
         match backup_result {
             Ok(()) => {
                 let _ = std::fs::remove_file(staging);
-                return Ok(true);
+                return Ok(SwapOutcome {
+                    live_updated: true,
+                    target_existed: true,
+                    backup_created: true,
+                });
             }
             Err(e) => {
                 tracing::warn!(
-                    "in-place sqlite backup into {} failed ({e}); falling back to atomic file replacement",
+                    "in-place sqlite backup into {} failed ({e}); deferring file replacement until the live database is quiesced",
                     target.display()
                 );
-                // Never move the live database away first: rename directly over the
-                // target (atomic on the same filesystem), or copy to a temp file in the
-                // target directory and atomically rename that. Either failure leaves the
-                // old database at its original path.
-                let install_result = match std::fs::rename(staging, target) {
-                    Ok(()) => Ok(()),
-                    Err(rename_err) => {
-                        copy_replace_atomic(staging, target).map_err(|copy_err| {
-                            crate::error::JellyError::Other(format!(
-                                "in-place swap failed ({e}); rename failed ({rename_err}); temp copy failed ({copy_err})"
-                            ))
-                        })
-                    }
-                };
-                install_result.map_err(SwapError::Refused)?;
+                // A file replacement while Kodi still holds the old database
+                // open would leave old and new connections racing on the same
+                // journal paths. Defer it instead of replacing/moving in place.
+                ensure_database_quiesced(target).map_err(SwapError::Deferred)?;
+                replace_live_file(staging, target).map_err(SwapError::Refused)?;
                 let _ = std::fs::remove_file(staging);
                 remove_db_sidecars(target);
                 if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
@@ -2361,17 +2459,22 @@ pub fn swap_into_place_with_backup(
                         target.display()
                     );
                 }
-                return Ok(false);
+                return Ok(SwapOutcome {
+                    live_updated: false,
+                    target_existed: true,
+                    backup_created: true,
+                });
             }
         }
     }
-    match std::fs::rename(staging, target) {
-        Ok(()) => {}
-        Err(_) => copy_replace_atomic(staging, target).map_err(SwapError::Refused)?,
-    }
+    replace_live_file(staging, target).map_err(SwapError::Refused)?;
     let _ = std::fs::remove_file(staging);
     remove_db_sidecars(target);
-    Ok(true)
+    Ok(SwapOutcome {
+        live_updated: true,
+        target_existed: false,
+        backup_created: false,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -3446,6 +3549,13 @@ pub struct LibraryIdentity {
     pub server_url: String,
 }
 
+fn url_matches_base(url: &str, base: &str) -> bool {
+    url == base
+        || url
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+}
+
 pub fn rewrite_art_urls_in_place(
     kodi_db_path: &Path,
     old_base: &str,
@@ -3459,6 +3569,12 @@ pub fn rewrite_art_urls_in_place(
     if !kodi_db_path.exists() {
         return Ok(0);
     }
+    // When the new base is nested beneath the old one (e.g. https://host ->
+    // https://host/jellyfin), a retry after a partially committed migration
+    // must not rewrite already-migrated URLs a second time.
+    let new_nested_under_old = new_base
+        .strip_prefix(old_base)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
     let mut conn = Connection::open(kodi_db_path)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
     let tx = conn.transaction()?;
@@ -3468,11 +3584,9 @@ pub fn rewrite_art_urls_in_place(
         let mut out = Vec::new();
         for row in mapped {
             let (rowid, url) = row?;
-            let matches_origin = url == old_base
-                || url
-                    .strip_prefix(old_base)
-                    .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
-            if matches_origin {
+            let already_migrated =
+                new_nested_under_old && url_matches_base(&url, new_base);
+            if url_matches_base(&url, old_base) && !already_migrated {
                 out.push((rowid, url));
             }
         }
@@ -6159,6 +6273,7 @@ mod tests {
             &live,
             &staging,
             &MapRebuildPlan {
+                publication_id: "pub-test",
                 count: 1,
                 rows: &new_rows,
                 siblings: &[],
@@ -6186,6 +6301,10 @@ mod tests {
         assert_eq!(
             MapDb::library_identity(&live).unwrap(),
             Some(new_identity)
+        );
+        assert_eq!(
+            MapDb::get_meta(&live, "publication_id").unwrap().as_deref(),
+            Some("pub-test")
         );
     }
 
@@ -6735,5 +6854,127 @@ mod tests {
                 "https://unrelated.test/x",
             ]
         );
+    }
+
+    #[test]
+    fn nested_art_base_rewrite_is_idempotent_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE art (media_id INTEGER, media_type TEXT, type TEXT, url TEXT);
+             INSERT INTO art VALUES (1,'movie','poster','http://host.test:8096/Items/a/Images/Primary');
+             INSERT INTO art VALUES (2,'movie','fanart','http://host.test:8096/jellyfin/Items/b/Images/Backdrop');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let first = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096",
+            "http://host.test:8096/jellyfin",
+        )
+        .unwrap();
+        assert_eq!(first, 1, "already-nested URL must not be rewritten");
+        let second = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096",
+            "http://host.test:8096/jellyfin",
+        )
+        .unwrap();
+        assert_eq!(second, 0);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let urls: Vec<String> = conn
+            .prepare("SELECT url FROM art ORDER BY media_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://host.test:8096/jellyfin/Items/a/Images/Primary",
+                "http://host.test:8096/jellyfin/Items/b/Images/Backdrop",
+            ]
+        );
+    }
+
+    #[test]
+    fn file_replacement_defers_while_live_database_has_open_handles() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let wal = temp.path().join("MyVideos150.db-wal");
+        let conn = Connection::open(&target).unwrap();
+        conn.execute(
+            "CREATE TABLE movie (idMovie INTEGER, c00 TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO movie VALUES (1, 'Original')", [])
+            .unwrap();
+        std::fs::write(&wal, b"live-wal").unwrap();
+        let stg = Connection::open(&staging).unwrap();
+        stg.execute(
+            "CREATE TABLE movie (idMovie INTEGER, c00 TEXT)",
+            [],
+        )
+        .unwrap();
+        stg.execute("INSERT INTO movie VALUES (1, 'Replacement')", [])
+            .unwrap();
+        drop(stg);
+
+        assert!(database_has_open_handles(&target));
+        let err = replace_live_file(&staging, &target).unwrap_err();
+        assert!(err.to_string().contains("busy with open connections"), "{err}");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"live-wal");
+        assert!(staging.exists());
+        let title: String = Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original");
+
+        drop(conn);
+        assert!(!database_has_open_handles(&target));
+        replace_live_file(&staging, &target).unwrap();
+        assert!(!staging.exists());
+        let title: String = Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Replacement");
+    }
+
+    #[test]
+    fn snapshot_provenance_reports_absent_target_and_keeps_stale_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let backup = swap_backup_path(&target, false);
+        std::fs::write(&backup, b"stale-backup").unwrap();
+
+        let stg = Connection::open(&staging).unwrap();
+        stg.execute("CREATE TABLE movie (idMovie INTEGER, c00 TEXT)", [])
+            .unwrap();
+        stg.execute("INSERT INTO movie VALUES (1, 'Fresh')", [])
+            .unwrap();
+        drop(stg);
+
+        let outcome =
+            swap_into_place_with_snapshot(&staging, &target, &backup, false).unwrap();
+        assert!(outcome.live_updated);
+        assert!(!outcome.target_existed);
+        assert!(!outcome.backup_created);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"stale-backup");
+        assert!(target.exists());
+
+        let title: String = Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Fresh");
     }
 }

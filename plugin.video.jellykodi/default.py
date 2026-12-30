@@ -634,11 +634,10 @@ def resolve_play(item_id: str) -> None:
     version_tier = (chosen or {}).get("tier")
     version_hdr = (chosen or {}).get("hdr") or ""
     upnext_blob = _upnext_payload_blob(play, version_name, version_tier, version_hdr)
-    try:
-        cfg = addon_config.load_config(addon=ADDON)
-        account_key = f"{cfg.get('server_id') or ''}|{cfg.get('user_id') or ''}"
-    except Exception:
-        account_key = ""
+    # Carry the account identity returned with the PLAY response unchanged; the
+    # config on disk may already belong to a newly saved setup while a version or
+    # resume picker is open.
+    account_key = str(play.get("account_key") or "")
     try:
         win = xbmcgui.Window(10000)
         win.setProperty("jellykodi.account_key", account_key)

@@ -290,6 +290,14 @@ pub async fn handle_event(
         );
         return Ok(json!({"ok": true, "ignored": "stale_account"}));
     }
+    if account_key.is_empty() && state.reject_untagged_playback() {
+        info!(
+            event,
+            item_id,
+            "ignoring untagged playback event after an account/library transition"
+        );
+        return Ok(json!({"ok": true, "ignored": "untagged_account"}));
+    }
 
     match event {
         "started" => {

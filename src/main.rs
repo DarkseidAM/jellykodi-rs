@@ -47,6 +47,14 @@ async fn main() {
         cfg.server_url
     );
 
+    let publication_recovery_ok = match sync::recover_unfinished_publication(&cfg) {
+        Ok(()) => true,
+        Err(e) => {
+            error!("unfinished library publication recovery failed: {e}");
+            false
+        }
+    };
+
     let client = match JellyfinClient::new(&cfg) {
         Ok(c) => c,
         Err(e) => {
@@ -83,10 +91,17 @@ async fn main() {
     if !args.ipc_only {
         // Establish the transition state before serving account-bound IPC so a
         // playback event from the previous account cannot reach the new client.
-        state.set_library_transition_pending(sync::identity_transition_required(
-            &cfg,
-            probed_server_id.as_deref(),
-        ));
+        let transition_required =
+            sync::identity_transition_required(&cfg, probed_server_id.as_deref());
+        if transition_required || !publication_recovery_ok {
+            sync::mark_untagged_playback_blocked(&cfg);
+        }
+        state.set_library_transition_pending(
+            !publication_recovery_ok || transition_required,
+        );
+        state.set_reject_untagged_playback(
+            sync::untagged_playback_blocked(&cfg) || state.reject_untagged_playback(),
+        );
     }
 
     let sock = cfg.socket_path.clone();

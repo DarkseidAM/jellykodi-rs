@@ -66,6 +66,10 @@ pub struct Config {
     /// clears it once the replacement is installed.
     #[serde(default)]
     pub pending_library_rebuild: bool,
+    /// Unique generation for the pending rebuild request; an older daemon only
+    /// acknowledges the generation it loaded.
+    #[serde(default)]
+    pub pending_library_rebuild_generation: Option<String>,
     #[serde(skip)]
     pub config_mtime: Option<std::time::SystemTime>,
     #[serde(skip)]
@@ -133,6 +137,7 @@ impl Default for Config {
             kodisync_publish_delay_secs: default_kodisync_publish_delay_secs(),
             ipc_allow_other_uid: false,
             pending_library_rebuild: false,
+            pending_library_rebuild_generation: None,
             config_mtime: None,
             config_path: None,
         }
@@ -227,11 +232,33 @@ impl Config {
     }
 
     /// Remove `pending_library_rebuild` from the on-disk config after a successful
-    /// rebuild, preserving every other setting and the file permissions.
+    /// rebuild, preserving every other setting and the file permissions. Only the
+    /// generation loaded by this daemon is acknowledged, and the read-rewrite runs
+    /// under the shared config lock used by the Python wizard.
     pub fn clear_pending_library_rebuild(&self) -> Result<()> {
         let Some(path) = self.config_path.as_deref() else {
             return Ok(());
         };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock.lock()?;
+        let result = self.clear_pending_library_rebuild_locked(path, parent);
+        let _ = lock.unlock();
+        result
+    }
+
+    fn clear_pending_library_rebuild_locked(&self, path: &Path, parent: &Path) -> Result<()> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -245,13 +272,23 @@ impl Config {
         let Some(obj) = value.as_object_mut() else {
             return Ok(());
         };
-        if obj.remove("pending_library_rebuild").is_none() {
+        let disk_pending = obj
+            .get("pending_library_rebuild")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let disk_generation = obj
+            .get("pending_library_rebuild_generation")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let matches_loaded_generation = match self.pending_library_rebuild_generation.as_deref() {
+            Some(expected) => disk_pending && disk_generation.as_deref() == Some(expected),
+            None => disk_pending && disk_generation.is_none(),
+        };
+        if !matches_loaded_generation {
             return Ok(());
         }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        obj.remove("pending_library_rebuild");
+        obj.remove("pending_library_rebuild_generation");
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -572,6 +609,7 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(stored.get("pending_library_rebuild").is_none());
+        assert!(stored.get("pending_library_rebuild_generation").is_none());
         assert_eq!(stored["custom_knob"], 7);
         assert_eq!(stored["user_id"], "user");
         assert!(!Config::load(&path).unwrap().pending_library_rebuild);
@@ -586,6 +624,44 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "config temp file left behind");
+    }
+
+    #[test]
+    fn clear_pending_rebuild_ignores_a_newer_setup_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let make_cfg = |generation: &str| Config {
+            server_url: "https://example.test".into(),
+            user_id: "user".into(),
+            access_token: "token".into(),
+            pending_library_rebuild: true,
+            pending_library_rebuild_generation: Some(generation.into()),
+            ..Config::default()
+        };
+        let value = serde_json::to_value(make_cfg("new-generation")).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+
+        let current = Config::load(&path).unwrap();
+        assert_eq!(
+            current.pending_library_rebuild_generation.as_deref(),
+            Some("new-generation")
+        );
+        current.clear_pending_library_rebuild().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(stored.get("pending_library_rebuild").is_none());
+        assert!(stored.get("pending_library_rebuild_generation").is_none());
+
+        // Simulate an older daemon loaded with an earlier generation; a newer
+        // setup save must survive its acknowledgement.
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let mut stale_daemon = make_cfg("old-generation");
+        stale_daemon.config_path = Some(path.clone());
+        stale_daemon.clear_pending_library_rebuild().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["pending_library_rebuild"], true);
+        assert_eq!(stored["pending_library_rebuild_generation"], "new-generation");
     }
 
     #[test]

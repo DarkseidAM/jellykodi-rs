@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from urllib.parse import urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Kodi on Linux always has fcntl
+    fcntl = None
 
 import xbmcaddon
 import xbmcvfs
@@ -62,23 +68,31 @@ def write_config(cfg: dict, path: str | None = None, addon=None) -> None:
     path = path or config_path(addon)
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
-    tmp = os.path.join(directory, f".config.json.tmp.{os.getpid()}")
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
+    lock_path = path + ".lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        if fcntl is not None:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            tmp = os.path.join(directory, f".config.json.tmp.{os.getpid()}")
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, indent=2)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _infra_defaults(addon=None) -> dict:
@@ -347,8 +361,10 @@ def save_setup_result(
         cfg.pop("server_id", None)
     if rebuild_library:
         cfg["pending_library_rebuild"] = True
+        cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
     else:
         cfg.pop("pending_library_rebuild", None)
+        cfg.pop("pending_library_rebuild_generation", None)
     cfg["device_id"] = old.get("device_id") or addon.getSetting("device_id") or "jellykodi-coreelec"
     for key, value in _infra_defaults(addon).items():
         cfg.setdefault(key, value)
