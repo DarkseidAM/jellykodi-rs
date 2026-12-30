@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::error::{JellyError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::Client;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
 use types::*;
@@ -100,7 +100,7 @@ pub struct JellyfinClient {
     auth_http: Client,
     base: String,
     configured_server_id: Option<String>,
-    resolved_server_id: Arc<OnceLock<String>>,
+    resolved_server_id: Arc<std::sync::Mutex<Option<String>>>,
     user_id: String,
     auth: Arc<TokenStore>,
     device_id: String,
@@ -180,7 +180,7 @@ impl JellyfinClient {
                 .server_id
                 .clone()
                 .filter(|s| !s.is_empty()),
-            resolved_server_id: Arc::new(OnceLock::new()),
+            resolved_server_id: Arc::new(std::sync::Mutex::new(None)),
             user_id: cfg.user_id.clone(),
             auth: Arc::new(TokenStore::new(cfg)),
             device_id: cfg.device_id.clone(),
@@ -294,12 +294,15 @@ impl JellyfinClient {
         &self.base
     }
 
-    /// Adopt the verified server identity once resolved at startup (for example
-    /// from the startup probe). Only the first value is kept so the playback
-    /// account key stays stable once playback can begin.
+    /// Replace the resolved server identity (shared across clones). Set at
+    /// startup from the verified probe/fallback and refreshed whenever the
+    /// library transition fence clears after an identity change.
     pub fn adopt_server_identity(&self, server_id: &str) {
         if !server_id.is_empty() {
-            let _ = self.resolved_server_id.set(server_id.to_string());
+            *self
+                .resolved_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(server_id.to_string());
         }
     }
 
@@ -307,11 +310,13 @@ impl JellyfinClient {
     /// Kodi shim on playback events so events from a superseded account can be
     /// discarded during/after a transition.
     pub fn account_key(&self) -> String {
-        let identity = self
+        let resolved = self
             .resolved_server_id
-            .get()
-            .filter(|s| !s.is_empty())
-            .cloned()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|s| !s.is_empty());
+        let identity = resolved
             .or_else(|| self.configured_server_id.clone())
             .unwrap_or_else(|| format!("endpoint:{}", self.base));
         format!("{identity}|{}", normalize_user_id(&self.user_id))
@@ -1262,13 +1267,19 @@ mod tests {
         let client = JellyfinClient::new(&base).unwrap();
         assert!(client.account_key().starts_with("endpoint:"));
         assert!(client.account_key().ends_with("|uid"));
+        let clone = client.clone();
         client.adopt_server_identity("srv-a");
         assert_eq!(client.account_key(), "srv-a|uid");
+        assert_eq!(
+            clone.account_key(),
+            "srv-a|uid",
+            "cloned clients share the resolved identity"
+        );
         client.adopt_server_identity("srv-b");
         assert_eq!(
             client.account_key(),
-            "srv-a|uid",
-            "identity must stay stable once resolved"
+            "srv-b|uid",
+            "identity can be replaced after a transition"
         );
 
         let configured = Config {
@@ -1280,7 +1291,7 @@ mod tests {
         c2.adopt_server_identity("srv-d");
         assert_eq!(c2.account_key(), "srv-d|uid");
         c2.adopt_server_identity("srv-e");
-        assert_eq!(c2.account_key(), "srv-d|uid");
+        assert_eq!(c2.account_key(), "srv-e|uid");
 
         let uuid = Config {
             user_id: "{AAAA-BBBB}".into(),

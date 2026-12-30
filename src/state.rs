@@ -873,9 +873,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         match active.as_ref() {
             Some((active_item, active_session)) if active_item == item_id => {
-                active_session.is_empty()
-                    || session_id.is_empty()
-                    || active_session == session_id
+                active_session == session_id
             }
             _ => false,
         }
@@ -1467,6 +1465,22 @@ mod tests {
 
         state.begin_playback("id1", "session-2");
         assert!(!state.stop_is_current("id1", "session-1"));
+    }
+
+    #[test]
+    fn active_playback_matches_requires_the_exact_session_id() {
+        let state = AppState::new();
+        state.begin_playback("id1", "session-1");
+        assert!(state.active_playback_matches("id1", "session-1"));
+        assert!(
+            !state.active_playback_matches("id1", ""),
+            "an empty incoming session must not clear a session with an ID"
+        );
+        assert!(!state.active_playback_matches("id2", "session-1"));
+
+        state.begin_playback("id2", "");
+        assert!(state.active_playback_matches("id2", ""));
+        assert!(!state.active_playback_matches("id2", "session-2"));
     }
 
     #[test]

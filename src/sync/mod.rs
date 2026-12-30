@@ -255,6 +255,17 @@ pub fn resolve_startup_server_id(
     configured_id.map(str::to_string)
 }
 
+/// Refresh the client's playback account key from the library identity that
+/// publication now matches, so stale-account checks track the new server once
+/// the transition fence clears.
+fn sync_client_identity_from_map(client: &JellyfinClient, cfg: &Config) {
+    if let Ok(Some(identity)) = MapDb::library_identity(&cfg.map_db_path)
+        && !identity.server_id.is_empty()
+    {
+        client.adopt_server_identity(&identity.server_id);
+    }
+}
+
 async fn resolve_library_identity_check(
     client: &JellyfinClient,
     cfg: &Config,
@@ -873,6 +884,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
+                    sync_client_identity_from_map(&client, &cfg);
                     state.set_library_transition_pending(false);
                     if untagged_playback_blocked(&cfg) {
                         state.set_reject_untagged_playback(true);
@@ -923,6 +935,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     busy_retry_pending = false;
                     force_rebuild_marker = false;
                     clear_rebuild_markers(&cfg);
+                    sync_client_identity_from_map(&client, &cfg);
                     state.set_library_transition_pending(false);
                     if !state.is_shutting_down() && state.take_delta_pending() {
                         state.delta_notify.notify_one();
@@ -985,6 +998,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     transition_retry_at = None;
                     transition_retry_failures = 0;
                     clear_rebuild_markers(&cfg);
+                    sync_client_identity_from_map(&client, &cfg);
                     state.set_library_transition_pending(false);
                 }
                 Err(JellyError::Cancelled) => {
@@ -1139,6 +1153,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 block_delta = false;
                                 transition_retry_at = None;
                                 transition_retry_failures = 0;
+                                sync_client_identity_from_map(&client, &cfg);
                                 state.set_library_transition_pending(false);
                                 info!("library identity verified; resuming delta sync");
                                 state.delta_notify.notify_one();
@@ -1208,6 +1223,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     pending_identity = None;
                                     busy_retry_pending = false;
                                     force_rebuild_marker = false;
+                                    sync_client_identity_from_map(&client, &cfg);
                                     state.set_library_transition_pending(false);
                                     clear_rebuild_markers(&cfg);
                                     transition_retry_at = None;

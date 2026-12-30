@@ -203,5 +203,12 @@ async fn next_with_stale_account_key_is_ignored() {
     )
     .await
     .unwrap();
-    assert!(ok.get("id").is_some());
+    assert!(ok.get("ignored").is_none(), "{ok}");
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Shows/jf-show/Episodes")),
+        "matching NEXT must reach Jellyfin: {:?}",
+        mock.paths()
+    );
 }
