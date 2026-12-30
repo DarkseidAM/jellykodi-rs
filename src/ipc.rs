@@ -200,6 +200,16 @@ pub async fn dispatch(
         let mut parts = rest.split_whitespace();
         let item_id = parts.next().unwrap_or("");
         let series_id = parts.next().unwrap_or("");
+        let account_key = parts.next().unwrap_or("");
+        if !account_key.is_empty() && account_key != client.account_key() {
+            info!(
+                item_id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale next-episode request from superseded account"
+            );
+            return Ok(json!({"id": null, "title": null, "ignored": "stale_account"}));
+        }
         let next = client.adjacent_next_for_item(series_id, item_id).await?;
         return Ok(json!({
             "id": next.as_ref().map(|it| it.id.clone()),

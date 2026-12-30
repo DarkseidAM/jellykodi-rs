@@ -468,10 +468,17 @@ def save_setup_result(
             cfg["server_id"] = resolved_server_id
         else:
             cfg.pop("server_id", None)
+        same_pending_target = bool(
+            old.get("pending_library_rebuild")
+            and (old.get("server_url") or "").rstrip("/") == server_url
+            and (old.get("server_id") or "") == str(cfg.get("server_id") or "")
+            and normalize_user_id(old.get("user_id") or "")
+            == normalize_user_id(user_id)
+        )
         if rebuild_library:
             cfg["pending_library_rebuild"] = True
             cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
-        else:
+        elif not same_pending_target:
             cfg.pop("pending_library_rebuild", None)
             cfg.pop("pending_library_rebuild_generation", None)
         cfg["device_id"] = (

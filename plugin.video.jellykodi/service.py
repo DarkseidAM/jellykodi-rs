@@ -231,7 +231,9 @@ def _setting_on(name: str) -> bool:
     return ADDON.getSetting(name) == "true"
 
 
-def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+def _sticky_play_url(
+    item_id: str, name: str, tier, hdr: str, account_key: str = ""
+) -> str:
     return (
         "plugin://plugin.video.jellykodi/?mode=play"
         f"&id={quote(item_id, safe='')}"
@@ -239,20 +241,31 @@ def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
         f"&prefer_name={quote(str(name or ''), safe='')}"
         f"&prefer_tier={quote(str(tier or ''), safe='')}"
         f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+        f"&account_key={quote(str(account_key or ''), safe='')}"
     )
 
 
-def _play_next(item_id: str, series_id: str, name: str = "", tier: str = "", hdr: str = "") -> None:
+def _play_next(
+    item_id: str,
+    series_id: str,
+    name: str = "",
+    tier: str = "",
+    hdr: str = "",
+    account_key: str = "",
+) -> None:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(8.0)
             s.connect(sock_path())
-            s.sendall(f"NEXT {item_id} {series_id}\n".encode("utf-8"))
+            command = f"NEXT {item_id} {series_id} {account_key}".strip()
+            s.sendall((command + "\n").encode("utf-8"))
             raw = s.recv(4096)
         payload = json.loads(raw.decode("utf-8").strip() or "{}")
         nxt = payload.get("id")
         if nxt:
-            xbmc.executebuiltin(f"PlayMedia({_sticky_play_url(nxt, name, tier, hdr)})")
+            xbmc.executebuiltin(
+                f"PlayMedia({_sticky_play_url(nxt, name, tier, hdr, account_key)})"
+            )
     except Exception as exc:
         xbmc.log(f"[jellykodi] play next skipped: {exc}", xbmc.LOGINFO)
 
@@ -307,6 +320,7 @@ class UpNextMonitor(xbmc.Monitor):
                 play_info.get("prefer_name") or "",
                 play_info.get("prefer_tier") or "",
                 play_info.get("prefer_hdr") or "",
+                play_info.get("account_key") or "",
             )
             xbmc.log(f"[jellykodi] up next play_action item_id={item_id}", xbmc.LOGINFO)
             xbmc.executebuiltin(f"PlayMedia({url})")
@@ -409,7 +423,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                         self.current_pos = req_offset
                 except Exception as exc:
                     xbmc.log(f"[jellykodi] seekTime error: {exc}", xbmc.LOGWARNING)
-                self._notify(
+                reply = self._notify(
                     {
                         "event": "started",
                         "file": self.getPlayingFile(),
@@ -421,7 +435,8 @@ class UnifiedJellyPlayer(xbmc.Player):
                         "duration": self.duration,
                     }
                 )
-                self._notify_upnext()
+                if not (isinstance(reply, dict) and reply.get("ignored")):
+                    self._notify_upnext()
 
     def _notify_upnext(self) -> None:
         # Skip the whole round trip (send AND payload consumption) when Up Next
@@ -595,6 +610,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 report_pos = self.duration if self.duration > 0.0 else self.current_pos
             item_id = self.item_id
             series_id = self.series_id
+            account_key = self.account_key
             version_name = ""
             version_tier = ""
             version_hdr = ""
@@ -641,7 +657,14 @@ class UnifiedJellyPlayer(xbmc.Player):
                 and play_next_enabled
                 and not upnext_installed
             ):
-                _play_next(item_id, series_id, version_name, version_tier, version_hdr)
+                _play_next(
+                    item_id,
+                    series_id,
+                    version_name,
+                    version_tier,
+                    version_hdr,
+                    account_key,
+                )
 
     def onPlayBackError(self) -> None:
         xbmc.log(f"[jellykodi] onPlayBackError item_id={self.item_id}", xbmc.LOGINFO)

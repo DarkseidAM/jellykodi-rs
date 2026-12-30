@@ -382,7 +382,9 @@ def _upnext_episode(obj: dict, episode_id: str = "") -> dict:
     }
 
 
-def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+def _sticky_play_url(
+    item_id: str, name: str, tier, hdr: str, account_key: str = ""
+) -> str:
     return (
         "plugin://plugin.video.jellykodi/?mode=play"
         f"&id={quote(item_id, safe='')}"
@@ -390,6 +392,7 @@ def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
         f"&prefer_name={quote(str(name or ''), safe='')}"
         f"&prefer_tier={quote(str(tier or ''), safe='')}"
         f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+        f"&account_key={quote(str(account_key or ''), safe='')}"
     )
 
 
@@ -399,6 +402,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
         return ""
     next_id = nxt.get("id")
     tier_int = int(prefer_tier or 0)
+    account_key = str(play.get("account_key") or "")
     current = _upnext_episode(play, play.get("item_id") or "")
     current["runtime"] = int(play.get("duration_secs") or 0)
     payload = {
@@ -409,6 +413,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
             prefer_name or "",
             tier_int if tier_int else "",
             prefer_hdr or "",
+            account_key,
         ),
         "play_info": {
             "item_id": next_id,
@@ -417,6 +422,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
             "prefer_name": prefer_name or "",
             "prefer_tier": tier_int,
             "prefer_hdr": prefer_hdr or "",
+            "account_key": account_key,
         },
     }
     try:
@@ -457,6 +463,29 @@ def resolve_play(item_id: str) -> None:
         try:
             xbmcgui.Dialog().notification(
                 "JellyKodi", str(err), xbmcgui.NOTIFICATION_ERROR, 4000
+            )
+        except Exception:
+            pass
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        return
+
+    source_account_key = params.get("account_key") or ""
+    current_account_key = str(play.get("account_key") or "")
+    if (
+        source_account_key
+        and current_account_key
+        and source_account_key != current_account_key
+    ):
+        xbmc.log(
+            f"[jellykodi] resolve_play rejected stale account source={source_account_key} current={current_account_key}",
+            xbmc.LOGWARNING,
+        )
+        try:
+            xbmcgui.Dialog().notification(
+                "JellyKodi",
+                "Playback cancelled: account changed",
+                xbmcgui.NOTIFICATION_INFO,
+                4000,
             )
         except Exception:
             pass

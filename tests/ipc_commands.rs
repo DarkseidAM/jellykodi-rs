@@ -173,3 +173,24 @@ async fn fenced_terminal_event_clears_accepted_playback_state() {
     assert_eq!(mismatch["ignored"], "transition_pending");
     assert!(state.is_playing(), "superseded session must not clear newer playback");
 }
+
+#[tokio::test]
+async fn next_with_stale_account_key_is_ignored() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let reply = ipc::dispatch("NEXT jf-ep-b jf-show other|u1", &client, &state)
+        .await
+        .unwrap();
+    assert_eq!(reply["ignored"], "stale_account");
+    assert!(reply["id"].is_null());
+    assert!(mock.paths().is_empty());
+
+    let ok = ipc::dispatch(
+        &format!("NEXT jf-ep-b jf-show {}", client.account_key()),
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert!(ok.get("id").is_some());
+}

@@ -346,7 +346,10 @@ def _middleware(fake: FakeJellyfin):
                 if not token or token not in fake.valid_tokens:
                     return web.json_response({"twoFactorRequired": True}, status=403)
             status = None
-            faults, release_generation = fake.faults.matching_snapshot(request.path)
+            fault_target = request.path
+            if request.query_string:
+                fault_target = f"{request.path}?{request.query_string}"
+            faults, release_generation = fake.faults.matching_snapshot(fault_target)
             for fault in faults:
                 if fault.gate:
                     # Reuse this request's generation for every matched gate:

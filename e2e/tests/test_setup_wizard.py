@@ -319,6 +319,11 @@ def test_same_server_address_edit_rewrites_art_without_full_resync(
         after_full = scalar(
             map_db, "SELECT v FROM meta WHERE k='last_full_sync'"
         )
+        _poll(
+            lambda: scalar(map_db, "SELECT v FROM meta WHERE k='server_url'")
+            == new_url,
+            what="map identity updated after artwork rewrite",
+        )
         assert after_count == before_count
         assert after_full == before_full
         assert scalar(map_db, "SELECT v FROM meta WHERE k='server_url'") == new_url
@@ -400,14 +405,21 @@ def test_failed_identity_rebuild_keeps_existing_map_and_identity(
     admin.auth(server_id="jf-server-2")
     admin._post(
         "/__admin/fault",
-        {"path_needle": "/Users/u1/Items", "status": 500},
+        {"path_needle": "EnableTotalRecordCount=true", "status": 500},
     )
     sc2 = build_sidecar(repo_root, kodi_home, fake_jellyfin.base_url)
     try:
         sc2.wait_ready(timeout=30.0)
+
+        def rebuild_failed():
+            st = sc2.send("STATUS")
+            return not st.get("syncing") and "500" in str(
+                st.get("last_error") or ""
+            )
+
         _poll(
-            lambda: sc2.send("STATUS").get("last_error"),
-            what="identity rebuild failure reported",
+            rebuild_failed,
+            what="identity rebuild full-sync attempt failed",
         )
         assert scalar(map_db, "SELECT COUNT(*) FROM map") == before_count
         assert scalar(map_db, "SELECT v FROM meta WHERE k='server_id'") == "jf-server"

@@ -2076,7 +2076,7 @@ fn backup_sqlite(src_path: &Path, dst_path: &Path, timeout: std::time::Duration)
             StepResult::Done => return Ok(()),
             StepResult::More => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(crate::error::JellyError::Other(format!(
+                    return Err(crate::error::JellyError::Deferred(format!(
                         "sqlite backup timed out after {}s",
                         timeout.as_secs()
                     )));
@@ -2084,7 +2084,7 @@ fn backup_sqlite(src_path: &Path, dst_path: &Path, timeout: std::time::Duration)
             }
             StepResult::Busy | StepResult::Locked => {
                 if std::time::Instant::now() >= deadline {
-                    return Err(crate::error::JellyError::Other(format!(
+                    return Err(crate::error::JellyError::Deferred(format!(
                         "sqlite backup lock timeout after {}s",
                         timeout.as_secs()
                     )));
@@ -2309,12 +2309,7 @@ pub fn remove_database_file(target: &Path) -> Result<()> {
         std::fs::remove_file(target)?;
     }
     remove_db_sidecars(target);
-    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    super::sync_parent_dir(target)
 }
 
 /// Create the pre-swap recovery snapshot before any live file is touched.
@@ -7188,6 +7183,80 @@ mod tests {
                 "http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2",
             ]
         );
+    }
+
+    #[test]
+    fn backup_lock_timeout_is_deferred() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target.db");
+        let dst = temp.path().join("dst.db");
+        let holder = Connection::open(&target).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let err = backup_sqlite(&target, &dst, std::time::Duration::from_millis(50))
+            .unwrap_err();
+        assert!(matches!(err, JellyError::Deferred(_)), "{err}");
+        holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn rollback_keeps_journal_when_removed_video_dir_sync_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let video_dir = temp.path().join("video");
+        std::fs::create_dir_all(&video_dir).unwrap();
+        let target = video_dir.join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let journal_path = super::super::publication_journal_path(&map_path);
+        let mut journal = super::super::PublicationJournal {
+            publication_id: "rollback-remove-sync".into(),
+            phase: super::super::PublicationPhase::VideoInstalled,
+            target_video: target,
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup: temp.path().join("bak.db"),
+            target_existed: false,
+            backup_created: false,
+        };
+
+        struct FailVideoDirSync;
+        impl FailVideoDirSync {
+            fn arm(dir: &std::path::Path) -> Self {
+                super::super::FAIL_PARENT_DIR_SYNC.with(|slot| {
+                    *slot.borrow_mut() = Some(dir.to_path_buf());
+                });
+                Self
+            }
+        }
+        impl Drop for FailVideoDirSync {
+            fn drop(&mut self) {
+                super::super::FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        let err = {
+            let _guard = FailVideoDirSync::arm(&video_dir);
+            super::super::await_failed_rollback(
+                &journal_path,
+                &mut journal,
+                "journal update failed",
+                crate::error::JellyError::Other("orig".into()),
+            )
+            .unwrap_err()
+        };
+        assert!(
+            matches!(err, crate::error::JellyError::RecoveryPending(_)),
+            "{err}"
+        );
+        assert!(journal_path.exists(), "journal must be kept for recovery");
+
+        let cfg = crate::config::Config {
+            map_db_path: map_path,
+            ..crate::config::Config::default()
+        };
+        super::super::recover_unfinished_publication(&cfg).unwrap();
+        assert!(!journal_path.exists());
     }
 
     #[test]

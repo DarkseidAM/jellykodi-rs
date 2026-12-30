@@ -501,6 +501,17 @@ def _password_login(
     return result, username, password
 
 
+def _confirmation_library(library: dict, existing_cfg: dict) -> dict:
+    if not library.get("present") and addon_config.config_complete(existing_cfg):
+        return {
+            "present": True,
+            "count": 1,
+            "server_id": existing_cfg.get("server_id"),
+            "user_id": existing_cfg.get("user_id"),
+        }
+    return library
+
+
 def _needs_rebuild_confirmation(
     server_id: str,
     user_id: str,
@@ -634,7 +645,9 @@ def run_wizard() -> bool:
         # Refresh the library snapshot after the sign-in dialogs so a library
         # populated while they were open still requires rebuild confirmation.
         library = _library_status(existing_cfg)
-        needs_rebuild = _needs_rebuild_confirmation(server_id, user_id, library)
+        needs_rebuild = _needs_rebuild_confirmation(
+            server_id, user_id, _confirmation_library(library, existing_cfg)
+        )
         if needs_rebuild and not _yesno(
             "Existing library belongs to another server or user",
             "The current Kodi library and map are left in place until a "

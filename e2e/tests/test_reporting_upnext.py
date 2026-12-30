@@ -47,11 +47,13 @@ HEX_PLAY_URL = (
     "plugin://plugin.video.jellykodi/?mode=play"
     "&id=jf-ep-next&resume=false&auto_version=true"
     "&prefer_name=1080p%20AVC%20AAC&prefer_tier=1080&prefer_hdr="
+    "&account_key=jf-server%7Cu1"
 )
 B64_PLAY_URL = (
     "plugin://plugin.video.jellykodi/?mode=play"
     "&id=jf-ep-b64&resume=false&auto_version=true"
     "&prefer_name=4K%20Remux&prefer_tier=2160&prefer_hdr=dolbyvision"
+    "&account_key=jf-server%7Cu1"
 )
 
 
@@ -152,6 +154,7 @@ def _play_info(item_id, name, tier, hdr):
         "force_transcode": False,
         "prefer_name": name,
         "prefer_tier": tier,
+        "account_key": "jf-server|u1",
         "prefer_hdr": hdr,
     }
 

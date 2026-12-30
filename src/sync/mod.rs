@@ -244,18 +244,15 @@ pub fn resolve_startup_server_id(
     if let Some(id) = probed_server_id.filter(|s| !s.is_empty()) {
         return Some(id.to_string());
     }
-    if let Some(id) = MapDb::library_identity(&cfg.map_db_path)
-        .ok()
-        .flatten()
-        .map(|identity| identity.server_id)
-        .filter(|s| !s.is_empty())
+    let configured_id = cfg.server_id.as_deref().filter(|s| !s.is_empty());
+    if let Ok(Some(identity)) = MapDb::library_identity(&cfg.map_db_path)
+        && !identity.server_id.is_empty()
+        && normalize_user_id(&identity.user_id) == normalize_user_id(&cfg.user_id)
+        && configured_id.is_none_or(|id| id == identity.server_id.as_str())
     {
-        return Some(id);
+        return Some(identity.server_id);
     }
-    cfg.server_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    configured_id.map(str::to_string)
 }
 
 async fn resolve_library_identity_check(
@@ -548,7 +545,9 @@ fn undo_video_swap(journal: &PublicationJournal) -> Result<()> {
         if journal.backup_created {
             restore_from_backup(&journal.backup, &journal.target_video)?;
         }
-    } else if journal.target_video.try_exists()? {
+    } else {
+        // Always call the removal helper so an absent target still gets a
+        // durable parent-directory sync before the journal is cleared.
         remove_database_file(&journal.target_video)?;
     }
     Ok(())
@@ -3179,11 +3178,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_server_identity_prefers_probe_then_stored_then_configured() {
+    fn startup_server_identity_prefers_probe_then_matching_stored_then_configured() {
         let temp = tempfile::tempdir().unwrap();
         let map_path = temp.path().join("map.db");
         let cfg = Config {
             server_id: Some("cfg-srv".into()),
+            user_id: "u1".into(),
             map_db_path: map_path.clone(),
             ..Config::default()
         };
@@ -3206,14 +3206,38 @@ mod tests {
         .unwrap();
         assert_eq!(
             resolve_startup_server_id(&cfg, None),
+            Some("cfg-srv".into()),
+            "a conflicting configured server ID wins over the stored ID"
+        );
+        let no_server = Config {
+            server_id: None,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            resolve_startup_server_id(&no_server, None),
             Some("stored-srv".into())
         );
+        let matching = Config {
+            server_id: Some("stored-srv".into()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            resolve_startup_server_id(&matching, None),
+            Some("stored-srv".into())
+        );
+        let other_user = Config {
+            server_id: None,
+            user_id: "u2".into(),
+            ..cfg.clone()
+        };
+        assert_eq!(resolve_startup_server_id(&other_user, None), None);
         assert_eq!(
             resolve_startup_server_id(&cfg, Some("probe-srv")),
             Some("probe-srv".into())
         );
         let no_cfg = Config {
             server_id: None,
+            user_id: "u1".into(),
             map_db_path: temp.path().join("missing.db"),
             ..Config::default()
         };

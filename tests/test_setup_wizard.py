@@ -308,10 +308,13 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["app_password"], "")
         self.assertEqual(stored["access_token"], "tok-1")
         self.assertTrue(stored["pending_library_rebuild"])
-        self.assertTrue(stored["pending_library_rebuild_generation"])
+        generation = stored["pending_library_rebuild_generation"]
+        self.assertTrue(generation)
         self.assertTrue(self.config_store.config_complete(stored))
         self.assertEqual(stored, cfg)
 
+        # A repeated save for the same target keeps the pending rebuild and its
+        # generation until the daemon acknowledges it.
         self.config_store.save_setup_result(
             "https://jf.test/",
             "srv-1",
@@ -324,8 +327,26 @@ class SetupWizardTest(unittest.TestCase):
             addon=self.addon,
         )
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
-        self.assertNotIn("pending_library_rebuild", stored)
-        self.assertNotIn("pending_library_rebuild_generation", stored)
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertEqual(stored["pending_library_rebuild_generation"], generation)
+        self.assertEqual(stored["username"], "")
+        self.assertEqual(stored["app_password"], "")
+
+        # A new rebuild request replaces the generation.
+        self.config_store.save_setup_result(
+            "https://jf.test/",
+            "srv-1",
+            {"access_token": "tok-1", "user_id": "u1"},
+            keep_account=False,
+            store_password=True,
+            username="alice",
+            password="",
+            rebuild_library=True,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertNotEqual(stored["pending_library_rebuild_generation"], generation)
 
     def test_token_cache_path_falls_back_only_for_empty_setting(self):
         default = os.path.join(self.profile, "token_cache.json")
@@ -536,6 +557,75 @@ class SetupWizardTest(unittest.TestCase):
         self.settings["user_id"] = "u2"
         cfg = self.config_store.build_addon_config(self.addon)
         self.assertNotIn("pending_library_rebuild", cfg)
+
+    def test_wizard_confirms_account_change_when_map_missing(self):
+        self.config_store.write_config(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-A",
+                "user_id": "u-A",
+                "access_token": "tok-A",
+                "device_id": "dev",
+            },
+            self.config_path,
+            self.addon,
+        )
+        server = {"id": "srv-B", "name": "B", "server_name": "B"}
+        selected = {
+            "kind": "password",
+            "result": {
+                "access_token": "tok-B",
+                "user_id": "u-B",
+                "server_id": "srv-B",
+            },
+            "username": "bob",
+            "password": "pw",
+            "store_password": True,
+        }
+        missing = {"present": False, "count": 0, "server_id": None, "user_id": None}
+        with patch.object(
+            self.wizard,
+            "_probe_flow",
+            return_value=("https://jf.test", server, True, False),
+        ), patch.object(
+            self.wizard, "_library_status", return_value=missing
+        ), patch.object(
+            self.wizard, "_choose_auth", return_value=selected
+        ), patch.object(self.wizard, "_yesno", return_value=False) as yesno, patch.object(
+            self.wizard.addon_config, "save_setup_result"
+        ) as save:
+            self.assertFalse(self.wizard.run_wizard())
+            yesno.assert_called_once()
+            save.assert_not_called()
+
+    def test_wizard_first_time_missing_map_saves_without_confirmation(self):
+        server = {"id": "srv-A", "name": "A", "server_name": "A"}
+        selected = {
+            "kind": "password",
+            "result": {
+                "access_token": "tok",
+                "user_id": "u1",
+                "server_id": "srv-A",
+            },
+            "username": "alice",
+            "password": "pw",
+            "store_password": True,
+        }
+        missing = {"present": False, "count": 0, "server_id": None, "user_id": None}
+        with patch.object(
+            self.wizard,
+            "_probe_flow",
+            return_value=("https://jf.test", server, True, False),
+        ), patch.object(
+            self.wizard, "_library_status", return_value=missing
+        ), patch.object(
+            self.wizard, "_choose_auth", return_value=selected
+        ), patch.object(self.wizard, "_yesno") as yesno, patch.object(
+            self.wizard.addon_config, "save_setup_result"
+        ) as save:
+            self.assertTrue(self.wizard.run_wizard())
+            yesno.assert_not_called()
+            save.assert_called_once()
 
     def test_password_login_timeout_covers_auth_and_probe(self):
         with patch.object(self.wizard, "_public_users", return_value=[]), patch.object(
