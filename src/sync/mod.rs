@@ -523,26 +523,26 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
             warn!("recovering interrupted/rolled-back library publication");
             undo_video_swap(&journal)?;
             cleanup_publication_staging(&journal);
-            remove_publication_journal(&journal_path);
+            remove_publication_journal_checked(&journal_path)?;
         }
         PublicationPhase::VideoInstalled => {
             if map_live {
                 info!(publication_id = %journal.publication_id, "library publication already completed; clearing journal");
                 cleanup_publication_staging(&journal);
-                remove_publication_journal(&journal_path);
+                remove_publication_journal_checked(&journal_path)?;
             } else if journal.staging_map.try_exists()? {
                 match publish_staged_file(&journal.staging_map, &cfg.map_db_path) {
                     Ok(()) => {
                         info!(publication_id = %journal.publication_id, "completed interrupted map publication");
                         cleanup_publication_staging(&journal);
-                        remove_publication_journal(&journal_path);
+                        remove_publication_journal_checked(&journal_path)?;
                     }
                     Err(e) => {
                         warn!("interrupted map publication failed ({e}); rolling back video database");
                         begin_rollback(&journal_path, &mut journal)?;
                         undo_video_swap(&journal)?;
                         cleanup_publication_staging(&journal);
-                        remove_publication_journal(&journal_path);
+                        remove_publication_journal_checked(&journal_path)?;
                     }
                 }
             } else {
@@ -552,7 +552,7 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
                 }
                 undo_video_swap(&journal)?;
                 cleanup_publication_staging(&journal);
-                remove_publication_journal(&journal_path);
+                remove_publication_journal_checked(&journal_path)?;
             }
         }
     }
@@ -4932,6 +4932,52 @@ mod tests {
         assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
         assert!(!journal.staging_video.exists());
         assert!(!journal.staging_map.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_journal_removal_failure_keeps_recovery_pending_until_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let map_dir = temp.path().join("map");
+        let video_dir = temp.path().join("video");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::create_dir_all(&video_dir).unwrap();
+        let map_path = map_dir.join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        // Pre-create the publication lock so a read-only map dir still allows
+        // lock acquisition while blocking journal removal.
+        std::fs::write(publication_lock_path(&map_path), b"").unwrap();
+        let journal = PublicationJournal {
+            publication_id: "recovery-remove-fail".into(),
+            phase: PublicationPhase::Prepared,
+            target_video: video_dir.join("MyVideos150.db"),
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup: temp.path().join("bak.db"),
+            target_existed: false,
+            backup_created: false,
+        };
+        write_publication_journal(&journal_path, &journal).unwrap();
+
+        let mut perms = std::fs::metadata(&map_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&map_dir, perms).unwrap();
+
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert!(recover_unfinished_publication(&cfg).is_err());
+        assert!(journal_path.exists(), "journal must remain for retry");
+
+        let mut perms = std::fs::metadata(&map_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&map_dir, perms).unwrap();
+        recover_unfinished_publication(&cfg).unwrap();
+        assert!(!journal_path.exists());
     }
 
     #[test]
