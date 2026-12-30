@@ -118,6 +118,15 @@ async fn handle_client(
     Ok(())
 }
 
+fn ensure_no_library_transition(state: &AppState, action: &str) -> Result<()> {
+    if state.library_transition_pending() {
+        return Err(JellyError::Other(format!(
+            "library rebuild in progress; retry {action} after setup completes"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
@@ -127,14 +136,17 @@ pub async fn dispatch(
         return Ok(widgets::widget_payload(state, name.trim()).await);
     }
     if let Some(term) = line.strip_prefix("SEARCH ") {
+        ensure_no_library_transition(state, "search")?;
         let items = widgets::search_items(client, state, term.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
     if let Some(id) = line.strip_prefix("BROWSE ") {
+        ensure_no_library_transition(state, "browse")?;
         let items = widgets::browse_items(client, id.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
     if let Some(rest) = line.strip_prefix("PLAY ") {
+        ensure_no_library_transition(state, "playback")?;
         let mut parts = rest.split_whitespace();
         let id = parts.next().unwrap_or("");
         let source = parts.next();
@@ -184,6 +196,7 @@ pub async fn dispatch(
         }));
     }
     if let Some(rest) = line.strip_prefix("NEXT ") {
+        ensure_no_library_transition(state, "next episode")?;
         let mut parts = rest.split_whitespace();
         let item_id = parts.next().unwrap_or("");
         let series_id = parts.next().unwrap_or("");
@@ -194,10 +207,12 @@ pub async fn dispatch(
         }));
     }
     if let Some(id) = line.strip_prefix("PLAYED ") {
+        ensure_no_library_transition(state, "played update")?;
         client.mark_played(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
     if let Some(id) = line.strip_prefix("FAVORITE ") {
+        ensure_no_library_transition(state, "favorite update")?;
         client.mark_favorite(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
@@ -251,10 +266,30 @@ pub async fn handle_event(
         .to_string();
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
+    let account_key = v
+        .get("account_key")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
 
     info!(
         "ipc event={event} item={item_id} psid={play_session_id} method={play_method} pos={pos:.1}s dur={duration:.1}s"
     );
+
+    if state.library_transition_pending() {
+        info!(event, item_id, "ignoring account-bound playback event during library transition");
+        return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+    }
+    if !account_key.is_empty() && account_key != client.account_key() {
+        info!(
+            event,
+            item_id,
+            %account_key,
+            expected = %client.account_key(),
+            "ignoring stale playback event from superseded account"
+        );
+        return Ok(json!({"ok": true, "ignored": "stale_account"}));
+    }
 
     match event {
         "started" => {

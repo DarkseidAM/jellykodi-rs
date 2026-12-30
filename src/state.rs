@@ -236,6 +236,10 @@ pub struct AppState {
     pub shutdown_notify: Notify,
     /// True while a blocking staging-to-live DB swap is in progress.
     swap_in_flight: AtomicBool,
+    /// True while the library belongs to a different account/identity than the
+    /// configured one, or a rebuild transition is pending. Account-bound IPC is
+    /// gated and stale playback events are discarded until the pair is consistent.
+    library_transition_pending: AtomicBool,
     swap_done: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
@@ -317,6 +321,7 @@ impl AppState {
             shutdown: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             swap_in_flight: AtomicBool::new(false),
+            library_transition_pending: AtomicBool::new(false),
             swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
@@ -629,6 +634,14 @@ impl AppState {
 
     pub fn is_playing(&self) -> bool {
         self.playing.load(Ordering::SeqCst)
+    }
+
+    pub fn set_library_transition_pending(&self, v: bool) {
+        self.library_transition_pending.store(v, Ordering::SeqCst);
+    }
+
+    pub fn library_transition_pending(&self) -> bool {
+        self.library_transition_pending.load(Ordering::SeqCst)
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {

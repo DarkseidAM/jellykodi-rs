@@ -90,3 +90,44 @@ async fn malformed_event_json_returns_error_and_keeps_state() {
         .expect("state survives the malformed event");
     assert!(status.to_string().contains("\"online\""), "{status}");
 }
+
+#[tokio::test]
+async fn library_transition_gates_playback_events_and_actions() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    state.set_library_transition_pending(true);
+    let reply = ipc::dispatch(
+        "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":0.0}",
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+    assert!(mock.paths().is_empty(), "no account-bound request: {:?}", mock.paths());
+
+    for line in [
+        "PLAY list-movie",
+        "PLAYED list-movie",
+        "FAVORITE list-movie",
+        "NEXT list-movie series-1",
+    ] {
+        let err = ipc::dispatch(line, &client, &state).await.unwrap_err();
+        assert!(
+            err.to_string().contains("library rebuild in progress"),
+            "{line}: {err}"
+        );
+    }
+    assert!(mock.paths().is_empty());
+
+    state.set_library_transition_pending(false);
+    let reply = ipc::dispatch(
+        "EVENT {\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"other|u1\"}",
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ignored"], "stale_account");
+    assert!(mock.paths().is_empty(), "stale event must not reach the new client");
+}

@@ -481,14 +481,19 @@ pub async fn quick_connect_poll(
         .headers(no_token_headers(&dev)?)
         .send()
         .await
-        .map_err(|e| SetupError::new("server_unreachable", format!("Server unreachable: {e}")))?;
+        .map_err(|_| SetupError::new("server_unreachable", "The server is unreachable."))?;
     if !resp.status().is_success() {
         return Err(status_error(resp.status(), "Quick Connect status"));
     }
     let parsed: QuickConnectRaw = resp
         .json()
         .await
-        .map_err(|e| SetupError::new("invalid_response", format!("Quick Connect: {e}")))?;
+        .map_err(|_| {
+            SetupError::new(
+                "invalid_response",
+                "Quick Connect status check returned an invalid response.",
+            )
+        })?;
     Ok(parsed.authenticated)
 }
 
@@ -552,17 +557,42 @@ async fn wait_for_quick_connect(
     timeout: Duration,
 ) -> SetupResult<SetupAuth> {
     let deadline = Instant::now() + timeout;
+    let timeout_err = || {
+        SetupError::new(
+            "timeout",
+            "Quick Connect timed out. Start the wizard again to get a new code.",
+        )
+    };
     loop {
-        if Instant::now() >= deadline {
-            return Err(SetupError::new(
-                "timeout",
-                "Quick Connect timed out. Start the wizard again to get a new code.",
-            ));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_err());
         }
-        if quick_connect_poll(base, device_id, device_name, &prompt.secret).await? {
-            return quick_connect_exchange(base, device_id, device_name, &prompt.secret).await;
+        let authenticated = tokio::time::timeout(
+            remaining,
+            quick_connect_poll(base, device_id, device_name, &prompt.secret),
+        )
+        .await
+        .map_err(|_| timeout_err())??;
+        if authenticated {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_err());
+            }
+            return match tokio::time::timeout(
+                remaining,
+                quick_connect_exchange(base, device_id, device_name, &prompt.secret),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(timeout_err()),
+            };
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_err());
+        }
         tokio::time::sleep(remaining.min(Duration::from_secs(1))).await;
     }
 }
@@ -578,7 +608,7 @@ pub async fn library_status(map_db: &Path) -> SetupResult<Value> {
             "server_url": Value::Null,
         }));
     }
-    let count = MapDb::count(map_db)
+    let count = MapDb::map_row_count(map_db)
         .map_err(|e| SetupError::new("library_read_failed", format!("Library read failed: {e}")))?;
     let identity = MapDb::library_identity(map_db)
         .map_err(|e| SetupError::new("library_read_failed", format!("Library read failed: {e}")))?;
@@ -907,5 +937,87 @@ mod tests {
         assert_eq!(servers[0].name, "Test Server");
         assert_eq!(servers[0].id, "srv-1");
         assert_eq!(servers[0].address, "http://127.0.0.1:8096");
+    }
+
+    #[tokio::test]
+    async fn quick_connect_poll_error_does_not_expose_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let secret = "super-secret-quick-connect";
+        for malformed in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                if malformed {
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnot",
+                        )
+                        .await;
+                } else {
+                    drop(stream);
+                }
+            });
+            let err = quick_connect_poll(
+                &format!("http://{addr}"),
+                "device-1",
+                "CoreELEC",
+                secret,
+            )
+            .await
+            .unwrap_err();
+            let emitted = json!({
+                "event": "error",
+                "code": err.code,
+                "message": err.message,
+            })
+            .to_string();
+            assert!(!emitted.contains(secret), "secret leaked: {emitted}");
+            assert!(!err.message.contains(secret));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_connect_wait_bounds_stalled_poll_by_deadline() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    drop(stream);
+                });
+            }
+        });
+        let prompt = QuickConnectPrompt {
+            code: "000001".to_string(),
+            secret: "sec".to_string(),
+        };
+        let started = Instant::now();
+        let err = wait_for_quick_connect(
+            &format!("http://{addr}"),
+            "device-1",
+            "CoreELEC",
+            &prompt,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "pairing exceeded its deadline: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 }

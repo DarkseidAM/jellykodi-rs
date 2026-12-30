@@ -106,6 +106,9 @@ pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJe
 }
 
 pub fn mock_response(line: &str) -> String {
+    if line.contains("/System/Info/Public") {
+        return json!({"Id": "mock-server", "ServerName": "Mock Server"}).to_string();
+    }
     if line.contains("/Persons") {
         return json!({"Items": [{"Id": "person1", "Name": "Actor", "Type": "Person"}]})
             .to_string();

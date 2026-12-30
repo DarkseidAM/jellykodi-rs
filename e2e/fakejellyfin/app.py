@@ -692,7 +692,6 @@ async def authenticate_by_name(request: web.Request) -> web.Response:
     pw = body.get("Pw")
     if (
         not fake.auth_username
-        or not fake.auth_app_password
         or username != fake.auth_username
         or pw != fake.auth_app_password
     ):

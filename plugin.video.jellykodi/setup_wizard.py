@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
+from urllib.parse import urlparse
 
 import xbmc
 import xbmcaddon
@@ -45,6 +46,25 @@ def _normalize_url(url: str) -> str:
 
 def _normalize_user_id(value: str) -> str:
     return (value or "").replace("-", "").replace("{", "").replace("}", "").lower()
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlparse(url or "")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not hostname:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return (parsed.scheme, hostname.lower(), port)
+
+
+def _same_origin(existing_url: str, new_url: str) -> bool:
+    existing = _url_origin(existing_url)
+    return existing is not None and existing == _url_origin(new_url)
 
 
 def _helper(args: list[str], input_data: str | None = None, timeout: float = 30.0) -> object:
@@ -241,12 +261,13 @@ def _map_db_path(existing_cfg: dict) -> str:
 
 def _library_status(existing_cfg: dict) -> dict:
     map_db = _map_db_path(existing_cfg)
-    try:
-        status = _helper(["library", "--map-db", map_db])
-    except WizardError as exc:
-        _log(f"library status failed: {exc.message}")
-        return {}
-    return status if isinstance(status, dict) else {}
+    status = _helper(["library", "--map-db", map_db])
+    if not isinstance(status, dict):
+        raise WizardError(
+            "library_read_failed",
+            "Could not inspect the existing library. Setup stopped before saving any changes.",
+        )
+    return status
 
 
 def _progress_canceled(progress) -> bool:
@@ -263,23 +284,36 @@ def _progress_canceled(progress) -> bool:
 
 
 def _keep_account_available(
-    existing_cfg: dict, server: dict, library: dict
+    existing_cfg: dict,
+    server: dict,
+    library: dict,
+    url: str,
+    password_storable: bool,
 ) -> bool:
     existing_server_id = existing_cfg.get("server_id") or library.get("server_id")
     if not existing_server_id or existing_server_id != server.get("id"):
         return False
+    # A self-reported public server ID is not proof that a different origin owns
+    # the existing credentials; only keep the account on the already-trusted origin.
+    if not _same_origin(existing_cfg.get("server_url") or "", url):
+        return False
     user_id = existing_cfg.get("user_id") or ""
     if not user_id:
         return False
-    has_token = bool(
-        existing_cfg.get("access_token")
-        or addon_config.read_cached_token()
-        or (
-            existing_cfg.get("username")
-            and existing_cfg.get("app_password")
-        )
+    cached = addon_config.resolve_keep_token(
+        existing_cfg,
+        url,
+        str(server.get("id") or ""),
+        user_id,
     )
-    return has_token
+    has_stored_token = bool(existing_cfg.get("access_token") or cached)
+    if not password_storable:
+        # The selected transport cannot retain credentials, so an address-only
+        # edit is only safe when an eligible token already exists.
+        return has_stored_token
+    return has_stored_token or bool(
+        existing_cfg.get("username") and existing_cfg.get("app_password")
+    )
 
 
 def _quick_connect(
@@ -366,7 +400,8 @@ def _quick_connect(
                         progress.update(
                             0,
                             f"Code: {code}\n\n"
-                            "Enter this code in Jellyfin Quick Connect\n"
+                            "Open Settings → Quick Connect in a signed-in "
+                            "Jellyfin client (such as Jellyfin Web) and enter this code\n"
                             f"{url}",
                         )
                     except Exception:
@@ -491,7 +526,9 @@ def _choose_auth(
     existing_cfg: dict,
     library: dict,
 ) -> dict | None:
-    keep_available = _keep_account_available(existing_cfg, server, library)
+    keep_available = _keep_account_available(
+        existing_cfg, server, library, url, password_storable
+    )
     options = []
     if keep_available:
         options.append("Update server address only (keep account)")
@@ -505,14 +542,16 @@ def _choose_auth(
     if selected == "Cancel":
         return None
     if selected.startswith("Update server address"):
-        token = (
-            existing_cfg.get("access_token")
-            or addon_config.read_cached_token()
-            or ""
-        )
+        user_id = existing_cfg.get("user_id") or ""
+        token = addon_config.resolve_keep_token(
+            existing_cfg,
+            url,
+            str(server.get("id") or existing_cfg.get("server_id") or ""),
+            user_id,
+        ) or existing_cfg.get("access_token") or ""
         result = {
             "access_token": token,
-            "user_id": existing_cfg.get("user_id") or "",
+            "user_id": user_id,
             "user_name": "",
             "server_id": server.get("id") or "",
             "server_name": server.get("server_name") or "",
@@ -597,11 +636,10 @@ def run_wizard() -> bool:
             store_password=bool(selected["store_password"]),
             username=selected["username"],
             password=selected["password"],
+            rebuild_library=needs_rebuild,
             restart=False,
             addon=addon,
         )
-        if needs_rebuild:
-            _helper(["mark-rebuild", "--map-db", _map_db_path(existing_cfg)])
         addon_config.request_restart(addon)
         try:
             xbmcgui.Dialog().notification(
@@ -619,6 +657,10 @@ def run_wizard() -> bool:
     except WizardError as exc:
         _log(f"setup failed code={exc.code}: {exc.message}", getattr(xbmc, "LOGERROR", None))
         _show_error(exc.message)
+        return False
+    except ValueError as exc:
+        _log(f"setup rejected: {exc}", getattr(xbmc, "LOGERROR", None))
+        _show_error(str(exc))
         return False
     except Exception as exc:
         _log(f"setup crashed: {exc}", getattr(xbmc, "LOGERROR", None))

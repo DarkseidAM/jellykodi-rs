@@ -59,15 +59,18 @@ async fn main() {
         tracing::warn!("initial token acquisition failed: {e}");
     }
 
-    let initial_online = match client.ping().await {
-        Ok(()) => {
+    let (initial_online, probed_server_id) = match client.public_server_info().await {
+        Ok(info) => {
             info!("jellyfin reachable");
-            true
+            (
+                true,
+                (!info.id.is_empty()).then_some(info.id),
+            )
         }
         Err(e) => {
             error!("jellyfin ping failed: {e}");
             // Continue — offline browse still useful once DB exists.
-            false
+            (false, None)
         }
     };
 
@@ -77,6 +80,14 @@ async fn main() {
         kodi_db_dir: cfg.kodi_db_dir.clone(),
         map_db_path: cfg.map_db_path.clone(),
     });
+    if !args.ipc_only {
+        // Establish the transition state before serving account-bound IPC so a
+        // playback event from the previous account cannot reach the new client.
+        state.set_library_transition_pending(sync::identity_transition_required(
+            &cfg,
+            probed_server_id.as_deref(),
+        ));
+    }
 
     let sock = cfg.socket_path.clone();
     let allow_other_uid = cfg.ipc_allow_other_uid;

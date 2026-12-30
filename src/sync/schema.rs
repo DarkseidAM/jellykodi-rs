@@ -3,7 +3,7 @@ use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
 use rusqlite::{Connection, params};
 use rustc_hash::FxHashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Real CoreELEC / Kodi 22 `MyVideos149` schema (tables + indexes + version row).
 /// Slimmer hand-rolled schemas lack `version` and cause Kodi to error on open.
@@ -2103,7 +2103,12 @@ fn backup_sqlite(src_path: &Path, dst_path: &Path, timeout: std::time::Duration)
 /// Snapshot `target` through SQLite into a fresh temp file and atomically replace `bak`
 /// so any old `.bak` inode still held open by Kodi is never truncated in place.
 fn snapshot_to_backup(target: &Path, bak: &Path) -> Result<()> {
-    let tmp = target.with_extension("db.jellykodi.bak.tmp");
+    let parent = bak.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        bak.file_name().and_then(|n| n.to_str()).unwrap_or("jellykodi.bak"),
+        uuid::Uuid::new_v4().simple()
+    ));
     let _ = std::fs::remove_file(&tmp);
     if let Err(e) = backup_sqlite(target, &tmp, std::time::Duration::from_secs(15)) {
         let _ = std::fs::remove_file(&tmp);
@@ -2119,6 +2124,119 @@ fn snapshot_to_backup(target: &Path, bak: &Path) -> Result<()> {
     }
     if let Some(parent) = bak.parent() {
         std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Copy `src` into a temp file beside `dst`, fsync it, then atomically rename over `dst`.
+/// The live destination path is never absent and is untouched if the copy or rename fails.
+fn copy_replace_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("jellykodi.tmp"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| -> Result<()> {
+        std::fs::copy(src, &tmp)?;
+        std::fs::File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, dst)?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn remove_db_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(sidecar);
+    }
+}
+
+/// Path for the pre-swap recovery snapshot. Address edits share the normal
+/// `.jellykodi.bak`; an identity-switch rebuild uses a distinct path so an older
+/// user recovery point in `.jellykodi.bak` is preserved.
+pub fn swap_backup_path(target: &Path, identity_switch: bool) -> PathBuf {
+    if identity_switch {
+        target.with_extension("db.jellykodi.identity.bak")
+    } else {
+        target.with_extension("db.jellykodi.bak")
+    }
+}
+
+/// Restore `target` from a pre-swap recovery snapshot. Prefers the online backup
+/// API so an open Kodi reader sees the old data in place, then falls back to an
+/// atomic copy-replace.
+pub fn restore_from_backup(backup: &Path, target: &Path) -> Result<()> {
+    if backup_sqlite(backup, target, std::time::Duration::from_secs(15)).is_ok() {
+        let _ = checkpoint_target(target);
+        return Ok(());
+    }
+    copy_replace_atomic(backup, target)?;
+    remove_db_sidecars(target);
+    Ok(())
+}
+
+/// Parameters for building a staged replacement map database.
+pub struct MapRebuildPlan<'a> {
+    pub count: u64,
+    pub rows: &'a [MapEntry],
+    pub siblings: &'a [(String, String)],
+    pub sibling_map_complete: bool,
+    pub delta_boundary: &'a str,
+    pub identity: Option<&'a LibraryIdentity>,
+}
+
+/// Build a complete replacement map database at `staging` (in the same directory
+/// as `live` so it can be published with one atomic rename), seeded from the live
+/// map when present. Any failure leaves the live map untouched.
+pub fn stage_map_rebuild(live: &Path, staging: &Path, plan: &MapRebuildPlan<'_>) -> Result<()> {
+    let parent = staging
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let _ = std::fs::remove_file(staging);
+    remove_db_sidecars(staging);
+    if live.try_exists()? {
+        backup_sqlite(live, staging, std::time::Duration::from_secs(15))?;
+    }
+    MapDb::rebuild_and_finalize_inner(
+        staging,
+        plan.count,
+        plan.rows,
+        plan.siblings,
+        plan.sibling_map_complete,
+        plan.delta_boundary,
+        plan.identity,
+    )?;
+    {
+        let conn = Connection::open(staging)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+    }
+    remove_db_sidecars(staging);
+    std::fs::File::open(staging)?.sync_all()?;
+    Ok(())
+}
+
+/// Publish a staged replacement file over `target` with one atomic rename.
+/// The previous file remains at `target` if the rename fails.
+pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
+    std::fs::rename(staging, target)?;
+    remove_db_sidecars(target);
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -2161,6 +2279,16 @@ impl From<SwapError> for JellyError {
 /// (or freshly created), or `Ok(false)` when it fell back to a file rename (Kodi
 /// needs a restart to reopen the new inode).
 pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<bool, SwapError> {
+    swap_into_place_with_backup(staging, target, None)
+}
+
+/// Like [`swap_into_place`], but writes the pre-swap recovery snapshot to `backup`
+/// when supplied (defaults to `.jellykodi.bak`).
+pub fn swap_into_place_with_backup(
+    staging: &Path,
+    target: &Path,
+    backup: Option<&Path>,
+) -> std::result::Result<bool, SwapError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| SwapError::Refused(e.into()))?;
     }
@@ -2170,7 +2298,9 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<boo
         if let Err(e) = checkpoint_target(target) {
             tracing::debug!("pre-swap wal checkpoint skipped ({e})");
         }
-        let bak = target.with_extension("db.jellykodi.bak");
+        let bak = backup
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| swap_backup_path(target, false));
         snapshot_to_backup(target, &bak).map_err(|e| {
             tracing::warn!(
                 "recovery backup of {} to {} failed ({e}); aborting swap",
@@ -2203,14 +2333,26 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<boo
             }
             Err(e) => {
                 tracing::warn!(
-                    "in-place sqlite backup into {} failed ({e}); falling back to rename swap",
+                    "in-place sqlite backup into {} failed ({e}); falling back to atomic file replacement",
                     target.display()
                 );
-                let _ = std::fs::rename(target, &bak);
-                std::fs::rename(staging, target)
-                    .map_err(|e| SwapError::NeedsRestart(e.into()))?;
-                let _ = std::fs::remove_file(format!("{}-wal", target.display()));
-                let _ = std::fs::remove_file(format!("{}-shm", target.display()));
+                // Never move the live database away first: rename directly over the
+                // target (atomic on the same filesystem), or copy to a temp file in the
+                // target directory and atomically rename that. Either failure leaves the
+                // old database at its original path.
+                let install_result = match std::fs::rename(staging, target) {
+                    Ok(()) => Ok(()),
+                    Err(rename_err) => {
+                        copy_replace_atomic(staging, target).map_err(|copy_err| {
+                            crate::error::JellyError::Other(format!(
+                                "in-place swap failed ({e}); rename failed ({rename_err}); temp copy failed ({copy_err})"
+                            ))
+                        })
+                    }
+                };
+                install_result.map_err(SwapError::Refused)?;
+                let _ = std::fs::remove_file(staging);
+                remove_db_sidecars(target);
                 if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
                     && let Err(fsync_err) = std::fs::File::open(parent).and_then(|f| f.sync_all())
                 {
@@ -2223,9 +2365,12 @@ pub fn swap_into_place(staging: &Path, target: &Path) -> std::result::Result<boo
             }
         }
     }
-    std::fs::rename(staging, target).map_err(|e| SwapError::Refused(e.into()))?;
-    let _ = std::fs::remove_file(format!("{}-wal", target.display()));
-    let _ = std::fs::remove_file(format!("{}-shm", target.display()));
+    match std::fs::rename(staging, target) {
+        Ok(()) => {}
+        Err(_) => copy_replace_atomic(staging, target).map_err(SwapError::Refused)?,
+    }
+    let _ = std::fs::remove_file(staging);
+    remove_db_sidecars(target);
     Ok(true)
 }
 
@@ -3361,10 +3506,16 @@ impl MapDb {
         {
             return Ok(n);
         }
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM map", [], |r| r.get(0))
-            .unwrap_or(0);
-        Ok(n as u64)
+        match conn.query_row("SELECT COUNT(*) FROM map", [], |r| r.get::<_, i64>(0)) {
+            Ok(n) => Ok(n.max(0) as u64),
+            // A DB without a map table is an empty population, not an error.
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                Ok(0)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Current population from the live `map` table. Deltas keep this current, whereas
@@ -5879,6 +6030,163 @@ mod tests {
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(title, "Original");
+    }
+
+    #[test]
+    fn identity_swap_backup_preserves_default_bak_on_success_and_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let default_bak = swap_backup_path(&target, false);
+        let identity_bak = swap_backup_path(&target, true);
+        assert_ne!(default_bak, identity_bak);
+
+        let mut old_conn = open_fresh_db(&target).unwrap();
+        old_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+                [],
+            )
+            .unwrap();
+        finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+        std::fs::write(&default_bak, b"older-user-recovery-point").unwrap();
+
+        // Failure while writing the identity-specific snapshot must not touch `.jellykodi.bak`.
+        let mut stg_fail = open_fresh_db(&temp.path().join("stg_fail.db")).unwrap();
+        stg_fail
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+                [],
+            )
+            .unwrap();
+        finalize_staging_db(&mut stg_fail).unwrap();
+        drop(stg_fail);
+        std::fs::create_dir_all(&identity_bak).unwrap();
+        std::fs::write(identity_bak.join("blocker"), b"x").unwrap();
+        let failed_staging = temp.path().join("stg_fail.db");
+        assert!(
+            swap_into_place_with_backup(&failed_staging, &target, Some(&identity_bak)).is_err()
+        );
+        assert_eq!(
+            std::fs::read(&default_bak).unwrap(),
+            b"older-user-recovery-point"
+        );
+
+        // Success snapshot goes to the distinct path; the default `.bak` stays intact.
+        std::fs::remove_dir_all(&identity_bak).unwrap();
+        let mut stg_conn = open_fresh_db(&staging).unwrap();
+        stg_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+                [],
+            )
+            .unwrap();
+        finalize_staging_db(&mut stg_conn).unwrap();
+        drop(stg_conn);
+        assert!(swap_into_place_with_backup(&staging, &target, Some(&identity_bak)).unwrap());
+        assert_eq!(
+            std::fs::read(&default_bak).unwrap(),
+            b"older-user-recovery-point"
+        );
+        let backed_up: String = Connection::open(&identity_bak)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(backed_up, "Original");
+    }
+
+    #[test]
+    fn replacement_failure_leaves_live_database_at_original_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        std::fs::write(&target, b"live-database").unwrap();
+        let missing = temp.path().join("missing-staging.db");
+        let err = copy_replace_atomic(&missing, &target).unwrap_err();
+        assert!(err.to_string().contains("io") || !err.to_string().is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"live-database");
+        let leftover: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(".tmp."))
+            })
+            .collect();
+        assert!(leftover.is_empty(), "temp replacement file left behind");
+    }
+
+    #[test]
+    fn staged_map_rebuild_publishes_atomically_and_preserves_live_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("jellykodi_map.db");
+        let identity = LibraryIdentity {
+            server_id: "srv-old".into(),
+            user_id: "u1".into(),
+            server_url: "https://old.test".into(),
+        };
+        let old_rows = vec![MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &live,
+            1,
+            &old_rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+
+        let staging = temp.path().join("map.staging.db");
+        let new_identity = LibraryIdentity {
+            server_id: "srv-new".into(),
+            user_id: "u2".into(),
+            server_url: "https://new.test".into(),
+        };
+        let new_rows = vec![MapEntry {
+            jellyfin_id: "new".into(),
+            kind: "movie".into(),
+            kodi_id: 2,
+            file_id: 2,
+        }];
+        stage_map_rebuild(
+            &live,
+            &staging,
+            &MapRebuildPlan {
+                count: 1,
+                rows: &new_rows,
+                siblings: &[],
+                sibling_map_complete: false,
+                delta_boundary: "2026-02-01T00:00:00Z",
+                identity: Some(&new_identity),
+            },
+        )
+        .unwrap();
+        assert!(MapDb::lookup(&live, "old").unwrap().is_some());
+        assert!(MapDb::lookup(&live, "new").unwrap().is_none());
+        assert_eq!(
+            MapDb::library_identity(&live).unwrap(),
+            Some(identity.clone())
+        );
+
+        // Missing staging fails without disturbing the live map.
+        let missing = temp.path().join("missing-map.db");
+        assert!(publish_staged_file(&missing, &live).is_err());
+        assert!(MapDb::lookup(&live, "old").unwrap().is_some());
+
+        publish_staged_file(&staging, &live).unwrap();
+        assert!(MapDb::lookup(&live, "old").unwrap().is_none());
+        assert!(MapDb::lookup(&live, "new").unwrap().is_some());
+        assert_eq!(
+            MapDb::library_identity(&live).unwrap(),
+            Some(new_identity)
+        );
     }
 
     #[test]

@@ -10,9 +10,11 @@ use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use schema::{
-    FkCache, LibraryIdentity, MapDb, apply_item_userdata, bulk_insert_items, delete_mapped,
-    finalize_staging_db, insert_live_items, open_staging_db, refresh_item_versions,
-    replace_boxset_membership, rewrite_art_urls_in_place, swap_into_place,
+    FkCache, LibraryIdentity, MapDb, MapRebuildPlan, apply_item_userdata, bulk_insert_items,
+    delete_mapped, finalize_staging_db, insert_live_items, open_staging_db,
+    publish_staged_file, refresh_item_versions, replace_boxset_membership,
+    restore_from_backup, rewrite_art_urls_in_place, stage_map_rebuild, swap_backup_path,
+    swap_into_place_with_backup,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,6 +183,198 @@ impl Drop for BlockingSwapGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentityCheck {
+    Ready,
+    Rebuild(LibraryIdentity),
+    Unresolved,
+}
+
+/// True before serving account-bound IPC when the on-disk library may belong to a
+/// different account/identity than the configured one (or a rebuild is pending).
+/// `probed_server_id` is the current server's public ID when the startup probe
+/// succeeded; it is preferred over `config.server_id` (which may be absent/stale).
+pub fn identity_transition_required(cfg: &Config, probed_server_id: Option<&str>) -> bool {
+    if cfg.pending_library_rebuild {
+        return true;
+    }
+    if MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+    {
+        return true;
+    }
+    match MapDb::map_row_count(&cfg.map_db_path) {
+        Ok(0) => return false,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    match MapDb::library_identity(&cfg.map_db_path) {
+        Ok(Some(stored)) => {
+            if normalize_user_id(&stored.user_id) != normalize_user_id(&cfg.user_id) {
+                return true;
+            }
+            let expected_server_id = probed_server_id
+                .filter(|s| !s.is_empty())
+                .or(cfg.server_id.as_deref().filter(|s| !s.is_empty()));
+            match expected_server_id {
+                Some(server_id) => stored.server_id != server_id,
+                None => true,
+            }
+        }
+        Ok(None) => true,
+        Err(_) => true,
+    }
+}
+
+async fn resolve_library_identity_check(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) -> IdentityCheck {
+    let info = match client.public_server_info().await {
+        Ok(info) => info,
+        Err(e) => {
+            warn!("library identity probe failed: {e}");
+            return IdentityCheck::Unresolved;
+        }
+    };
+    if info.id.is_empty() {
+        warn!("server info missing Id; deferring library identity check");
+        return IdentityCheck::Unresolved;
+    }
+    let current = LibraryIdentity {
+        server_id: info.id,
+        user_id: cfg.user_id.clone(),
+        server_url: cfg.server_url.clone(),
+    };
+    match MapDb::library_identity(&cfg.map_db_path) {
+        Ok(None) => {
+            if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current) {
+                warn!("failed to adopt library identity: {e}");
+                return IdentityCheck::Unresolved;
+            }
+            IdentityCheck::Ready
+        }
+        Ok(Some(stored)) => {
+            let same_user =
+                normalize_user_id(&stored.user_id) == normalize_user_id(&current.user_id);
+            if stored.server_id != current.server_id || !same_user {
+                IdentityCheck::Rebuild(current)
+            } else if stored.server_url != current.server_url && !stored.server_url.is_empty() {
+                match find_or_create_myvideos_path(&cfg.kodi_db_dir)
+                    .and_then(|p| rewrite_art_urls_in_place(&p, &stored.server_url, &current.server_url))
+                {
+                    Ok(updated) => {
+                        info!(
+                            updated,
+                            old = %stored.server_url,
+                            new = %current.server_url,
+                            "rewrote stored art URLs for new server address"
+                        );
+                        if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current) {
+                            warn!("failed to update library server_url: {e}");
+                        } else {
+                            state.bump_library_gen();
+                        }
+                    }
+                    Err(e) => warn!("failed to rewrite art URLs: {e}"),
+                }
+                IdentityCheck::Ready
+            } else {
+                IdentityCheck::Ready
+            }
+        }
+        Err(e) => {
+            warn!("failed to read library identity: {e}");
+            IdentityCheck::Unresolved
+        }
+    }
+}
+
+fn retry_backoff_delay(failures: u32) -> tokio::time::Duration {
+    let shift = failures.saturating_sub(1).min(5);
+    let secs = 3u64.saturating_mul(1u64 << shift).min(60);
+    tokio::time::Duration::from_secs(secs)
+}
+
+fn schedule_transition_retry(
+    state: &Arc<AppState>,
+    failures: &mut u32,
+    retry_at: &mut Option<Instant>,
+) {
+    *failures = failures.saturating_add(1);
+    *retry_at = Some(Instant::now() + retry_backoff_delay(*failures));
+    state.request_resync();
+}
+
+fn clear_rebuild_markers(cfg: &Config) {
+    let _ = MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
+    if let Err(e) = cfg.clear_pending_library_rebuild() {
+        warn!("failed to clear pending library rebuild flag: {e}");
+    }
+}
+
+fn map_rebuild_staging_path(map_path: &Path) -> PathBuf {
+    let file_name = map_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("jellykodi_map.db");
+    map_path.with_file_name(format!(
+        ".{file_name}.rebuild.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// Publish the replacement video DB and map together. If map publishing fails
+/// after the video DB was installed, restore the previous video DB from the
+/// pre-swap snapshot so the pair never stays mismatched.
+fn commit_library_pair(
+    staging_swap: &Path,
+    target_swap: &Path,
+    map_staging: &Path,
+    map_path: &Path,
+    identity_switch: bool,
+    state: &Arc<AppState>,
+) -> Result<bool> {
+    let backup = swap_backup_path(target_swap, identity_switch);
+    let live_updated = match swap_into_place_with_backup(staging_swap, target_swap, Some(&backup))
+    {
+        Ok(true) => true,
+        Ok(false) => {
+            state.needs_restart.store(true, Ordering::SeqCst);
+            false
+        }
+        Err(e) => {
+            if e.needs_restart() {
+                state.needs_restart.store(true, Ordering::SeqCst);
+            }
+            return Err(e.into());
+        }
+    };
+    if let Err(map_err) = publish_staged_file(map_staging, map_path) {
+        return Err(match restore_from_backup(&backup, target_swap) {
+            Ok(()) => {
+                warn!(
+                    "map publish failed after video swap ({map_err}); restored previous Kodi database"
+                );
+                JellyError::Other(format!("map publish failed after video swap: {map_err}"))
+            }
+            Err(restore_err) => {
+                warn!(
+                    "map publish failed after video swap ({map_err}); restoring previous Kodi database failed: {restore_err}"
+                );
+                JellyError::Other(format!(
+                    "map publish failed after video swap ({map_err}); restoring previous Kodi database failed ({restore_err})"
+                ))
+            }
+        });
+    }
+    Ok(live_updated)
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if state.is_shutting_down() {
         info!("sync worker shutting down");
@@ -213,91 +407,64 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         return;
     }
 
-    let map_empty = !cfg.map_db_path.exists() || MapDb::count(&cfg.map_db_path).unwrap_or(0) == 0;
+    let map_empty = if !cfg.map_db_path.exists() {
+        true
+    } else {
+        match MapDb::map_row_count(&cfg.map_db_path) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => {
+                warn!("failed to read library map population: {e}");
+                false
+            }
+        }
+    };
     let mut skip_initial_delta = false;
     let mut force_identity_rebuild = false;
     let mut block_delta = false;
     let mut pending_identity: Option<LibraryIdentity> = None;
+    let mut identity_unresolved = false;
+    let mut transition_retry_at: Option<Instant> = None;
+    let mut transition_retry_failures: u32 = 0;
 
-    let force_rebuild_marker =
-        MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
+    let force_rebuild_marker = cfg.pending_library_rebuild
+        || MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
             .ok()
             .flatten()
             .as_deref()
             == Some("1");
     if !map_empty {
-        match client.public_server_info().await {
-            Ok(info) if !info.id.is_empty() => {
-                let current = LibraryIdentity {
-                    server_id: info.id,
-                    user_id: cfg.user_id.clone(),
-                    server_url: cfg.server_url.clone(),
-                };
-                if force_rebuild_marker {
-                    info!("library rebuild marker present; scheduling staged rebuild");
+        if force_rebuild_marker {
+            // Honor the durable rebuild intent even if the server probe is down;
+            // the identity is resolved lazily by the rebuild itself.
+            info!("library rebuild marker present; scheduling staged rebuild");
+            force_identity_rebuild = true;
+            block_delta = true;
+            skip_initial_delta = true;
+            state.set_library_transition_pending(true);
+        } else {
+            match resolve_library_identity_check(&client, &cfg, &state).await {
+                IdentityCheck::Ready => {
+                    state.set_library_transition_pending(false);
+                }
+                IdentityCheck::Rebuild(identity) => {
+                    info!("library identity changed; scheduling staged rebuild");
                     force_identity_rebuild = true;
                     block_delta = true;
                     skip_initial_delta = true;
-                    pending_identity = Some(current);
-                } else {
-                    match MapDb::library_identity(&cfg.map_db_path) {
-                        Ok(None) => {
-                            if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current)
-                            {
-                                warn!("failed to adopt library identity: {e}");
-                            }
-                        }
-                        Ok(Some(stored)) => {
-                            let same_user = normalize_user_id(&stored.user_id)
-                                == normalize_user_id(&current.user_id);
-                            if stored.server_id != current.server_id || !same_user {
-                                info!(
-                                    old_server_id = %stored.server_id,
-                                    new_server_id = %current.server_id,
-                                    "library identity changed; scheduling staged rebuild"
-                                );
-                                force_identity_rebuild = true;
-                                block_delta = true;
-                                skip_initial_delta = true;
-                                pending_identity = Some(current);
-                            } else if stored.server_url != current.server_url
-                                && !stored.server_url.is_empty()
-                            {
-                                match find_or_create_myvideos_path(&cfg.kodi_db_dir).and_then(
-                                    |p| {
-                                        rewrite_art_urls_in_place(
-                                            &p,
-                                            &stored.server_url,
-                                            &current.server_url,
-                                        )
-                                    },
-                                ) {
-                                    Ok(updated) => {
-                                        info!(
-                                            updated,
-                                            old = %stored.server_url,
-                                            new = %current.server_url,
-                                            "rewrote stored art URLs for new server address"
-                                        );
-                                        if let Err(e) = MapDb::set_library_identity(
-                                            &cfg.map_db_path,
-                                            &current,
-                                        ) {
-                                            warn!("failed to update library server_url: {e}");
-                                        } else {
-                                            state.bump_library_gen();
-                                        }
-                                    }
-                                    Err(e) => warn!("failed to rewrite art URLs: {e}"),
-                                }
-                            }
-                        }
-                        Err(e) => warn!("failed to read library identity: {e}"),
-                    }
+                    pending_identity = Some(identity);
+                    state.set_library_transition_pending(true);
+                }
+                IdentityCheck::Unresolved => {
+                    warn!("library identity unresolved at startup; deferring library writes");
+                    identity_unresolved = true;
+                    block_delta = true;
+                    skip_initial_delta = true;
+                    transition_retry_failures = 1;
+                    transition_retry_at = Some(Instant::now() + retry_backoff_delay(1));
+                    state.set_library_transition_pending(true);
                 }
             }
-            Ok(_) => warn!("server info missing Id; skipping library identity check"),
-            Err(e) => warn!("library identity probe skipped: {e}"),
         }
     }
 
@@ -309,6 +476,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             match full_sync(&client, &cfg, &state).await {
                 Ok(()) => {
+                    clear_rebuild_markers(&cfg);
+                    state.set_library_transition_pending(false);
                     if !state.is_shutting_down() && state.take_delta_pending() {
                         state.delta_notify.notify_one();
                     }
@@ -339,10 +508,24 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     force_identity_rebuild = false;
                     block_delta = false;
                     pending_identity = None;
-                    let _ = MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
+                    transition_retry_at = None;
+                    transition_retry_failures = 0;
+                    clear_rebuild_markers(&cfg);
+                    state.set_library_transition_pending(false);
                 }
                 Err(JellyError::Cancelled) => {
                     info!("identity rebuild cancelled");
+                }
+                Err(e)
+                    if matches!(e, JellyError::Offline) || is_transient_error(&e) =>
+                {
+                    warn!("identity rebuild deferred; will retry: {e}");
+                    state.set_last_error(e.to_string()).await;
+                    schedule_transition_retry(
+                        &state,
+                        &mut transition_retry_failures,
+                        &mut transition_retry_at,
+                    );
                 }
                 Err(e) => {
                     warn!("identity rebuild failed; keeping existing library: {e}");
@@ -434,46 +617,91 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     info!("sync worker shutting down");
                     break;
                 }
-                if state.has_pending_resync()
-                    && !state.syncing.load(Ordering::Relaxed)
-                    && !state.is_playing()
-                {
-                    state.take_pending_resync();
-                    let force = force_identity_rebuild;
-                    let identity = pending_identity.clone();
-                    match full_sync_with_options(&client, &cfg, &state, force, identity).await {
-                        Ok(()) => {
-                            if force {
-                                force_identity_rebuild = false;
+                let retry_ready =
+                    transition_retry_at.is_none_or(|at| Instant::now() >= at);
+                if !state.syncing.load(Ordering::Relaxed) && !state.is_playing() {
+                    if identity_unresolved && retry_ready {
+                        match resolve_library_identity_check(&client, &cfg, &state).await {
+                            IdentityCheck::Ready => {
+                                identity_unresolved = false;
                                 block_delta = false;
-                                pending_identity = None;
-                                let _ =
-                                    MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
-                            }
-                            last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
-                                .ok()
-                                .flatten()
-                                .unwrap_or_else(|| Utc::now().to_rfc3339());
-                            if state.take_delta_pending() {
+                                transition_retry_at = None;
+                                transition_retry_failures = 0;
+                                state.set_library_transition_pending(false);
+                                info!("library identity verified; resuming delta sync");
                                 state.delta_notify.notify_one();
                             }
+                            IdentityCheck::Rebuild(identity) => {
+                                info!("library identity changed; scheduling staged rebuild");
+                                identity_unresolved = false;
+                                force_identity_rebuild = true;
+                                pending_identity = Some(identity);
+                                block_delta = true;
+                                transition_retry_at = None;
+                                state.set_library_transition_pending(true);
+                                state.request_resync();
+                            }
+                            IdentityCheck::Unresolved => {
+                                schedule_transition_retry(
+                                    &state,
+                                    &mut transition_retry_failures,
+                                    &mut transition_retry_at,
+                                );
+                            }
                         }
-                        Err(JellyError::Cancelled) => {
-                            info!("full resync cancelled");
+                    } else if state.has_pending_resync() && retry_ready {
+                        state.take_pending_resync();
+                        let force = force_identity_rebuild;
+                        let identity = pending_identity.clone();
+                        match full_sync_with_options(&client, &cfg, &state, force, identity).await {
+                            Ok(()) => {
+                                if force {
+                                    force_identity_rebuild = false;
+                                    block_delta = false;
+                                    pending_identity = None;
+                                    state.set_library_transition_pending(false);
+                                }
+                                clear_rebuild_markers(&cfg);
+                                transition_retry_at = None;
+                                transition_retry_failures = 0;
+                                last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                                if state.take_delta_pending() {
+                                    state.delta_notify.notify_one();
+                                }
+                            }
+                            Err(JellyError::Cancelled) => {
+                                info!("full resync cancelled");
+                            }
+                            Err(e)
+                                if force
+                                    && (matches!(e, JellyError::Offline)
+                                        || is_transient_error(&e)) =>
+                            {
+                                warn!("identity rebuild deferred; will retry: {e}");
+                                state.set_last_error(e.to_string()).await;
+                                schedule_transition_retry(
+                                    &state,
+                                    &mut transition_retry_failures,
+                                    &mut transition_retry_at,
+                                );
+                            }
+                            Err(JellyError::Offline) => {
+                                // Keep it queued and retry once Jellyfin is reachable again.
+                                info!("full resync deferred: jellyfin offline");
+                                state.request_resync();
+                            }
+                            Err(e) => {
+                                warn!("manual full sync failed: {e}");
+                                state.set_last_error(e.to_string()).await;
+                            }
                         }
-                        Err(JellyError::Offline) => {
-                            // Keep it queued and retry once Jellyfin is reachable again.
-                            info!("full resync deferred: jellyfin offline");
-                            state.request_resync();
+                        if state.is_shutting_down() {
+                            info!("sync worker shutting down");
+                            break;
                         }
-                        Err(e) => {
-                            warn!("manual full sync failed: {e}");
-                            state.set_last_error(e.to_string()).await;
-                        }
-                    }
-                    if state.is_shutting_down() {
-                        info!("sync worker shutting down");
-                        break;
                     }
                 }
             }
@@ -613,17 +841,26 @@ async fn full_sync_inner(
     }
     let library_identity = match identity {
         Some(identity) => Some(identity),
-        None => client
-            .public_server_info()
-            .await
-            .ok()
-            .filter(|info| !info.id.is_empty())
-            .map(|info| LibraryIdentity {
+        None => match client.public_server_info().await {
+            Ok(info) if !info.id.is_empty() => Some(LibraryIdentity {
                 server_id: info.id,
                 user_id: cfg.user_id.clone(),
                 server_url: cfg.server_url.clone(),
             }),
+            Ok(_) | Err(_) => cfg
+                .server_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|server_id| LibraryIdentity {
+                    server_id: server_id.to_string(),
+                    user_id: cfg.user_id.clone(),
+                    server_url: cfg.server_url.clone(),
+                }),
+        },
     };
+    if force_rebuild && library_identity.is_none() {
+        return Err(JellyError::Offline);
+    }
     // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
     std::fs::create_dir_all(&cfg.staging_dir)?;
@@ -727,6 +964,7 @@ async fn full_sync_inner(
     let staging_swap = staging.clone();
     let target_swap = target.clone();
     let map_path = cfg.map_db_path.clone();
+    let map_staging_path = map_rebuild_staging_path(&map_path);
     let swap_lock_path = target.with_extension("db.jellykodi.lock");
     let boundary_for_map = sync_boundary.clone();
     if !sibling_sources_complete {
@@ -737,58 +975,46 @@ async fn full_sync_inner(
         return Err(JellyError::Cancelled);
     }
     let swap_guard = BlockingSwapGuard::new(Arc::clone(state));
-    let (live_updated, map_result) =
-        tokio::task::spawn_blocking(move || -> Result<(bool, Result<()>)> {
-            let _swap_guard = swap_guard;
-            let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
-            let _staging_cleanup = staging_cleanup;
-            let live = match swap_into_place(&staging_swap, &target_swap) {
-                Ok(true) => true,
-                Ok(false) => {
-                    // Record immediately inside the blocking writer so the flag is
-                    // set even if the async owner is cancelled during shutdown.
-                    state_swap.needs_restart.store(true, Ordering::SeqCst);
-                    false
-                }
-                Err(e) => {
-                    if e.needs_restart() {
-                        state_swap.needs_restart.store(true, Ordering::SeqCst);
-                    }
-                    return Err(e.into());
-                }
-            };
-            drop(_staging_cleanup);
-            let map_result = match library_identity.as_ref() {
-                Some(identity) => MapDb::rebuild_and_finalize_with_identity(
-                    &map_path,
-                    total_seen,
-                    &map_rows,
-                    &sibling_rows,
-                    sibling_sources_complete,
-                    &boundary_for_map,
-                    identity,
-                ),
-                None => MapDb::rebuild_and_finalize(
-                    &map_path,
-                    total_seen,
-                    &map_rows,
-                    &sibling_rows,
-                    sibling_sources_complete,
-                    &boundary_for_map,
-                ),
-            };
-            Ok((live, map_result))
-        })
-        .await
-        .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    let live_updated = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let _swap_guard = swap_guard;
+        let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
+        let _staging_cleanup = staging_cleanup;
+        if let Some(parent) = map_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _map_staging_cleanup = StagingCleanup::create(map_staging_path.clone())?;
+        // Prepare the replacement map completely before touching the live video DB.
+        stage_map_rebuild(
+            &map_path,
+            &map_staging_path,
+            &MapRebuildPlan {
+                count: total_seen,
+                rows: &map_rows,
+                siblings: &sibling_rows,
+                sibling_map_complete: sibling_sources_complete,
+                delta_boundary: &boundary_for_map,
+                identity: library_identity.as_ref(),
+            },
+        )?;
+        commit_library_pair(
+            &staging_swap,
+            &target_swap,
+            &map_staging_path,
+            &map_path,
+            force_rebuild,
+            &state_swap,
+        )
+    })
+    .await
+    .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
     // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
     // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
     if !live_updated {
         state.needs_restart.store(true, Ordering::SeqCst);
     }
-    // The live Kodi DB was already updated; signal Kodi to refresh even if map rebuild fails.
+    // Only advertise a library generation change once both the Kodi DB and its
+    // matching map were published successfully.
     state.bump_library_gen();
-    map_result?;
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
     state.clear_last_error().await;
@@ -3684,5 +3910,251 @@ mod tests {
             Some(WidgetScope::Full),
             "an outstanding LibraryChanged event needs a Full rebuild"
         );
+    }
+
+    #[test]
+    fn transition_retry_backoff_grows_and_requests_resync() {
+        assert!(retry_backoff_delay(1) < retry_backoff_delay(3));
+        assert!(retry_backoff_delay(10) <= std::time::Duration::from_secs(60));
+        let state = AppState::new();
+        let mut failures = 0u32;
+        let mut retry_at = None;
+        schedule_transition_retry(&state, &mut failures, &mut retry_at);
+        assert_eq!(failures, 1);
+        assert!(state.has_pending_resync());
+        assert!(retry_at.is_some());
+    }
+
+    #[test]
+    fn identity_transition_required_detects_mismatch_marker_and_missing_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let base_cfg = Config {
+            server_url: "https://jf.test".into(),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert!(!identity_transition_required(&base_cfg, None));
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "movie".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        let matching = LibraryIdentity {
+            server_id: "srv-1".into(),
+            user_id: "u1".into(),
+            server_url: "https://jf.test".into(),
+        };
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &matching,
+        )
+        .unwrap();
+        assert!(!identity_transition_required(&base_cfg, None));
+        assert!(!identity_transition_required(&base_cfg, Some("srv-1")));
+        assert!(identity_transition_required(&base_cfg, Some("srv-other")));
+
+        let mut no_server_id = base_cfg.clone();
+        no_server_id.server_id = None;
+        assert!(identity_transition_required(&no_server_id, None));
+        assert!(!identity_transition_required(&no_server_id, Some("srv-1")));
+
+        let other_server = LibraryIdentity {
+            server_id: "srv-2".into(),
+            ..matching.clone()
+        };
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &other_server,
+        )
+        .unwrap();
+        assert!(identity_transition_required(&base_cfg, None));
+
+        let mut pending = base_cfg.clone();
+        pending.pending_library_rebuild = true;
+        assert!(identity_transition_required(&pending, Some("srv-2")));
+    }
+
+    #[tokio::test]
+    async fn failed_startup_identity_probe_blocks_delta_until_identity_resolves() {
+        let mock = crate::testutil::spawn_mock_failing(Some("/System/Info/Public"));
+        let (client, state) = crate::testutil::client_and_state(&mock);
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "mock-server".into(),
+            user_id: "u1".into(),
+            server_url: mock.base.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+        assert!(state.library_transition_pending());
+        assert!(
+            !mock.saw("/KodiSyncQueue"),
+            "delta must not run while identity is unresolved: {:?}",
+            mock.paths()
+        );
+        assert!(
+            !mock.paths().iter().any(|p| p.contains("/Users/u1/Items?")
+                && p.contains("EnableTotalRecordCount=true")),
+            "full sync must not run while identity is unresolved: {:?}",
+            mock.paths()
+        );
+    }
+
+    #[tokio::test]
+    async fn rebuild_marker_is_honored_when_startup_probe_fails() {
+        let mock = crate::testutil::spawn_mock_failing(Some("/System/Info/Public"));
+        let (client, state) = crate::testutil::client_and_state(&mock);
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "old-server".into(),
+            user_id: "u1".into(),
+            server_url: mock.base.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        MapDb::set_meta(&map_path, "force_rebuild", "1").unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("new-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        let mut saw_library_fetch = false;
+        for _ in 0..100 {
+            if mock.paths().iter().any(|p| {
+                p.contains("/Users/u1/Items?") && p.contains("EnableTotalRecordCount=true")
+            }) {
+                saw_library_fetch = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+        assert!(
+            saw_library_fetch,
+            "rebuild marker must trigger a library fetch despite the failed probe: {:?}",
+            mock.paths()
+        );
+    }
+
+    #[test]
+    fn commit_library_pair_restores_video_db_when_map_publish_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("missing-map-staging.db");
+
+        let mut old_conn = schema::open_fresh_db(&target).unwrap();
+        old_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+                [],
+            )
+            .unwrap();
+        schema::finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+
+        let mut stg_conn = schema::open_fresh_db(&staging).unwrap();
+        stg_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+                [],
+            )
+            .unwrap();
+        schema::finalize_staging_db(&mut stg_conn).unwrap();
+        drop(stg_conn);
+
+        let old_map_rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_from_pass(&map_path, 1, &old_map_rows, "2026-01-01T00:00:00Z").unwrap();
+        let state = AppState::new();
+
+        let err = commit_library_pair(
+            &staging,
+            &target,
+            &map_staging,
+            &map_path,
+            true,
+            &state,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("map publish"), "{err}");
+        let title: String = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original");
+        assert!(MapDb::lookup(&map_path, "old").unwrap().is_some());
+        assert!(swap_backup_path(&target, true).exists());
     }
 }

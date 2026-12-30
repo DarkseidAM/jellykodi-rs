@@ -99,6 +99,7 @@ pub struct JellyfinClient {
     http: Client,
     auth_http: Client,
     base: String,
+    server_id: Option<String>,
     user_id: String,
     auth: Arc<TokenStore>,
     device_id: String,
@@ -174,6 +175,7 @@ impl JellyfinClient {
             http,
             auth_http,
             base: cfg.base_url().to_string(),
+            server_id: cfg.server_id.clone(),
             user_id: cfg.user_id.clone(),
             auth: Arc::new(TokenStore::new(cfg)),
             device_id: cfg.device_id.clone(),
@@ -285,6 +287,17 @@ impl JellyfinClient {
 
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    /// Identity of the account this client is configured for; echoed by the
+    /// Kodi shim on playback events so events from a superseded account can be
+    /// discarded during/after a transition.
+    pub fn account_key(&self) -> String {
+        format!(
+            "{}|{}",
+            self.server_id.as_deref().unwrap_or(""),
+            self.user_id
+        )
     }
 
     async fn get_json_once<T: serde::de::DeserializeOwned>(

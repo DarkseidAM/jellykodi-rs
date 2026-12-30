@@ -99,14 +99,26 @@ def _infra_defaults(addon=None) -> dict:
     }
 
 
+def normalize_user_id(value: str) -> str:
+    return (value or "").replace("-", "").replace("{", "").replace("}", "").lower()
+
+
 def config_complete(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict):
         return False
-    server_url = (cfg.get("server_url") or "").rstrip("/")
+    raw_url = cfg.get("server_url")
+    if not isinstance(raw_url, str):
+        return False
+    server_url = raw_url.rstrip("/")
     if not server_url or server_url == DEFAULT_SERVER_URL:
         return False
-    parsed = urlparse(server_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    try:
+        parsed = urlparse(server_url)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not hostname:
         return False
     if not cfg.get("user_id"):
         return False
@@ -135,6 +147,100 @@ def read_cached_token(addon=None) -> str:
         if isinstance(token, str):
             return token
     return ""
+
+
+def _token_cache_fresh(addon=None) -> bool:
+    cache_path = os.path.join(profile_dir(addon), "token_cache.json")
+    try:
+        cache_mtime = os.path.getmtime(cache_path)
+    except OSError:
+        return False
+    try:
+        cfg_mtime = os.path.getmtime(config_path(addon))
+    except OSError:
+        return True
+    return cache_mtime >= cfg_mtime
+
+
+def load_active_cached_token(
+    server_url: str,
+    server_id: str | None,
+    user_id: str,
+    device_id: str,
+    addon=None,
+) -> str:
+    """Resolve token_cache.json with the same freshness/identity rules as the daemon.
+
+    A stale or foreign cache entry (different server/user/device) is rejected instead
+    of being promoted into config.json.
+    """
+    if not _token_cache_fresh(addon):
+        return ""
+    path = os.path.join(profile_dir(addon), "token_cache.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            parsed = json.load(fh)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    token = parsed.get("token")
+    if not isinstance(token, str) or not token:
+        return ""
+    configured_server_id = str(server_id or "").strip()
+    raw_cached_server_id = parsed.get("server_id")
+    cached_server_id = (
+        raw_cached_server_id.strip() if isinstance(raw_cached_server_id, str) else ""
+    )
+    server_id_mismatch = bool(
+        configured_server_id
+        and cached_server_id
+        and configured_server_id != cached_server_id
+    )
+    server_id_match = bool(
+        configured_server_id
+        and cached_server_id
+        and configured_server_id == cached_server_id
+    )
+    raw_cached_url = parsed.get("server_url")
+    cached_url = (
+        raw_cached_url.rstrip("/") if isinstance(raw_cached_url, str) else ""
+    )
+    identity_ok = (not server_id_mismatch) and (
+        server_id_match or cached_url == (server_url or "").rstrip("/")
+    )
+    if not identity_ok:
+        return ""
+    raw_cached_user = parsed.get("user_id")
+    cached_user = raw_cached_user if isinstance(raw_cached_user, str) else ""
+    if normalize_user_id(cached_user) != normalize_user_id(user_id):
+        return ""
+    raw_cached_device = parsed.get("device_id")
+    cached_device = raw_cached_device if isinstance(raw_cached_device, str) else ""
+    if cached_device != device_id:
+        return ""
+    return token
+
+
+def resolve_keep_token(
+    existing_cfg: dict,
+    server_url: str,
+    server_id: str | None,
+    user_id: str,
+    addon=None,
+) -> str:
+    device_id = (
+        existing_cfg.get("device_id")
+        or _addon(addon).getSetting("device_id")
+        or "jellykodi-coreelec"
+    )
+    return load_active_cached_token(
+        server_url,
+        server_id or existing_cfg.get("server_id") or "",
+        user_id,
+        device_id,
+        addon=addon,
+    )
 
 
 def request_restart(addon=None) -> None:
@@ -195,6 +301,7 @@ def save_setup_result(
     store_password: bool = True,
     username: str | None = None,
     password: str | None = None,
+    rebuild_library: bool = False,
     restart: bool = True,
     addon=None,
 ) -> dict:
@@ -204,9 +311,17 @@ def save_setup_result(
     result = result or {}
     cfg = dict(old)
     server_url = server_url.rstrip("/")
+    resolved_server_id = server_id or result.get("server_id") or ""
     if keep_account:
-        token = old.get("access_token") or result.get("access_token") or read_cached_token(addon)
         user_id = old.get("user_id") or result.get("user_id") or ""
+        cached = resolve_keep_token(
+            old,
+            server_url,
+            resolved_server_id or old.get("server_id"),
+            user_id,
+            addon=addon,
+        )
+        token = cached or old.get("access_token") or result.get("access_token") or ""
         if store_password:
             saved_user = old.get("username") or username or ""
             saved_pass = old.get("app_password") or password or ""
@@ -218,19 +333,29 @@ def save_setup_result(
         user_id = result.get("user_id") or ""
         saved_user = (username or "") if store_password else ""
         saved_pass = (password or "") if store_password else ""
+    if not (saved_user and saved_pass):
+        saved_user = ""
+        saved_pass = ""
     cfg["server_url"] = server_url
     cfg["user_id"] = user_id
     cfg["username"] = saved_user
     cfg["app_password"] = saved_pass
     cfg["access_token"] = token
-    resolved_server_id = server_id or result.get("server_id") or ""
     if resolved_server_id:
         cfg["server_id"] = resolved_server_id
     else:
         cfg.pop("server_id", None)
+    if rebuild_library:
+        cfg["pending_library_rebuild"] = True
+    else:
+        cfg.pop("pending_library_rebuild", None)
     cfg["device_id"] = old.get("device_id") or addon.getSetting("device_id") or "jellykodi-coreelec"
     for key, value in _infra_defaults(addon).items():
         cfg.setdefault(key, value)
+    if not config_complete(cfg):
+        raise ValueError(
+            "Setup did not produce a complete configuration; the previous configuration was kept."
+        )
     write_config(cfg, path, addon)
     remove_token_cache(addon)
     _apply_settings_to_addon(addon, server_url, user_id, saved_user, saved_pass, token)

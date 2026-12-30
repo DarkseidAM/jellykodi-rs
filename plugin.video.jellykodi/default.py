@@ -635,7 +635,13 @@ def resolve_play(item_id: str) -> None:
     version_hdr = (chosen or {}).get("hdr") or ""
     upnext_blob = _upnext_payload_blob(play, version_name, version_tier, version_hdr)
     try:
+        cfg = addon_config.load_config(addon=ADDON)
+        account_key = f"{cfg.get('server_id') or ''}|{cfg.get('user_id') or ''}"
+    except Exception:
+        account_key = ""
+    try:
         win = xbmcgui.Window(10000)
+        win.setProperty("jellykodi.account_key", account_key)
         win.setProperty("jellykodi.item_id", play.get("item_id") or item_id)
         win.setProperty("jellykodi.media_source_id", play.get("media_source_id") or "")
         win.setProperty("jellykodi.play_session_id", play.get("play_session_id") or "")

@@ -337,12 +337,19 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.play_session_id = ""
         self.play_method = "DirectPlay"
         self.series_id = ""
+        self.account_key = ""
         self.next_media_type = ""
         self.intro_skipped = False
+
+    def _notify(self, payload: dict) -> None:
+        if self.account_key:
+            payload["account_key"] = self.account_key
+        notify_daemon(payload)
 
     def _capture_ids(self) -> None:
         try:
             win = xbmcgui.Window(10000)
+            self.account_key = win.getProperty("jellykodi.account_key")
             self.item_id = win.getProperty("jellykodi.item_id")
             self.media_source_id = win.getProperty("jellykodi.media_source_id")
             self.play_session_id = win.getProperty("jellykodi.play_session_id")
@@ -395,7 +402,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                         self.current_pos = req_offset
                 except Exception as exc:
                     xbmc.log(f"[jellykodi] seekTime error: {exc}", xbmc.LOGWARNING)
-                notify_daemon(
+                self._notify(
                     {
                         "event": "started",
                         "file": self.getPlayingFile(),
@@ -464,7 +471,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             xbmc.LOGINFO,
         )
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "progress",
                     "item_id": self.item_id,
@@ -485,7 +492,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         except RuntimeError:
             pass
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "progress",
                     "item_id": self.item_id,
@@ -506,7 +513,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         except RuntimeError:
             pass
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "paused",
                     "item_id": self.item_id,
@@ -527,7 +534,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-            notify_daemon(
+            self._notify(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
@@ -615,7 +622,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 and next_playback
             ):
                 payload["next_media_type"] = self.next_media_type
-            notify_daemon(payload)
+            self._notify(payload)
             _refresh_visible_container()
             self._clear_session()
             if (
@@ -636,7 +643,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-            notify_daemon(
+            self._notify(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
@@ -660,6 +667,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.play_session_id = ""
         self.play_method = "DirectPlay"
         self.series_id = ""
+        self.account_key = ""
         self.duration = 0.0
         self.next_media_type = ""
         try:
@@ -678,6 +686,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.intro_start")
             win.clearProperty("jellykodi.intro_end")
             win.clearProperty("jellykodi.series_id")
+            win.clearProperty("jellykodi.account_key")
             win.clearProperty("jellykodi.next_media_type")
             win.clearProperty("jellykodi.version_name")
             win.clearProperty("jellykodi.version_tier")
@@ -1015,7 +1024,7 @@ def run_service() -> None:
                             player.intro_skipped = True
                     player._cache_played_duration()
                     if _tick % 5 == 0 and player.item_id:
-                        notify_daemon(
+                        player._notify(
                             {
                                 "event": "progress",
                                 "item_id": player.item_id,

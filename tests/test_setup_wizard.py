@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -42,6 +43,7 @@ class SetupWizardTest(unittest.TestCase):
         self.addon.setSetting.side_effect = lambda key, value: self.settings.__setitem__(
             key, str(value)
         )
+        kodi["xbmcaddon"].Addon.return_value = self.addon
         self.config_store = self.load_addon("addon_config")
         self.wizard = self.load_addon("setup_wizard")
         self.config_path = os.path.join(self.profile, "config.json")
@@ -181,6 +183,206 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["username"], "")
         self.assertEqual(stored["app_password"], "")
         self.assertEqual(stored["custom_knob"], 7)
+
+    def test_config_complete_rejects_malformed_and_non_http_urls(self):
+        complete = self.config_store.config_complete
+        for bad in ["http://[::1", "https://[bad", "http://[::1]:notaport", "not-a-url", "ftp://jf.test"]:
+            self.assertFalse(
+                complete(
+                    {
+                        "server_url": bad,
+                        "user_id": "u1",
+                        "access_token": "tok",
+                    }
+                ),
+                bad,
+            )
+        self.assertFalse(
+            complete(
+                {
+                    "server_url": ["https://jf.test"],
+                    "user_id": "u1",
+                    "access_token": "tok",
+                }
+            )
+        )
+
+    def test_save_setup_result_passwordless_clears_one_sided_credentials(self):
+        cfg = self.config_store.save_setup_result(
+            "https://jf.test/",
+            "srv-1",
+            {"access_token": "tok-1", "user_id": "u1"},
+            keep_account=False,
+            store_password=True,
+            username="alice",
+            password="",
+            rebuild_library=True,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["username"], "")
+        self.assertEqual(stored["app_password"], "")
+        self.assertEqual(stored["access_token"], "tok-1")
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertTrue(self.config_store.config_complete(stored))
+        self.assertEqual(stored, cfg)
+
+        self.config_store.save_setup_result(
+            "https://jf.test/",
+            "srv-1",
+            {"access_token": "tok-1", "user_id": "u1"},
+            keep_account=False,
+            store_password=True,
+            username="alice",
+            password="",
+            rebuild_library=False,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertNotIn("pending_library_rebuild", stored)
+
+    def _write_config_with_age(self, cfg: dict, age_seconds: float = 50.0) -> None:
+        self.config_store.write_config(cfg, self.config_path, self.addon)
+        old = time.time() - age_seconds
+        os.utime(self.config_path, (old, old))
+
+    def _write_token_cache(self, cache: dict) -> str:
+        path = os.path.join(self.profile, "token_cache.json")
+        Path(path).write_text(json.dumps(cache), encoding="utf-8")
+        return path
+
+    def test_keep_account_uses_fresh_cached_token_over_stale_config_token(self):
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "device_id": "dev",
+                "access_token": "rejected-token",
+                "username": "alice",
+                "app_password": "pw",
+            }
+        )
+        cache_path = self._write_token_cache(
+            {
+                "token": "rotated-token",
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "device_id": "dev",
+            }
+        )
+        self.config_store.save_setup_result(
+            "https://jf.test",
+            "srv-1",
+            {},
+            keep_account=True,
+            store_password=True,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["access_token"], "rotated-token")
+        self.assertFalse(os.path.exists(cache_path))
+
+    def test_keep_account_rejects_stale_and_foreign_cached_tokens(self):
+        base_cfg = {
+            "server_url": "https://jf.test",
+            "server_id": "srv-1",
+            "user_id": "u1",
+            "device_id": "dev",
+            "access_token": "old-token",
+        }
+        for cache in (
+            {
+                "token": "foreign-token",
+                "server_url": "https://other.test",
+                "server_id": "srv-other",
+                "user_id": "u1",
+                "device_id": "dev",
+            },
+            {
+                "token": "foreign-token",
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u2",
+                "device_id": "dev",
+            },
+            {
+                "token": "foreign-token",
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "device_id": "other-device",
+            },
+        ):
+            self._write_config_with_age(base_cfg)
+            cache_path = self._write_token_cache(cache)
+            self.config_store.save_setup_result(
+                "https://jf.test",
+                "srv-1",
+                {},
+                keep_account=True,
+                store_password=True,
+                addon=self.addon,
+            )
+            stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+            self.assertEqual(stored["access_token"], "old-token")
+            self.assertFalse(os.path.exists(cache_path))
+
+    def test_incomplete_setup_does_not_replace_previous_config_or_cache(self):
+        old_cfg = {
+            "server_url": "https://jf.test",
+            "server_id": "srv-1",
+            "user_id": "u1",
+            "device_id": "dev",
+            "access_token": "",
+            "username": "alice",
+            "app_password": "pw",
+        }
+        self._write_config_with_age(old_cfg)
+        cache_path = self._write_token_cache({"token": "foreign", "device_id": "other"})
+        with self.assertRaises(ValueError):
+            self.config_store.save_setup_result(
+                "https://jf.test",
+                "srv-1",
+                {},
+                keep_account=True,
+                store_password=False,
+                addon=self.addon,
+            )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["username"], "alice")
+        self.assertEqual(stored["app_password"], "pw")
+        self.assertEqual(stored["access_token"], "")
+        self.assertTrue(os.path.exists(cache_path))
+
+    def test_keep_account_requires_same_origin_and_token_when_password_not_storable(self):
+        keep = self.wizard._keep_account_available
+        existing = {
+            "server_url": "https://jf.test",
+            "server_id": "srv-1",
+            "user_id": "u1",
+            "device_id": "dev",
+            "access_token": "tok",
+        }
+        server = {"id": "srv-1"}
+        self.assertTrue(keep(existing, server, {}, "https://jf.test:443", True))
+        self.assertTrue(keep(existing, server, {}, "https://jf.test/emby", True))
+        self.assertFalse(keep(existing, server, {}, "https://evil.test", True))
+        self.assertFalse(keep(existing, server, {}, "http://jf.test", True))
+
+        credentials_only = dict(existing)
+        credentials_only["access_token"] = ""
+        credentials_only["username"] = "alice"
+        credentials_only["app_password"] = "pw"
+        self.assertTrue(keep(credentials_only, server, {}, "https://jf.test", True))
+        self.assertFalse(keep(credentials_only, server, {}, "https://jf.test", False))
+
+    def test_library_status_unreadable_map_propagates_error(self):
+        err = self.wizard.WizardError("library_read_failed", "Library read failed")
+        with patch.object(self.wizard, "_helper", side_effect=err):
+            with self.assertRaises(self.wizard.WizardError):
+                self.wizard._library_status({})
 
     def test_identity_confirmation_for_unknown_mismatched_or_empty_library(self):
         confirm = self.wizard._needs_rebuild_confirmation

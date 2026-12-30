@@ -61,8 +61,15 @@ pub struct Config {
     /// Allow other UIDs to connect to the IPC Unix socket (mode 0666 instead of 0600).
     #[serde(default)]
     pub ipc_allow_other_uid: bool,
+    /// Set by the setup wizard in the same atomic config write as a confirmed
+    /// account/library switch; the next daemon start rebuilds the library and
+    /// clears it once the replacement is installed.
+    #[serde(default)]
+    pub pending_library_rebuild: bool,
     #[serde(skip)]
     pub config_mtime: Option<std::time::SystemTime>,
+    #[serde(skip)]
+    pub config_path: Option<PathBuf>,
 }
 
 fn default_widget_now_timeout_secs() -> u64 {
@@ -125,7 +132,9 @@ impl Default for Config {
             reauth_max_backoff_ms: default_reauth_max_backoff_ms(),
             kodisync_publish_delay_secs: default_kodisync_publish_delay_secs(),
             ipc_allow_other_uid: false,
+            pending_library_rebuild: false,
             config_mtime: None,
+            config_path: None,
         }
     }
 }
@@ -137,6 +146,7 @@ impl Config {
         let mut cfg: Config = serde_json::from_str(&raw)
             .map_err(|e| JellyError::Config(format!("parse {}: {e}", path.display())))?;
         cfg.config_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        cfg.config_path = Some(path.to_path_buf());
         cfg.server_url = cfg.server_url.trim_end_matches('/').to_string();
         let parsed_url = url::Url::parse(&cfg.server_url)
             .map_err(|e| JellyError::Config(format!("invalid server_url: {e}")))?;
@@ -214,6 +224,75 @@ impl Config {
 
     pub fn base_url(&self) -> &str {
         &self.server_url
+    }
+
+    /// Remove `pending_library_rebuild` from the on-disk config after a successful
+    /// rebuild, preserving every other setting and the file permissions.
+    pub fn clear_pending_library_rebuild(&self) -> Result<()> {
+        let Some(path) = self.config_path.as_deref() else {
+            return Ok(());
+        };
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let original_metadata = std::fs::metadata(path).ok();
+        let original_modified = original_metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok());
+        let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+        let Some(obj) = value.as_object_mut() else {
+            return Ok(());
+        };
+        if obj.remove("pending_library_rebuild").is_none() {
+            return Ok(());
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data = serde_json::to_vec_pretty(&value)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let write_result = (|| -> Result<()> {
+            let mut file = options.open(&tmp)?;
+            std::io::Write::write_all(&mut file, &data)?;
+            file.sync_all()?;
+            drop(file);
+            if let Some(meta) = original_metadata.as_ref() {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, path)?;
+            // Keep the original config mtime so a refreshed token_cache written
+            // after the config was loaded remains "fresh" on the next restart.
+            if let Some(modified) = original_modified
+                && let Ok(file) = std::fs::OpenOptions::new().write(true).open(path)
+            {
+                let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
+            }
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result
     }
 }
 
@@ -462,6 +541,51 @@ mod tests {
             let err = Config::load(&path).unwrap_err().to_string();
             assert!(err.contains("server_url"), "expected server_url error for {bad:?}, got: {err}");
         }
+    }
+
+    #[test]
+    fn pending_library_rebuild_round_trips_and_clears_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = Config {
+            server_url: "https://example.test".into(),
+            user_id: "user".into(),
+            access_token: "token".into(),
+            pending_library_rebuild: true,
+            ..Config::default()
+        };
+        let mut value = serde_json::to_value(&cfg).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("custom_knob".into(), serde_json::json!(7));
+        std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(old_mtime))
+            .unwrap();
+        drop(file);
+
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.pending_library_rebuild);
+        loaded.clear_pending_library_rebuild().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(stored.get("pending_library_rebuild").is_none());
+        assert_eq!(stored["custom_knob"], 7);
+        assert_eq!(stored["user_id"], "user");
+        assert!(!Config::load(&path).unwrap().pending_library_rebuild);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old_mtime);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(".tmp."))
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "config temp file left behind");
     }
 
     #[test]

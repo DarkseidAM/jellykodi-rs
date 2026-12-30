@@ -157,6 +157,80 @@ def test_setup_wizard_quick_connect_uses_post_initiate_and_stores_token_only(
         runner.stop()
 
 
+def test_setup_wizard_passwordless_login_starts_daemon(
+    kodi_home, recorder, run_plugin, fake_jellyfin
+):
+    admin = _Admin(fake_jellyfin.base_url)
+    admin.auth(
+        enforced=True,
+        username="alice",
+        app_password="",
+        user_id="u1",
+        valid_tokens=[],
+    )
+    recorder.select_answers.extend([0, 1, 0])
+    recorder.keyboard_answers.extend([fake_jellyfin.base_url, ""])
+
+    run_plugin({"mode": "setup_wizard"})
+
+    cfg = json.loads((kodi_home.profile / "config.json").read_text(encoding="utf-8"))
+    assert cfg["server_url"] == fake_jellyfin.base_url
+    assert cfg["user_id"] == "u1"
+    assert cfg["access_token"].startswith("e2e-minted-")
+    assert cfg["username"] == ""
+    assert cfg["app_password"] == ""
+
+    runner = ServiceRunner(kodi_home, recorder).start()
+    try:
+        status = runner.wait_ready(timeout=30.0)
+        assert status["online"] is True
+    finally:
+        runner.stop()
+
+
+def test_setup_wizard_unreadable_library_stops_before_saving_config(
+    kodi_home, recorder, run_plugin, fake_jellyfin
+):
+    admin = _Admin(fake_jellyfin.base_url)
+    admin.auth(
+        enforced=True,
+        username="alice",
+        app_password="app-pw-1",
+        user_id="u1",
+        valid_tokens=[],
+    )
+    # A directory at the map DB path makes the library inspection fail.
+    (kodi_home.profile / "jellykodi_map.db").mkdir()
+    recorder.select_answers.extend([0])
+    recorder.keyboard_answers.append(fake_jellyfin.base_url)
+
+    run_plugin({"mode": "setup_wizard"})
+
+    assert not (kodi_home.profile / "config.json").exists()
+
+
+def test_service_recovers_from_malformed_url_config(
+    kodi_home, recorder, run_plugin, fake_jellyfin
+):
+    seed_service_config(kodi_home, "http://[::1", user_id="u1", access_token="tok")
+    runner = ServiceRunner(kodi_home, recorder).start()
+    try:
+        _poll(
+            lambda: any("setup required" in message for _, message in recorder.logs),
+            what="service reports setup required for malformed URL",
+        )
+        assert not (kodi_home.profile / "jellykodi.sock").exists()
+        seed_service_config(kodi_home, fake_jellyfin.base_url)
+        (kodi_home.profile / ".restart_daemon").touch()
+        status = _poll(
+            lambda: _status_if_online(runner),
+            what="daemon starts after corrected config",
+        )
+        assert status["online"] is True
+    finally:
+        runner.stop()
+
+
 def test_service_waits_for_complete_config_before_spawning(
     kodi_home, recorder, run_plugin, fake_jellyfin
 ):
@@ -275,6 +349,13 @@ def test_different_server_id_rebuilds_in_place_and_updates_identity(
     finally:
         sc.stop()
 
+    backup = kodi_home.database / "MyVideos150.db.jellykodi.bak"
+    sentinel = b"older-user-recovery-point"
+    backup.write_bytes(sentinel)
+    identity_backup = kodi_home.database / "MyVideos150.db.jellykodi.identity.bak"
+    if identity_backup.exists():
+        identity_backup.unlink()
+
     admin.auth(server_id="jf-server-2")
     sc2 = build_sidecar(repo_root, kodi_home, fake_jellyfin.base_url)
     try:
@@ -290,8 +371,8 @@ def test_different_server_id_rebuilds_in_place_and_updates_identity(
             what="full sync timestamp advanced",
         )
         assert scalar(map_db, "SELECT COUNT(*) FROM map") == before_count
-        backup = kodi_home.database / "MyVideos150.db.jellykodi.bak"
-        assert backup.exists()
+        assert backup.read_bytes() == sentinel
+        assert identity_backup.exists()
     finally:
         sc2.stop()
 
@@ -313,6 +394,9 @@ def test_failed_identity_rebuild_keeps_existing_map_and_identity(
     finally:
         sc.stop()
 
+    backup = kodi_home.database / "MyVideos150.db.jellykodi.bak"
+    sentinel = b"older-user-recovery-point"
+    backup.write_bytes(sentinel)
     admin.auth(server_id="jf-server-2")
     admin._post(
         "/__admin/fault",
@@ -327,5 +411,6 @@ def test_failed_identity_rebuild_keeps_existing_map_and_identity(
         )
         assert scalar(map_db, "SELECT COUNT(*) FROM map") == before_count
         assert scalar(map_db, "SELECT v FROM meta WHERE k='server_id'") == "jf-server"
+        assert backup.read_bytes() == sentinel
     finally:
         sc2.stop()
