@@ -187,7 +187,7 @@ def token_cache_path(cfg: dict | None = None, addon=None) -> str:
         except ConfigError:
             cfg = {}
     raw = cfg.get("token_cache_path") if isinstance(cfg, dict) else None
-    if isinstance(raw, str) and raw.strip():
+    if isinstance(raw, str) and raw != "":
         return raw
     return os.path.join(profile_dir(addon), "token_cache.json")
 

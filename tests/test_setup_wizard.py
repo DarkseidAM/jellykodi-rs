@@ -236,13 +236,17 @@ class SetupWizardTest(unittest.TestCase):
         lock_path = self.config_path + ".lock"
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        started = threading.Event()
+        reached_lock = threading.Event()
         done = threading.Event()
         results = []
         errors = []
+        real_lock = self.config_store._config_lock
+
+        def signaling_lock(path):
+            reached_lock.set()
+            return real_lock(path)
 
         def worker():
-            started.set()
             try:
                 results.append(
                     self.config_store.ensure_config_file(self.config_path, self.addon)
@@ -252,27 +256,33 @@ class SetupWizardTest(unittest.TestCase):
             finally:
                 done.set()
 
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(started.wait(2))
-            self.assertFalse(done.wait(0.2), "worker must block on the config lock")
-            before = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
-            self.assertEqual(before["user_id"], "old-user")
-            acked = {
-                "server_url": "https://jf.test",
-                "server_id": "srv-1",
-                "user_id": "new-user",
-                "access_token": "new-tok",
-                "device_id": "dev",
-            }
-            Path(self.config_path).write_text(
-                json.dumps(acked), encoding="utf-8"
-            )
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            lock_file.close()
-        thread.join(5)
+        original = {"server_url": "https://old.test", "user_id": "old-user"}
+        with patch.object(self.config_store, "_config_lock", signaling_lock):
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(
+                    reached_lock.wait(2), "worker must reach the config lock"
+                )
+                self.assertFalse(done.is_set())
+                before = json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8")
+                )
+                self.assertEqual(before, original)
+                acked = {
+                    "server_url": "https://jf.test",
+                    "server_id": "srv-1",
+                    "user_id": "new-user",
+                    "access_token": "new-tok",
+                    "device_id": "dev",
+                }
+                Path(self.config_path).write_text(
+                    json.dumps(acked), encoding="utf-8"
+                )
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                lock_file.close()
+            thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(done.is_set())
         if errors:
@@ -316,6 +326,13 @@ class SetupWizardTest(unittest.TestCase):
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertNotIn("pending_library_rebuild", stored)
         self.assertNotIn("pending_library_rebuild_generation", stored)
+
+    def test_token_cache_path_falls_back_only_for_empty_setting(self):
+        default = os.path.join(self.profile, "token_cache.json")
+        path = self.config_store.token_cache_path
+        self.assertEqual(path({"token_cache_path": ""}, self.addon), default)
+        self.assertEqual(path({}, self.addon), default)
+        self.assertEqual(path({"token_cache_path": "   "}, self.addon), "   ")
 
     def test_token_cache_uses_configured_path(self):
         custom_dir = os.path.join(self.profile, "cache")

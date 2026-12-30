@@ -411,6 +411,24 @@ fn begin_rollback(journal_path: &Path, journal: &mut PublicationJournal) -> Resu
     write_publication_journal(journal_path, journal)
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_PARENT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(test)]
+    if FAIL_PARENT_DIR_SYNC.with(|flag| flag.get()) {
+        return Err(std::io::Error::other("injected parent dir sync failure").into());
+    }
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Result<()> {
     let parent = path
         .parent()
@@ -435,8 +453,7 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
-        let dir = std::fs::File::open(parent)?;
-        dir.sync_all()?;
+        sync_parent_dir(path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -448,15 +465,10 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
 fn remove_publication_journal_checked(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    sync_parent_dir(path)
 }
 
 fn remove_with_sidecars(path: &Path) {
@@ -506,7 +518,11 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
     let _publication_lock = acquire_swap_lock(&publication_lock_path(&cfg.map_db_path))?;
     let raw = match std::fs::read_to_string(&journal_path) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Confirm a prior journal removal is durable before resuming deltas.
+            sync_parent_dir(&journal_path)?;
+            return Ok(());
+        }
         Err(e) => return Err(e.into()),
     };
     let mut journal: PublicationJournal = serde_json::from_str(&raw)?;
@@ -603,7 +619,14 @@ fn commit_library_pair(
         target_existed,
         backup_created,
     };
-    write_publication_journal(&journal_path, &journal)?;
+    if let Err(journal_err) = write_publication_journal(&journal_path, &journal) {
+        if !matches!(journal_path.try_exists(), Ok(false)) {
+            return Err(JellyError::RecoveryPending(format!(
+                "publication journal could not be confirmed durable ({journal_err}); recovery pending"
+            )));
+        }
+        return Err(journal_err);
+    }
     let outcome = match swap_into_place_with_snapshot(
         staging_swap,
         target_swap,
@@ -615,7 +638,9 @@ fn commit_library_pair(
             if e.needs_restart() {
                 state.needs_restart.store(true, Ordering::SeqCst);
             }
-            if matches!(e, schema::SwapError::Deferred(_)) {
+            let recovery_pending_error =
+                matches!(&e, schema::SwapError::Refused(JellyError::RecoveryPending(_)));
+            if !recovery_pending_error {
                 // The live target was not modified, so no rollback journal
                 // should remain to undo later delta writes.
                 abort_deferred_publication(&journal, &journal_path)?;
@@ -4939,6 +4964,140 @@ mod tests {
             .unwrap();
         assert_eq!(title, "Original");
         drop(handle);
+    }
+
+    struct FailParentDirSync;
+
+    impl FailParentDirSync {
+        fn arm() -> Self {
+            FAIL_PARENT_DIR_SYNC.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    impl Drop for FailParentDirSync {
+        fn drop(&mut self) {
+            FAIL_PARENT_DIR_SYNC.with(|flag| flag.set(false));
+        }
+    }
+
+    #[test]
+    fn journal_durability_failure_returns_recovery_pending_and_recovers_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("map-staging.db");
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+        std::fs::write(&map_staging, b"staged-map").unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &[], "2026-01-01T00:00:00Z").unwrap();
+
+        let journal_path = publication_journal_path(&map_path);
+        {
+            let _guard = FailParentDirSync::arm();
+            let err = commit_library_pair(
+                "durability-fail",
+                &staging,
+                &target,
+                &map_staging,
+                &map_path,
+                false,
+                &AppState::new(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
+            assert!(journal_path.exists());
+            assert!(!target.try_exists().unwrap());
+        }
+
+        let cfg = Config {
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        recover_unfinished_publication(&cfg).unwrap();
+        assert!(!journal_path.exists());
+        assert!(!staging.exists());
+        assert!(!map_staging.exists());
+    }
+
+    #[test]
+    fn recovery_retries_parent_sync_after_journal_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_dir = temp.path().join("map");
+        let video_dir = temp.path().join("video");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        std::fs::create_dir_all(&video_dir).unwrap();
+        let map_path = map_dir.join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        let journal = PublicationJournal {
+            publication_id: "removal-sync-fail".into(),
+            phase: PublicationPhase::Prepared,
+            target_video: video_dir.join("MyVideos150.db"),
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup: temp.path().join("bak.db"),
+            target_existed: false,
+            backup_created: false,
+        };
+        write_publication_journal(&journal_path, &journal).unwrap();
+
+        let cfg = Config {
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        {
+            let _guard = FailParentDirSync::arm();
+            assert!(recover_unfinished_publication(&cfg).is_err());
+            assert!(!journal_path.exists(), "unlink must have completed");
+        }
+        recover_unfinished_publication(&cfg).unwrap();
+    }
+
+    #[test]
+    fn swap_refusal_cleans_prepared_journal_without_recovery_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("map-staging.db");
+        {
+            let conn = rusqlite::Connection::open(&target).unwrap();
+            conn.execute_batch("CREATE TABLE version (foo INTEGER);")
+                .unwrap();
+        }
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+        std::fs::write(&map_staging, b"staged-map").unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &[], "2026-01-01T00:00:00Z").unwrap();
+
+        let err = commit_library_pair(
+            "refused-publication",
+            &staging,
+            &target,
+            &map_staging,
+            &map_path,
+            false,
+            &AppState::new(),
+        )
+        .unwrap_err();
+        assert!(!matches!(err, JellyError::RecoveryPending(_)), "{err}");
+        assert!(!publication_journal_path(&map_path).exists());
+        assert!(!staging.exists());
+        assert!(!map_staging.exists());
     }
 
     #[test]
