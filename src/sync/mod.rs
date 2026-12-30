@@ -447,6 +447,14 @@ fn remove_publication_journal(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+fn remove_publication_journal_checked(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn remove_with_sidecars(path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut candidate = path.as_os_str().to_os_string();
@@ -460,6 +468,19 @@ fn cleanup_publication_staging(journal: &PublicationJournal) {
         remove_with_sidecars(path);
         let _ = std::fs::remove_file(staging_lock_path(path));
     }
+}
+
+/// Clean up after a Deferred swap that never modified the live target. If the
+/// Prepared journal cannot be removed, deltas must stay blocked so a later
+/// recovery cannot roll the video database back.
+fn abort_deferred_publication(journal: &PublicationJournal, journal_path: &Path) -> Result<()> {
+    cleanup_publication_staging(journal);
+    remove_publication_journal_checked(journal_path).map_err(|e| {
+        JellyError::RecoveryPending(format!(
+            "deferred publication could not remove journal {} ({e}); recovery pending",
+            journal_path.display()
+        ))
+    })
 }
 
 fn undo_video_swap(journal: &PublicationJournal) -> Result<()> {
@@ -593,8 +614,7 @@ fn commit_library_pair(
             if matches!(e, schema::SwapError::Deferred(_)) {
                 // The live target was not modified, so no rollback journal
                 // should remain to undo later delta writes.
-                cleanup_publication_staging(&journal);
-                remove_publication_journal(&journal_path);
+                abort_deferred_publication(&journal, &journal_path)?;
             }
             return Err(e.into());
         }
@@ -4885,6 +4905,33 @@ mod tests {
             .unwrap();
         assert_eq!(title, "Original");
         drop(handle);
+    }
+
+    #[test]
+    fn deferred_publication_returns_recovery_pending_when_journal_removal_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        // A directory at the journal path makes remove_file fail.
+        std::fs::create_dir_all(&journal_path).unwrap();
+        let journal = PublicationJournal {
+            publication_id: "deferred".into(),
+            phase: PublicationPhase::Prepared,
+            target_video: temp.path().join("MyVideos150.db"),
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path,
+            staging_map: temp.path().join("map-staging.db"),
+            backup: temp.path().join("bak.db"),
+            target_existed: false,
+            backup_created: false,
+        };
+        std::fs::write(&journal.staging_video, b"staging").unwrap();
+        std::fs::write(&journal.staging_map, b"staging-map").unwrap();
+
+        let err = abort_deferred_publication(&journal, &journal_path).unwrap_err();
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
+        assert!(!journal.staging_video.exists());
+        assert!(!journal.staging_map.exists());
     }
 
     #[test]
