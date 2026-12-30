@@ -442,11 +442,17 @@ def resolve_play(item_id: str) -> None:
         if len(sys.argv) > 2:
             params = dict(parse_qsl(sys.argv[2].lstrip("?")))
         source = params.get("source", "")
+        account_key = params.get("account_key") or ""
         auto_version = params.get("auto_version") == "true"
         prefer_name = params.get("prefer_name") or ""
         prefer_tier = params.get("prefer_tier") or ""
         prefer_hdr = params.get("prefer_hdr") or ""
-        play_cmd = f"PLAY {item_id} {source}".strip()
+        parts = ["PLAY", item_id]
+        if source or account_key:
+            parts.append(source or "-")
+        if account_key:
+            parts.append(account_key)
+        play_cmd = " ".join(parts)
         play = ipc_call(play_cmd, timeout=30.0, wait_daemon=10.0)
     except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
         try:

@@ -210,6 +210,9 @@ class ResolvePlaybackTest(KodiTest):
         self.default.ADDON.getSetting.return_value = "false"
         self.argv[2] = "?account_key=srv%7Cu1&auto_version=true&resume=false"
         self.default.resolve_play("current")
+        self.default.ipc_call.assert_called_once_with(
+            "PLAY current - srv|u1", timeout=30.0, wait_daemon=10.0
+        )
         self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
 
     def test_upnext_payload_carries_account_key(self):

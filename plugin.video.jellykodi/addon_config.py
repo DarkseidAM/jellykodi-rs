@@ -468,10 +468,12 @@ def save_setup_result(
             cfg["server_id"] = resolved_server_id
         else:
             cfg.pop("server_id", None)
+        old_server_id = old.get("server_id") or ""
+        new_server_id = str(cfg.get("server_id") or "")
         same_pending_target = bool(
             old.get("pending_library_rebuild")
             and (old.get("server_url") or "").rstrip("/") == server_url
-            and (old.get("server_id") or "") == str(cfg.get("server_id") or "")
+            and (not old_server_id or old_server_id == new_server_id)
             and normalize_user_id(old.get("user_id") or "")
             == normalize_user_id(user_id)
         )

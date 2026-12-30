@@ -348,6 +348,33 @@ class SetupWizardTest(unittest.TestCase):
         self.assertTrue(stored["pending_library_rebuild"])
         self.assertNotEqual(stored["pending_library_rebuild_generation"], generation)
 
+    def test_save_setup_result_preserves_pending_rebuild_when_server_id_discovered(self):
+        self.config_store.write_config(
+            {
+                "server_url": "https://jf.test",
+                "user_id": "u1",
+                "access_token": "tok",
+                "pending_library_rebuild": True,
+                "pending_library_rebuild_generation": "gen-1",
+                "device_id": "dev",
+            },
+            self.config_path,
+            self.addon,
+        )
+        self.config_store.save_setup_result(
+            "https://jf.test",
+            "srv-discovered",
+            {"access_token": "tok", "user_id": "u1"},
+            keep_account=False,
+            store_password=False,
+            rebuild_library=False,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertEqual(stored["pending_library_rebuild_generation"], "gen-1")
+        self.assertEqual(stored["server_id"], "srv-discovered")
+
     def test_token_cache_path_falls_back_only_for_empty_setting(self):
         default = os.path.join(self.profile, "token_cache.json")
         path = self.config_store.token_cache_path

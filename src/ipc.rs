@@ -149,7 +149,22 @@ pub async fn dispatch(
         ensure_no_library_transition(state, "playback")?;
         let mut parts = rest.split_whitespace();
         let id = parts.next().unwrap_or("");
-        let source = parts.next();
+        let source = match parts.next() {
+            Some("-") | None => None,
+            Some(source) => Some(source),
+        };
+        let account_key = parts.next().unwrap_or("");
+        if !account_key.is_empty() && account_key != client.account_key() {
+            info!(
+                item_id = id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale playback request from superseded account"
+            );
+            return Err(JellyError::Other(
+                "playback cancelled: account changed".into(),
+            ));
+        }
         let play = playback::resolve_play(client, Some(state), id, source).await?;
         return Ok(serde_json::to_value(play)?);
     }

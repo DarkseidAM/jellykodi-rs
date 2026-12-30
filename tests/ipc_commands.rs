@@ -175,6 +175,17 @@ async fn fenced_terminal_event_clears_accepted_playback_state() {
 }
 
 #[tokio::test]
+async fn play_with_stale_account_key_is_rejected_before_resolving() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let err = ipc::dispatch("PLAY list-movie - other|u1", &client, &state)
+        .await
+        .expect_err("stale play must be rejected");
+    assert!(err.to_string().contains("account changed"), "{err}");
+    assert!(mock.paths().is_empty());
+}
+
+#[tokio::test]
 async fn next_with_stale_account_key_is_ignored() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
