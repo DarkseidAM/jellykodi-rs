@@ -141,3 +141,35 @@ async fn library_transition_gates_playback_events_and_actions() {
     assert_eq!(reply["ignored"], "stale_account");
     assert!(mock.paths().is_empty(), "stale event must not reach the new client");
 }
+
+#[tokio::test]
+async fn fenced_terminal_event_clears_accepted_playback_state() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    state.set_library_transition_pending(true);
+
+    let reply = ipc::dispatch(
+        "EVENT {\"event\":\"stopped\",\"item_id\":\"list-movie\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0}",
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+    assert!(!state.is_playing(), "matching terminal event must clear playing");
+    assert!(mock.paths().is_empty());
+
+    state.begin_playback("list-movie", "ps-2");
+    state.set_playing(true);
+    let mismatch = ipc::dispatch(
+        "EVENT {\"event\":\"stopped\",\"item_id\":\"list-movie\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0}",
+        &client,
+        &state,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mismatch["ignored"], "transition_pending");
+    assert!(state.is_playing(), "superseded session must not clear newer playback");
+}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 try:
@@ -64,35 +65,47 @@ def load_config(path: str | None = None, addon=None) -> dict:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def write_config(cfg: dict, path: str | None = None, addon=None) -> None:
-    path = path or config_path(addon)
-    directory = os.path.dirname(path)
+@contextmanager
+def _config_lock(path: str):
+    directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     lock_path = path + ".lock"
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         if fcntl is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            tmp = os.path.join(directory, f".config.json.tmp.{os.getpid()}")
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(cfg, fh, indent=2)
-                os.chmod(tmp, 0o600)
-                os.replace(tmp, path)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            yield
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _write_config_unlocked(cfg: dict, path: str) -> None:
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, f".config.json.tmp.{os.getpid()}")
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_config(cfg: dict, path: str | None = None, addon=None) -> None:
+    path = path or config_path(addon)
+    with _config_lock(path):
+        _write_config_unlocked(cfg, path)
 
 
 def _infra_defaults(addon=None) -> dict:
@@ -299,10 +312,12 @@ def build_addon_config(addon=None) -> dict:
 
 def apply_addon_settings(addon=None, invalidate_token_cache: bool = True) -> dict:
     addon = _addon(addon)
-    cfg = build_addon_config(addon)
-    write_config(cfg, config_path(addon), addon)
-    if invalidate_token_cache:
-        remove_token_cache(addon)
+    path = config_path(addon)
+    with _config_lock(path):
+        cfg = build_addon_config(addon)
+        _write_config_unlocked(cfg, path)
+        if invalidate_token_cache:
+            remove_token_cache(addon)
     return cfg
 
 
@@ -321,60 +336,63 @@ def save_setup_result(
 ) -> dict:
     addon = _addon(addon)
     path = config_path(addon)
-    old = load_config(path, addon)
-    result = result or {}
-    cfg = dict(old)
-    server_url = server_url.rstrip("/")
-    resolved_server_id = server_id or result.get("server_id") or ""
-    if keep_account:
-        user_id = old.get("user_id") or result.get("user_id") or ""
-        cached = resolve_keep_token(
-            old,
-            server_url,
-            resolved_server_id or old.get("server_id"),
-            user_id,
-            addon=addon,
-        )
-        token = cached or old.get("access_token") or result.get("access_token") or ""
-        if store_password:
-            saved_user = old.get("username") or username or ""
-            saved_pass = old.get("app_password") or password or ""
+    with _config_lock(path):
+        old = load_config(path, addon)
+        result = result or {}
+        cfg = dict(old)
+        server_url = server_url.rstrip("/")
+        resolved_server_id = server_id or result.get("server_id") or ""
+        if keep_account:
+            user_id = old.get("user_id") or result.get("user_id") or ""
+            cached = resolve_keep_token(
+                old,
+                server_url,
+                resolved_server_id or old.get("server_id"),
+                user_id,
+                addon=addon,
+            )
+            token = cached or old.get("access_token") or result.get("access_token") or ""
+            if store_password:
+                saved_user = old.get("username") or username or ""
+                saved_pass = old.get("app_password") or password or ""
+            else:
+                saved_user = ""
+                saved_pass = ""
         else:
+            token = result.get("access_token") or ""
+            user_id = result.get("user_id") or ""
+            saved_user = (username or "") if store_password else ""
+            saved_pass = (password or "") if store_password else ""
+        if not (saved_user and saved_pass):
             saved_user = ""
             saved_pass = ""
-    else:
-        token = result.get("access_token") or ""
-        user_id = result.get("user_id") or ""
-        saved_user = (username or "") if store_password else ""
-        saved_pass = (password or "") if store_password else ""
-    if not (saved_user and saved_pass):
-        saved_user = ""
-        saved_pass = ""
-    cfg["server_url"] = server_url
-    cfg["user_id"] = user_id
-    cfg["username"] = saved_user
-    cfg["app_password"] = saved_pass
-    cfg["access_token"] = token
-    if resolved_server_id:
-        cfg["server_id"] = resolved_server_id
-    else:
-        cfg.pop("server_id", None)
-    if rebuild_library:
-        cfg["pending_library_rebuild"] = True
-        cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
-    else:
-        cfg.pop("pending_library_rebuild", None)
-        cfg.pop("pending_library_rebuild_generation", None)
-    cfg["device_id"] = old.get("device_id") or addon.getSetting("device_id") or "jellykodi-coreelec"
-    for key, value in _infra_defaults(addon).items():
-        cfg.setdefault(key, value)
-    if not config_complete(cfg):
-        raise ValueError(
-            "Setup did not produce a complete configuration; the previous configuration was kept."
+        cfg["server_url"] = server_url
+        cfg["user_id"] = user_id
+        cfg["username"] = saved_user
+        cfg["app_password"] = saved_pass
+        cfg["access_token"] = token
+        if resolved_server_id:
+            cfg["server_id"] = resolved_server_id
+        else:
+            cfg.pop("server_id", None)
+        if rebuild_library:
+            cfg["pending_library_rebuild"] = True
+            cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
+        else:
+            cfg.pop("pending_library_rebuild", None)
+            cfg.pop("pending_library_rebuild_generation", None)
+        cfg["device_id"] = (
+            old.get("device_id") or addon.getSetting("device_id") or "jellykodi-coreelec"
         )
-    write_config(cfg, path, addon)
-    remove_token_cache(addon)
-    _apply_settings_to_addon(addon, server_url, user_id, saved_user, saved_pass, token)
-    if restart:
-        request_restart(addon)
-    return cfg
+        for key, value in _infra_defaults(addon).items():
+            cfg.setdefault(key, value)
+        if not config_complete(cfg):
+            raise ValueError(
+                "Setup did not produce a complete configuration; the previous configuration was kept."
+            )
+        _write_config_unlocked(cfg, path)
+        remove_token_cache(addon)
+        _apply_settings_to_addon(addon, server_url, user_id, saved_user, saved_pass, token)
+        if restart:
+            request_restart(addon)
+        return cfg

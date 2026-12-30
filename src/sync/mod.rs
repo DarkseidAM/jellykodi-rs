@@ -320,9 +320,7 @@ fn schedule_transition_retry(
 }
 
 fn is_recoverable_sync_error(err: &JellyError) -> bool {
-    matches!(err, JellyError::Offline)
-        || is_transient_error(err)
-        || matches!(err, JellyError::Other(msg) if msg.contains("busy with open connections"))
+    matches!(err, JellyError::Offline | JellyError::Deferred(_)) || is_transient_error(err)
 }
 
 pub fn untagged_playback_blocked(cfg: &Config) -> bool {
@@ -365,6 +363,7 @@ fn map_rebuild_staging_path(map_path: &Path) -> PathBuf {
 enum PublicationPhase {
     Prepared,
     VideoInstalled,
+    Rollback,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +385,19 @@ fn publication_journal_path(map_path: &Path) -> PathBuf {
         .and_then(|n| n.to_str())
         .unwrap_or("jellykodi_map.db");
     map_path.with_file_name(format!("{file_name}.publish.json"))
+}
+
+/// Lock path derived from the map path alone so recovery can serialize journal
+/// read/validate/act against publishers without reading the journal first.
+fn publication_lock_path(map_path: &Path) -> PathBuf {
+    let mut path = publication_journal_path(map_path).into_os_string();
+    path.push(".lock");
+    PathBuf::from(path)
+}
+
+fn begin_rollback(journal_path: &Path, journal: &mut PublicationJournal) -> Result<()> {
+    journal.phase = PublicationPhase::Rollback;
+    write_publication_journal(journal_path, journal)
 }
 
 fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Result<()> {
@@ -454,15 +466,17 @@ fn undo_video_swap(journal: &PublicationJournal) -> Result<()> {
 }
 
 /// Recover a publication that was interrupted after staging or installing the
-/// replacement video database. Runs under the swap lock before serving IPC.
+/// replacement video database. Journal read, validation and actions all run
+/// under a publication lock derived from the map path, before serving IPC.
 pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
     let journal_path = publication_journal_path(&cfg.map_db_path);
+    let _publication_lock = acquire_swap_lock(&publication_lock_path(&cfg.map_db_path))?;
     let raw = match std::fs::read_to_string(&journal_path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let journal: PublicationJournal = serde_json::from_str(&raw)?;
+    let mut journal: PublicationJournal = serde_json::from_str(&raw)?;
     if journal.target_map != cfg.map_db_path {
         return Err(JellyError::Other(format!(
             "publication journal target map {} does not match configured {}",
@@ -472,14 +486,12 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
     }
     let lock_path = journal.target_video.with_extension("db.jellykodi.lock");
     let _swap_lock = acquire_swap_lock(&lock_path)?;
-    let map_live = MapDb::get_meta(&cfg.map_db_path, "publication_id")
-        .ok()
-        .flatten()
+    let map_live = MapDb::get_meta_strict(&cfg.map_db_path, "publication_id")?
         .as_deref()
         == Some(journal.publication_id.as_str());
     match journal.phase {
-        PublicationPhase::Prepared => {
-            warn!("recovering interrupted library publication before video install completed");
+        PublicationPhase::Prepared | PublicationPhase::Rollback => {
+            warn!("recovering interrupted/rolled-back library publication");
             undo_video_swap(&journal)?;
             cleanup_publication_staging(&journal);
             remove_publication_journal(&journal_path);
@@ -498,6 +510,7 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
                     }
                     Err(e) => {
                         warn!("interrupted map publication failed ({e}); rolling back video database");
+                        begin_rollback(&journal_path, &mut journal)?;
                         undo_video_swap(&journal)?;
                         cleanup_publication_staging(&journal);
                         remove_publication_journal(&journal_path);
@@ -505,6 +518,9 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
                 }
             } else {
                 warn!("interrupted map publication has no staged map; rolling back video database");
+                if let Err(e) = begin_rollback(&journal_path, &mut journal) {
+                    warn!("failed to record rollback phase ({e}); continuing rollback");
+                }
                 undo_video_swap(&journal)?;
                 cleanup_publication_staging(&journal);
                 remove_publication_journal(&journal_path);
@@ -530,6 +546,12 @@ fn commit_library_pair(
 ) -> Result<bool> {
     let backup = swap_backup_path(target_swap, identity_switch);
     let journal_path = publication_journal_path(map_path);
+    if journal_path.try_exists()? {
+        return Err(JellyError::RecoveryPending(format!(
+            "unfinished library publication journal {} must be recovered first",
+            journal_path.display()
+        )));
+    }
     let target_existed = target_swap.try_exists()?;
     let backup_created = prepare_swap_backup(target_swap, &backup)?;
     if target_existed && !backup_created {
@@ -570,17 +592,19 @@ fn commit_library_pair(
     journal.target_existed = outcome.target_existed;
     journal.backup_created = outcome.backup_created;
     if let Err(journal_err) = write_publication_journal(&journal_path, &journal) {
-        if let Err(restore_err) = undo_video_swap(&journal) {
-            warn!(
-                "journal update failed ({journal_err}); video rollback deferred/failed ({restore_err}); recovery journal retained"
-            );
-            return Err(journal_err);
-        }
-        cleanup_publication_staging(&journal);
-        remove_publication_journal(&journal_path);
-        return Err(journal_err);
+        return await_failed_rollback(
+            &journal_path,
+            &mut journal,
+            &format!("journal update failed during publication ({journal_err})"),
+            journal_err,
+        );
     }
     if let Err(map_err) = publish_staged_file(map_staging, map_path) {
+        begin_rollback(&journal_path, &mut journal).map_err(|rb_err| {
+            JellyError::Other(format!(
+                "map publish failed ({map_err}); rollback journal write failed ({rb_err})"
+            ))
+        })?;
         if let Err(restore_err) = undo_video_swap(&journal) {
             warn!(
                 "map publish failed after video swap ({map_err}); rollback deferred/failed ({restore_err}); recovery journal retained"
@@ -601,6 +625,26 @@ fn commit_library_pair(
     Ok(outcome.live_updated)
 }
 
+fn await_failed_rollback(
+    journal_path: &Path,
+    journal: &mut PublicationJournal,
+    context: &str,
+    original_error: JellyError,
+) -> Result<bool> {
+    if let Err(rb_err) = begin_rollback(journal_path, journal) {
+        warn!("{context}; rollback journal write failed ({rb_err}); recovery state retained");
+        return Err(original_error);
+    }
+    if let Err(restore_err) = undo_video_swap(journal) {
+        warn!("{context}; video rollback deferred/failed ({restore_err}); recovery journal retained");
+        return Err(original_error);
+    }
+    cleanup_publication_staging(journal);
+    remove_publication_journal(journal_path);
+    warn!("{context}; restored previous library");
+    Err(original_error)
+}
+
 pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     if state.is_shutting_down() {
         info!("sync worker shutting down");
@@ -610,6 +654,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     if let Err(e) = recover_unfinished_publication(&cfg) {
         warn!("unfinished library publication recovery deferred: {e}");
         recovery_pending = true;
+        mark_untagged_playback_blocked(&cfg);
         state.set_library_transition_pending(true);
     }
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
@@ -656,10 +701,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut block_delta = false;
     let mut pending_identity: Option<LibraryIdentity> = None;
     let mut identity_unresolved = false;
+    let mut busy_retry_pending = false;
     let mut transition_retry_at: Option<Instant> = None;
     let mut transition_retry_failures: u32 = 0;
 
-    let force_rebuild_marker = cfg.pending_library_rebuild
+    let mut force_rebuild_marker = cfg.pending_library_rebuild
         || MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
             .ok()
             .flatten()
@@ -727,6 +773,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     force_identity_rebuild = false;
                     block_delta = false;
                     pending_identity = None;
+                    busy_retry_pending = false;
+                    force_rebuild_marker = false;
                     clear_rebuild_markers(&cfg);
                     state.set_library_transition_pending(false);
                     if !state.is_shutting_down() && state.take_delta_pending() {
@@ -736,9 +784,24 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 Err(JellyError::Cancelled) => {
                     info!("initial full sync cancelled");
                 }
+                Err(e) if matches!(e, JellyError::RecoveryPending(_)) => {
+                    warn!("initial full sync deferred pending publication recovery: {e}");
+                    state.set_last_error(e.to_string()).await;
+                    recovery_pending = true;
+                    block_delta = true;
+                    state.set_library_transition_pending(true);
+                    schedule_transition_retry(
+                        &state,
+                        &mut transition_retry_failures,
+                        &mut transition_retry_at,
+                    );
+                }
                 Err(e)
                     if force_rebuild_marker || is_recoverable_sync_error(&e) =>
                 {
+                    if matches!(e, JellyError::Deferred(_)) {
+                        busy_retry_pending = true;
+                    }
                     warn!("initial full sync deferred; will retry: {e}");
                     state.set_last_error(e.to_string()).await;
                     schedule_transition_retry(
@@ -770,6 +833,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     force_identity_rebuild = false;
                     block_delta = false;
                     pending_identity = None;
+                    busy_retry_pending = false;
+                    force_rebuild_marker = false;
                     transition_retry_at = None;
                     transition_retry_failures = 0;
                     clear_rebuild_markers(&cfg);
@@ -778,9 +843,24 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 Err(JellyError::Cancelled) => {
                     info!("identity rebuild cancelled");
                 }
+                Err(e) if matches!(e, JellyError::RecoveryPending(_)) => {
+                    warn!("identity rebuild deferred pending publication recovery: {e}");
+                    state.set_last_error(e.to_string()).await;
+                    recovery_pending = true;
+                    block_delta = true;
+                    state.set_library_transition_pending(true);
+                    schedule_transition_retry(
+                        &state,
+                        &mut transition_retry_failures,
+                        &mut transition_retry_at,
+                    );
+                }
                 Err(e)
                     if is_recoverable_sync_error(&e) =>
                 {
+                    if matches!(e, JellyError::Deferred(_)) {
+                        busy_retry_pending = true;
+                    }
                     warn!("identity rebuild deferred; will retry: {e}");
                     state.set_last_error(e.to_string()).await;
                     schedule_transition_retry(
@@ -790,6 +870,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     );
                 }
                 Err(e) => {
+                    busy_retry_pending = false;
                     warn!("identity rebuild failed; keeping existing library: {e}");
                     state.set_last_error(e.to_string()).await;
                 }
@@ -881,42 +962,39 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 }
                 let retry_ready =
                     transition_retry_at.is_none_or(|at| Instant::now() >= at);
-                if !state.syncing.load(Ordering::Relaxed) && !state.is_playing() {
-                    if recovery_pending && retry_ready {
-                        match recover_unfinished_publication(&cfg) {
-                            Ok(()) => {
-                                recovery_pending = false;
-                                transition_retry_at = None;
-                                transition_retry_failures = 0;
-                                if map_empty {
-                                    state.request_resync();
-                                } else {
-                                    identity_unresolved = true;
+                if !state.syncing.load(Ordering::Relaxed) {
+                    if recovery_pending {
+                        if retry_ready && !state.is_playing() {
+                            match recover_unfinished_publication(&cfg) {
+                                Ok(()) => {
+                                    recovery_pending = false;
+                                    transition_retry_at = None;
+                                    transition_retry_failures = 0;
+                                    if map_empty || force_identity_rebuild {
+                                        state.request_resync();
+                                    } else {
+                                        identity_unresolved = true;
+                                    }
                                 }
-                            }
-                            Err(e) => {
-                                warn!("unfinished library publication recovery deferred: {e}");
-                                schedule_retry_backoff(
-                                    &mut transition_retry_failures,
-                                    &mut transition_retry_at,
-                                );
+                                Err(e) => {
+                                    warn!("unfinished library publication recovery deferred: {e}");
+                                    schedule_retry_backoff(
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                }
                             }
                         }
                     } else if identity_unresolved && retry_ready {
                         match resolve_library_identity_check(&client, &cfg, &state).await {
                             IdentityCheck::Ready => {
                                 identity_unresolved = false;
+                                block_delta = false;
                                 transition_retry_at = None;
                                 transition_retry_failures = 0;
+                                state.set_library_transition_pending(false);
                                 info!("library identity verified; resuming delta sync");
-                                if state.has_pending_resync() {
-                                    // Preserve an explicit/manual resync request; keep
-                                    // delta blocked until that full sync publishes.
-                                } else {
-                                    block_delta = false;
-                                    state.set_library_transition_pending(false);
-                                    state.delta_notify.notify_one();
-                                }
+                                state.delta_notify.notify_one();
                             }
                             IdentityCheck::Rebuild(identity) => {
                                 info!("library identity changed; scheduling staged rebuild");
@@ -935,56 +1013,109 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 );
                             }
                         }
-                    } else if state.has_pending_resync() && retry_ready {
-                        state.take_pending_resync();
-                        let force = force_identity_rebuild;
-                        let identity = pending_identity.clone();
-                        match full_sync_with_options(&client, &cfg, &state, force, identity).await {
-                            Ok(()) => {
-                                force_identity_rebuild = false;
-                                block_delta = false;
-                                pending_identity = None;
-                                state.set_library_transition_pending(false);
-                                clear_rebuild_markers(&cfg);
-                                transition_retry_at = None;
-                                transition_retry_failures = 0;
-                                last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_else(|| Utc::now().to_rfc3339());
-                                if state.take_delta_pending() {
-                                    state.delta_notify.notify_one();
-                                }
-                            }
-                            Err(JellyError::Cancelled) => {
-                                info!("full resync cancelled");
-                            }
-                            Err(e)
-                                if (force || block_delta)
-                                    && (force_rebuild_marker
-                                        || is_recoverable_sync_error(&e)) =>
-                            {
-                                warn!("full sync deferred; will retry: {e}");
-                                state.set_last_error(e.to_string()).await;
+                    } else if !state.is_playing()
+                        && state.has_pending_resync()
+                        && retry_ready
+                    {
+                        let mut proceed = true;
+                        if busy_retry_pending {
+                            let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
+                                .ok()
+                                .and_then(|p| schema::database_replacement_deferred_reason(&p));
+                            if let Some(reason) = blocked {
+                                warn!("full sync publication still deferred: {reason}");
+                                state.set_last_error(reason).await;
                                 schedule_transition_retry(
                                     &state,
                                     &mut transition_retry_failures,
                                     &mut transition_retry_at,
                                 );
-                            }
-                            Err(JellyError::Offline) => {
-                                // Keep it queued and retry once Jellyfin is reachable again.
-                                info!("full resync deferred: jellyfin offline");
-                                state.request_resync();
-                            }
-                            Err(e) => {
-                                warn!("manual full sync failed: {e}");
-                                state.set_last_error(e.to_string()).await;
+                                proceed = false;
+                            } else {
+                                busy_retry_pending = false;
                             }
                         }
-                        if state.is_shutting_down() {
-                            info!("sync worker shutting down");
-                            break;
+                        if proceed {
+                            state.take_pending_resync();
+                            let force = force_identity_rebuild;
+                            let identity = pending_identity.clone();
+                            match full_sync_with_options(&client, &cfg, &state, force, identity)
+                                .await
+                            {
+                                Ok(()) => {
+                                    force_identity_rebuild = false;
+                                    block_delta = false;
+                                    pending_identity = None;
+                                    busy_retry_pending = false;
+                                    force_rebuild_marker = false;
+                                    state.set_library_transition_pending(false);
+                                    clear_rebuild_markers(&cfg);
+                                    transition_retry_at = None;
+                                    transition_retry_failures = 0;
+                                    last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                                    if state.take_delta_pending() {
+                                        state.delta_notify.notify_one();
+                                    }
+                                }
+                                Err(JellyError::Cancelled) => {
+                                    info!("full resync cancelled");
+                                }
+                                Err(e) if matches!(e, JellyError::RecoveryPending(_)) => {
+                                    warn!("full sync deferred pending publication recovery: {e}");
+                                    state.set_last_error(e.to_string()).await;
+                                    recovery_pending = true;
+                                    block_delta = true;
+                                    state.set_library_transition_pending(true);
+                                    schedule_transition_retry(
+                                        &state,
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                }
+                                Err(e) if matches!(e, JellyError::Deferred(_)) => {
+                                    warn!("full sync publication deferred: {e}");
+                                    state.set_last_error(e.to_string()).await;
+                                    busy_retry_pending = true;
+                                    schedule_transition_retry(
+                                        &state,
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                }
+                                Err(e)
+                                    if (force || block_delta)
+                                        && (force_rebuild_marker
+                                            || is_recoverable_sync_error(&e)) =>
+                                {
+                                    if matches!(e, JellyError::Deferred(_)) {
+                                        busy_retry_pending = true;
+                                    }
+                                    warn!("full sync deferred; will retry: {e}");
+                                    state.set_last_error(e.to_string()).await;
+                                    schedule_transition_retry(
+                                        &state,
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                }
+                                Err(JellyError::Offline) => {
+                                    // Keep it queued and retry once Jellyfin is reachable again.
+                                    info!("full resync deferred: jellyfin offline");
+                                    state.request_resync();
+                                }
+                                Err(e) => {
+                                    busy_retry_pending = false;
+                                    warn!("manual full sync failed: {e}");
+                                    state.set_last_error(e.to_string()).await;
+                                }
+                            }
+                            if state.is_shutting_down() {
+                                info!("sync worker shutting down");
+                                break;
+                            }
                         }
                     }
                 }
@@ -1112,6 +1243,13 @@ async fn full_sync_inner(
     identity: Option<LibraryIdentity>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
+    let journal_path = publication_journal_path(&cfg.map_db_path);
+    if journal_path.try_exists()? {
+        return Err(JellyError::RecoveryPending(format!(
+            "unfinished library publication journal {} must be recovered first",
+            journal_path.display()
+        )));
+    }
     // Probe reachability regardless of the cached websocket flag, which can be stale. A
     // failed probe returns Offline before staging is touched so the caller re-queues.
     match client.ping().await {
@@ -1262,6 +1400,7 @@ async fn full_sync_inner(
     let swap_guard = BlockingSwapGuard::new(Arc::clone(state));
     let live_updated = tokio::task::spawn_blocking(move || -> Result<bool> {
         let _swap_guard = swap_guard;
+        let _publication_lock = acquire_swap_lock(&publication_lock_path(&map_path))?;
         let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
         let _staging_cleanup = staging_cleanup;
         if let Some(parent) = map_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -2800,6 +2939,12 @@ mod tests {
         )));
         assert!(!is_transient_error(&JellyError::Other(
             "parse failure".into()
+        )));
+        assert!(is_recoverable_sync_error(&JellyError::Deferred(
+            "busy".into()
+        )));
+        assert!(!is_recoverable_sync_error(&JellyError::RecoveryPending(
+            "journal".into()
         )));
     }
 
@@ -4872,6 +5017,402 @@ mod tests {
             "identity verification must resume delta, not a full sync: {:?}",
             mock.paths()
         );
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+
+    #[tokio::test]
+    async fn full_sync_refuses_when_unresolved_journal_and_preserves_backup() {
+        let mock = crate::testutil::spawn_mock();
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let backup = swap_backup_path(&target, false);
+        std::fs::write(&backup, b"original-backup-bytes").unwrap();
+        // A directory at the target path makes rollback fail immediately.
+        std::fs::create_dir_all(&target).unwrap();
+        let journal_path = publication_journal_path(&map_path);
+        let journal = PublicationJournal {
+            publication_id: "recovery-pending".into(),
+            phase: PublicationPhase::Prepared,
+            target_video: target.clone(),
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup: backup.clone(),
+            target_existed: true,
+            backup_created: true,
+        };
+        write_publication_journal(&journal_path, &journal).unwrap();
+
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().to_path_buf(),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        assert!(recover_unfinished_publication(&cfg).is_err());
+        assert!(journal_path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original-backup-bytes");
+
+        let err = full_sync(&client, &cfg, &state).await.unwrap_err();
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
+        assert!(mock.paths().is_empty());
+        assert!(journal_path.exists());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original-backup-bytes");
+    }
+
+    #[test]
+    fn rollback_phase_recovery_never_publishes_staged_map() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("map-staging.db");
+        let backup = swap_backup_path(&target, false);
+
+        let mut old_conn = schema::open_fresh_db(&target).unwrap();
+        old_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+                [],
+            )
+            .unwrap();
+        schema::finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+
+        let old_identity = LibraryIdentity {
+            server_id: "old-srv".into(),
+            user_id: "u1".into(),
+            server_url: "https://old.test".into(),
+        };
+        let old_rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &old_rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &old_identity,
+        )
+        .unwrap();
+
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+        let new_identity = LibraryIdentity {
+            server_id: "new-srv".into(),
+            user_id: "u1".into(),
+            server_url: "https://new.test".into(),
+        };
+        let new_rows = vec![schema::MapEntry {
+            jellyfin_id: "new".into(),
+            kind: "movie".into(),
+            kodi_id: 2,
+            file_id: 2,
+        }];
+        stage_map_rebuild(
+            &map_path,
+            &map_staging,
+            &MapRebuildPlan {
+                publication_id: "rollback-pub",
+                count: 1,
+                rows: &new_rows,
+                siblings: &[],
+                sibling_map_complete: false,
+                delta_boundary: "2026-02-01T00:00:00Z",
+                identity: Some(&new_identity),
+            },
+        )
+        .unwrap();
+        let backup_created = schema::prepare_swap_backup(&target, &backup).unwrap();
+        let outcome =
+            schema::swap_into_place_with_snapshot(&staging, &target, &backup, backup_created)
+                .unwrap();
+        assert!(outcome.live_updated);
+
+        // Simulate a crash after the video rollback finished but while the staged
+        // map was still present, with a durable rollback-only journal phase.
+        schema::restore_from_backup(&backup, &target).unwrap();
+        let journal_path = publication_journal_path(&map_path);
+        write_publication_journal(
+            &journal_path,
+            &PublicationJournal {
+                publication_id: "rollback-pub".into(),
+                phase: PublicationPhase::Rollback,
+                target_video: target.clone(),
+                staging_video: staging.clone(),
+                target_map: map_path.clone(),
+                staging_map: map_staging.clone(),
+                backup: backup.clone(),
+                target_existed: true,
+                backup_created,
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        recover_unfinished_publication(&cfg).unwrap();
+        assert!(!journal_path.exists());
+        assert!(!map_staging.exists());
+        let title: String = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original");
+        assert!(MapDb::lookup(&map_path, "old").unwrap().is_some());
+        assert!(MapDb::lookup(&map_path, "new").unwrap().is_none());
+        assert_eq!(
+            MapDb::library_identity(&map_path).unwrap(),
+            Some(old_identity)
+        );
+    }
+
+    #[test]
+    fn recovery_read_error_leaves_video_map_and_journal_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+        std::fs::rename(&staging, &target).unwrap();
+
+        let map_path = temp.path().join("map-dir");
+        std::fs::create_dir_all(&map_path).unwrap();
+        let map_staging = temp.path().join("map-staging.db");
+        std::fs::write(&map_staging, b"staged-map").unwrap();
+        let journal_path = publication_journal_path(&map_path);
+        write_publication_journal(
+            &journal_path,
+            &PublicationJournal {
+                publication_id: "read-error-pub".into(),
+                phase: PublicationPhase::VideoInstalled,
+                target_video: target.clone(),
+                staging_video: temp.path().join("staging.db"),
+                target_map: map_path.clone(),
+                staging_map: map_staging.clone(),
+                backup: swap_backup_path(&target, false),
+                target_existed: false,
+                backup_created: false,
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert!(recover_unfinished_publication(&cfg).is_err());
+        assert!(journal_path.exists());
+        assert!(map_staging.exists());
+        let title: String = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Replacement");
+    }
+
+    #[test]
+    fn recovery_rereads_journal_after_waiting_for_publication_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let backup = swap_backup_path(&target, false);
+        for (path, title) in [(&target, "New"), (&backup, "Old")] {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute("CREATE TABLE movie (c00 TEXT)", []).unwrap();
+            conn.execute("INSERT INTO movie VALUES (?1)", [title]).unwrap();
+        }
+        let map_path = temp.path().join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        write_publication_journal(
+            &journal_path,
+            &PublicationJournal {
+                publication_id: "stale-prepared".into(),
+                phase: PublicationPhase::Prepared,
+                target_video: target.clone(),
+                staging_video: temp.path().join("staging.db"),
+                target_map: map_path.clone(),
+                staging_map: temp.path().join("map-staging.db"),
+                backup: backup.clone(),
+                target_existed: true,
+                backup_created: true,
+            },
+        )
+        .unwrap();
+        let lock_path = publication_lock_path(&map_path);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let journal_for_thread = journal_path.clone();
+        let handle = std::thread::spawn(move || {
+            let _lock = acquire_swap_lock(&lock_path).unwrap();
+            locked_tx.send(()).unwrap();
+            go_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::remove_file(&journal_for_thread).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        locked_rx.recv().unwrap();
+        go_tx.send(()).unwrap();
+        let started = Instant::now();
+        let cfg = Config {
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        recover_unfinished_publication(&cfg).unwrap();
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+        assert!(elapsed >= std::time::Duration::from_millis(50));
+        let title: String = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "New", "stale journal must not roll back after publisher completes");
+    }
+
+    #[tokio::test]
+    async fn identity_probe_retries_while_playback_is_active() {
+        let mock = crate::testutil::spawn_mock_toggle("/System/Info/Public");
+        mock.set_failing(true);
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "mock-server".into(),
+            user_id: "u1".into(),
+            server_url: mock.base.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        state.set_playing(true);
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(state.library_transition_pending());
+        mock.set_failing(false);
+        let deadline = Instant::now() + std::time::Duration::from_secs(6);
+        while Instant::now() < deadline && state.library_transition_pending() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            !state.library_transition_pending(),
+            "read-only identity probing must progress while playback is active"
+        );
+        assert!(state.is_playing());
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+
+    #[tokio::test]
+    async fn verified_identity_stays_unfenced_after_queued_resync_terminal_failure() {
+        let mock = crate::testutil::spawn_mock_toggle("/System/Info/Public");
+        mock.set_failing(true);
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "mock-server".into(),
+            user_id: "u1".into(),
+            server_url: mock.base.clone(),
+        };
+        let rows: Vec<schema::MapEntry> = (0..10)
+            .map(|i| schema::MapEntry {
+                jellyfin_id: format!("old-{i}"),
+                kind: "movie".into(),
+                kodi_id: i64::from(i) + 1,
+                file_id: i64::from(i) + 1,
+            })
+            .collect();
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            10,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        let worker = tokio::spawn(run_sync_workers(client.clone(), cfg, state.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(state.library_transition_pending());
+        state.request_resync();
+        mock.set_failing(false);
+        let deadline = Instant::now() + std::time::Duration::from_secs(6);
+        while Instant::now() < deadline && state.library_transition_pending() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            !state.library_transition_pending(),
+            "verified identity must lift the transition fence even with a manual resync queued"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while Instant::now() < deadline && state.has_pending_resync() {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!state.has_pending_resync());
+        assert!(!state.library_transition_pending());
+        let reply = crate::ipc::dispatch("SEARCH movie", &client, &state)
+            .await
+            .expect("account-bound IPC must remain usable after terminal resync failure");
+        assert!(reply.is_array());
         state.request_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
     }

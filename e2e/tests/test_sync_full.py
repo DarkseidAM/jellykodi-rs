@@ -508,6 +508,51 @@ def test_swap_fallback_or_online_backup_stays_coherent(repo_root, kodi_home, fak
         assert db.stat().st_ino == inode_before
 
 
+def test_manual_resync_defers_while_database_busy_and_resumes_after_close(
+    repo_root, kodi_home, fake_jellyfin
+):
+    base = fake_jellyfin.base_url
+    db = live_db(kodi_home)
+    sc = build_sidecar(repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base)
+    lock = None
+    try:
+        sc.wait_ready()
+        status1 = wait_full_synced(sc.send, timeout=60)
+        t1 = status1["last_full_sync"]
+
+        lock = sqlite3.connect(db, isolation_level=None)
+        lock.execute("BEGIN IMMEDIATE")
+        assert sc.send("RESYNC")["queued"] is True
+        wait_status(
+            sc.send,
+            lambda s: bool(s.get("last_error"))
+            and "busy with open connections" in str(s.get("last_error")),
+            timeout=90,
+            what="manual resync deferred while live DB is busy",
+        )
+        lock.execute("ROLLBACK")
+        lock.close()
+        lock = None
+
+        status2 = wait_status(
+            sc.send,
+            lambda s: not s["syncing"]
+            and bool(s.get("last_full_sync"))
+            and s["last_full_sync"] != t1
+            and not s.get("last_error"),
+            timeout=60,
+            what="manual resync completes after live DB is quiesced",
+        )
+        assert status2["last_full_sync"] != t1
+    finally:
+        sc.stop()
+        if lock is not None:
+            try:
+                lock.execute("ROLLBACK")
+            finally:
+                lock.close()
+
+
 # --------------------------------------------------------------------------- #
 # Step 8: backup artifact                                                     #
 # --------------------------------------------------------------------------- #

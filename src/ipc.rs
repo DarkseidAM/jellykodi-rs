@@ -276,21 +276,32 @@ pub async fn handle_event(
         "ipc event={event} item={item_id} psid={play_session_id} method={play_method} pos={pos:.1}s dur={duration:.1}s"
     );
 
-    if state.library_transition_pending() {
-        info!(event, item_id, "ignoring account-bound playback event during library transition");
-        return Ok(json!({"ok": true, "ignored": "transition_pending"}));
-    }
-    if !account_key.is_empty() && account_key != client.account_key() {
-        info!(
-            event,
-            item_id,
-            %account_key,
-            expected = %client.account_key(),
-            "ignoring stale playback event from superseded account"
-        );
-        return Ok(json!({"ok": true, "ignored": "stale_account"}));
-    }
-    if account_key.is_empty() && state.reject_untagged_playback() {
+    let terminal = matches!(event, "stopped" | "ended");
+    let stale_account = !account_key.is_empty() && account_key != client.account_key();
+    let fenced = state.library_transition_pending()
+        || stale_account
+        || (account_key.is_empty() && state.reject_untagged_playback());
+    if fenced {
+        // Allow a terminal event for a session we previously accepted to clear
+        // the local idle gate, without reporting or touching account-bound data.
+        if terminal && state.active_playback_matches(&item_id, &play_session_id) {
+            state.set_playing(false);
+            state.end_playback(&item_id, &play_session_id);
+        }
+        if state.library_transition_pending() {
+            info!(event, item_id, "ignoring account-bound playback event during library transition");
+            return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+        }
+        if stale_account {
+            info!(
+                event,
+                item_id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale playback event from superseded account"
+            );
+            return Ok(json!({"ok": true, "ignored": "stale_account"}));
+        }
         info!(
             event,
             item_id,
@@ -341,6 +352,7 @@ pub async fn handle_event(
         "stopped" | "ended" => {
             state.set_playing(false);
             if !item_id.is_empty() {
+                state.end_playback(&item_id, &play_session_id);
                 // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
                 // A stop from a session that a newer `started` superseded must not
                 // take over the widget cache.

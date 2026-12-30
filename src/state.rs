@@ -855,6 +855,39 @@ impl AppState {
         }
     }
 
+    /// True only when a previously accepted `started` event matches this
+    /// item/session pair; used to clear local playback state for a fenced
+    /// terminal event without reporting it to Jellyfin.
+    pub fn active_playback_matches(&self, item_id: &str, session_id: &str) -> bool {
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some((active_item, active_session)) if active_item == item_id => {
+                active_session.is_empty()
+                    || session_id.is_empty()
+                    || active_session == session_id
+            }
+            _ => false,
+        }
+    }
+
+    pub fn end_playback(&self, item_id: &str, session_id: &str) {
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((active_item, active_session)) = active.as_ref()
+            && active_item == item_id
+            && (active_session.is_empty()
+                || session_id.is_empty()
+                || active_session == session_id)
+        {
+            *active = None;
+        }
+    }
+
     /// Number of pending stop-time values (bounded by the admission cap).
     #[cfg(test)]
     pub fn cw_optimistic_len(&self) -> usize {

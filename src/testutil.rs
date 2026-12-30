@@ -51,7 +51,7 @@ pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
     spawn_mock_internal(fail, None, None)
 }
 
-/// A mock where matching requests fail with 503 while `set_failing(true)` is set.
+/// A mock where matching requests fail with 401 while `set_failing(true)` is set.
 pub fn spawn_mock_toggle(fail: &str) -> MockJellyfin {
     spawn_mock_internal(None, None, Some(fail))
 }

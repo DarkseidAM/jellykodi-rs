@@ -2190,12 +2190,57 @@ pub fn database_has_open_handles(target: &Path) -> bool {
     false
 }
 
-fn ensure_database_quiesced(target: &Path) -> Result<()> {
-    if target.try_exists()? && database_has_open_handles(target) {
-        return Err(JellyError::Other(format!(
-            "live database {} is busy with open connections; defer file replacement until Kodi closes it",
+/// True when a Kodi process is present (or process visibility is unavailable),
+/// meaning it could reopen the live database path at any point during replacement.
+pub fn kodi_process_running() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().filter(|s| s.chars().all(|c| c.is_ascii_digit())) else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        if comm.trim().to_ascii_lowercase().starts_with("kodi") {
+            return true;
+        }
+    }
+    false
+}
+
+/// None when file replacement is safe right now; otherwise a human-readable
+/// deferral reason. A point-in-time open-handle scan is only used in addition
+/// to requiring Kodi itself to be absent, never as permission to replace a live
+/// database while Kodi can still reopen it.
+pub fn database_replacement_deferred_reason(target: &Path) -> Option<String> {
+    if !target.try_exists().unwrap_or(false) {
+        return None;
+    }
+    if kodi_process_running() || database_has_open_handles(target) {
+        return Some(format!(
+            "live database {} is busy with open connections or Kodi is running; defer file replacement until Kodi is stopped",
             target.display()
-        )));
+        ));
+    }
+    None
+}
+
+fn ensure_database_quiesced(target: &Path) -> Result<()> {
+    if let Some(reason) = database_replacement_deferred_reason(target) {
+        return Err(JellyError::Deferred(reason));
+    }
+    Ok(())
+}
+
+fn sync_file_and_parent(path: &Path) -> Result<()> {
+    std::fs::File::open(path)?.sync_all()?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        dir.sync_all()?;
     }
     Ok(())
 }
@@ -2203,14 +2248,15 @@ fn ensure_database_quiesced(target: &Path) -> Result<()> {
 fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {
     ensure_database_quiesced(target)?;
     match std::fs::rename(staging, target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(rename_err) => copy_replace_atomic(staging, target).map_err(|copy_err| {
             JellyError::Other(format!(
                 "atomic rename into {} failed ({rename_err}); temp copy failed ({copy_err})",
                 target.display()
             ))
-        }),
+        })?,
     }
+    sync_file_and_parent(target)
 }
 
 /// Safely remove a live database installed at a previously absent path.
@@ -2432,6 +2478,7 @@ pub fn swap_into_place_with_snapshot(
         };
         match backup_result {
             Ok(()) => {
+                sync_file_and_parent(target).map_err(SwapError::Refused)?;
                 let _ = std::fs::remove_file(staging);
                 return Ok(SwapOutcome {
                     live_updated: true,
@@ -2448,7 +2495,13 @@ pub fn swap_into_place_with_snapshot(
                 // open would leave old and new connections racing on the same
                 // journal paths. Defer it instead of replacing/moving in place.
                 ensure_database_quiesced(target).map_err(SwapError::Deferred)?;
-                replace_live_file(staging, target).map_err(SwapError::Refused)?;
+                match replace_live_file(staging, target) {
+                    Ok(()) => {}
+                    Err(JellyError::Deferred(message)) => {
+                        return Err(SwapError::Deferred(JellyError::Deferred(message)));
+                    }
+                    Err(install_err) => return Err(SwapError::Refused(install_err)),
+                }
                 let _ = std::fs::remove_file(staging);
                 remove_db_sidecars(target);
                 if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
@@ -2467,7 +2520,10 @@ pub fn swap_into_place_with_snapshot(
             }
         }
     }
-    replace_live_file(staging, target).map_err(SwapError::Refused)?;
+    replace_live_file(staging, target).map_err(|e| match e {
+        JellyError::Deferred(message) => SwapError::Deferred(JellyError::Deferred(message)),
+        other => SwapError::Refused(other),
+    })?;
     let _ = std::fs::remove_file(staging);
     remove_db_sidecars(target);
     Ok(SwapOutcome {
@@ -3556,6 +3612,16 @@ fn url_matches_base(url: &str, base: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
 }
 
+/// Recognizes the generated artwork route (`/Items/<id>/Images/...`) relative
+/// to a base URL, so a nested new base (for example `host` -> `host/Items`)
+/// does not mistake a genuine old artwork URL for an already-migrated one.
+fn is_generated_artwork_url_under(url: &str, base: &str) -> bool {
+    url_matches_base(url, base)
+        && url.strip_prefix(base).is_some_and(|rest| {
+            rest.starts_with("/Items/") && rest.contains("/Images/")
+        })
+}
+
 pub fn rewrite_art_urls_in_place(
     kodi_db_path: &Path,
     old_base: &str,
@@ -3584,8 +3650,8 @@ pub fn rewrite_art_urls_in_place(
         let mut out = Vec::new();
         for row in mapped {
             let (rowid, url) = row?;
-            let already_migrated =
-                new_nested_under_old && url_matches_base(&url, new_base);
+            let already_migrated = new_nested_under_old
+                && is_generated_artwork_url_under(&url, new_base);
             if url_matches_base(&url, old_base) && !already_migrated {
                 out.push((rowid, url));
             }
@@ -3841,6 +3907,30 @@ impl MapDb {
             return Ok(Some(row.get(0)?));
         }
         Ok(None)
+    }
+
+    /// Strict metadata lookup: an absent database, table or key returns `None`,
+    /// while open/prepare/query errors are propagated so recovery never mistakes
+    /// a read error for proof that a value/key is absent.
+    pub fn get_meta_strict(path: &Path, key: &str) -> Result<Option<String>> {
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let conn = open_map_db(path)?;
+        let mut stmt = match conn.prepare("SELECT v FROM meta WHERE k=?1") {
+            Ok(s) => s,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        match stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn set_meta(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -6927,6 +7017,7 @@ mod tests {
         drop(stg);
 
         assert!(database_has_open_handles(&target));
+        assert!(database_replacement_deferred_reason(&target).is_some());
         let err = replace_live_file(&staging, &target).unwrap_err();
         assert!(err.to_string().contains("busy with open connections"), "{err}");
         assert_eq!(std::fs::read(&wal).unwrap(), b"live-wal");
@@ -6939,6 +7030,7 @@ mod tests {
 
         drop(conn);
         assert!(!database_has_open_handles(&target));
+        assert!(database_replacement_deferred_reason(&target).is_none());
         replace_live_file(&staging, &target).unwrap();
         assert!(!staging.exists());
         let title: String = Connection::open(&target)
@@ -6946,6 +7038,74 @@ mod tests {
             .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(title, "Replacement");
+    }
+
+    #[test]
+    fn nested_root_to_items_art_base_rewrite_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE art (media_id INTEGER, media_type TEXT, type TEXT, url TEXT);
+             INSERT INTO art VALUES (1,'movie','poster','http://host.test:8096/Items/a/Images/Primary?tag=1');
+             INSERT INTO art VALUES (2,'movie','fanart','http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let first = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096",
+            "http://host.test:8096/Items",
+        )
+        .unwrap();
+        assert_eq!(first, 1, "old artwork route must be rewritten to the new base");
+        let second = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096",
+            "http://host.test:8096/Items",
+        )
+        .unwrap();
+        assert_eq!(second, 0, "retry must not prepend the new base twice");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let urls: Vec<String> = conn
+            .prepare("SELECT url FROM art ORDER BY media_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://host.test:8096/Items/Items/a/Images/Primary?tag=1",
+                "http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_meta_lookup_distinguishes_absent_from_read_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing.db");
+        assert_eq!(MapDb::get_meta_strict(&missing, "publication_id").unwrap(), None);
+
+        let empty = temp.path().join("empty.db");
+        rusqlite::Connection::open(&empty).unwrap();
+        assert_eq!(MapDb::get_meta_strict(&empty, "publication_id").unwrap(), None);
+
+        let map_path = temp.path().join("map.db");
+        MapDb::set_meta(&map_path, "publication_id", "pub-1").unwrap();
+        assert_eq!(
+            MapDb::get_meta_strict(&map_path, "publication_id").unwrap().as_deref(),
+            Some("pub-1")
+        );
+        assert_eq!(MapDb::get_meta_strict(&map_path, "other").unwrap(), None);
+
+        let dir = temp.path().join("directory-db");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(MapDb::get_meta_strict(&dir, "publication_id").is_err());
     }
 
     #[test]

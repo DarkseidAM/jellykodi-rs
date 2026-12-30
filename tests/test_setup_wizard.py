@@ -412,6 +412,68 @@ class SetupWizardTest(unittest.TestCase):
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertEqual(stored["server_url"], "https://locked.test")
 
+    def test_apply_addon_settings_locked_does_not_revive_acknowledged_rebuild(self):
+        import fcntl
+        import threading
+
+        for key, value in {
+            "server_url": "https://jf.test",
+            "user_id": "u1",
+            "access_token": "tok",
+            "username": "",
+            "app_password": "",
+            "device_id": "dev",
+        }.items():
+            self.settings[key] = value
+        self.config_store.write_config(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "pending_library_rebuild": True,
+                "pending_library_rebuild_generation": "old-gen",
+                "device_id": "dev",
+            },
+            self.config_path,
+            self.addon,
+        )
+        lock_path = self.config_path + ".lock"
+        lock_file = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        started = threading.Event()
+
+        def worker():
+            started.set()
+            self.config_store.apply_addon_settings(
+                addon=self.addon, invalidate_token_cache=False
+            )
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(2))
+            time.sleep(0.05)
+            acked = {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+            Path(self.config_path).write_text(
+                json.dumps(acked), encoding="utf-8"
+            )
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertNotIn("pending_library_rebuild", stored)
+        self.assertNotIn("pending_library_rebuild_generation", stored)
+        self.assertEqual(stored["server_url"], "https://jf.test")
+
     def test_library_status_unreadable_map_propagates_error(self):
         err = self.wizard.WizardError("library_read_failed", "Library read failed")
         with patch.object(self.wizard, "_helper", side_effect=err):
