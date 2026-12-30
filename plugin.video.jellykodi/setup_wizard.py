@@ -494,7 +494,7 @@ def _password_login(
     result = _helper(
         args,
         input_data=json.dumps({"username": username, "password": password}),
-        timeout=25.0,
+        timeout=40.0,
     )
     if not isinstance(result, dict):
         raise WizardError("login_failed", "Sign-in returned invalid data.")
@@ -621,7 +621,15 @@ def run_wizard() -> bool:
         if selected is None:
             return False
         result = selected["result"]
-        server_id = str(server.get("id") or result.get("server_id") or "")
+        probe_server_id = str(server.get("id") or "")
+        result_server_id = str(result.get("server_id") or "")
+        if probe_server_id and result_server_id and probe_server_id != result_server_id:
+            raise WizardError(
+                "server_changed",
+                "The server reported a different identity during sign-in. "
+                "Run the setup wizard again.",
+            )
+        server_id = probe_server_id or result_server_id
         user_id = str(result.get("user_id") or existing_cfg.get("user_id") or "")
         needs_rebuild = _needs_rebuild_confirmation(server_id, user_id, library)
         if needs_rebuild and not _yesno(
@@ -641,6 +649,9 @@ def run_wizard() -> bool:
             password=selected["password"],
             rebuild_library=needs_rebuild,
             restart=False,
+            expected_server_url=str(existing_cfg.get("server_url") or ""),
+            expected_user_id=str(existing_cfg.get("user_id") or ""),
+            expected_server_id=str(existing_cfg.get("server_id") or ""),
             addon=addon,
         )
         addon_config.request_restart(addon)

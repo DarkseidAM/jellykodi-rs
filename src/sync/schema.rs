@@ -2391,9 +2391,53 @@ pub fn stage_map_rebuild(live: &Path, staging: &Path, plan: &MapRebuildPlan<'_>)
     Ok(())
 }
 
+fn map_swap_lock_path(map_path: &Path) -> PathBuf {
+    let file_name = map_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("jellykodi_map.db");
+    map_path.with_file_name(format!("{file_name}.swap.lock"))
+}
+
+/// Shared guard held by map readers (such as the IPC stop path) so they never
+/// open the live map across a publication rename.
+pub fn acquire_map_read_guard(map_path: &Path) -> Result<std::fs::File> {
+    let lock_path = map_swap_lock_path(map_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
+    let lock_path = map_swap_lock_path(map_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Publish a staged replacement file over `target` with one atomic rename.
 /// The previous file remains at `target` if the rename fails.
 pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
+    let _map_swap = acquire_map_swap_lock(target)?;
+    // Remove stale sidecars before the rename so old WAL frames can never be
+    // associated with the newly installed map file.
+    remove_db_sidecars(target);
     std::fs::rename(staging, target)?;
     remove_db_sidecars(target);
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
@@ -7138,6 +7182,39 @@ mod tests {
                 "http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2",
             ]
         );
+    }
+
+    #[test]
+    fn publish_staged_file_waits_for_map_readers_and_removes_stale_wal() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("jellykodi_map.db");
+        let staging = temp.path().join("map-staging.db");
+        let wal_path = temp.path().join("jellykodi_map.db-wal");
+        std::fs::write(&map_path, b"old-map").unwrap();
+        std::fs::write(&staging, b"new-map").unwrap();
+        std::fs::write(&wal_path, b"stale-wal").unwrap();
+
+        let reader = acquire_map_read_guard(&map_path).unwrap();
+        let map_for_thread = map_path.clone();
+        let staging_for_thread = staging.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = publish_staged_file(&staging_for_thread, &map_for_thread);
+            let _ = tx.send(result.is_ok());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "publication must wait for map readers"
+        );
+        drop(reader);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        );
+        handle.join().unwrap();
+        assert_eq!(std::fs::read(&map_path).unwrap(), b"new-map");
+        assert!(!wal_path.exists());
     }
 
     #[test]

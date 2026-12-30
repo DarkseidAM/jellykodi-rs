@@ -160,6 +160,9 @@ fn reclaim_abandoned_staging_files(staging_dir: &Path, target_stem: &str) {
 }
 
 fn acquire_swap_lock(path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -432,9 +435,8 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        let dir = std::fs::File::open(parent)?;
+        dir.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -443,16 +445,18 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
     result
 }
 
-fn remove_publication_journal(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
 fn remove_publication_journal_checked(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn remove_with_sidecars(path: &Path) {
@@ -651,14 +655,28 @@ fn commit_library_pair(
             )));
         }
         cleanup_publication_staging(&journal);
-        remove_publication_journal(&journal_path);
+        if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
+            warn!(
+                "map publish failed after video swap ({map_err}); restored previous library but journal removal failed ({remove_err}); recovery pending"
+            );
+            return Err(JellyError::RecoveryPending(format!(
+                "map publish failed after video swap ({map_err}); journal removal failed ({remove_err}); recovery pending"
+            )));
+        }
         warn!("map publish failed after video swap ({map_err}); restored previous library");
         return Err(JellyError::Other(format!(
             "map publish failed after video swap: {map_err}"
         )));
     }
     cleanup_publication_staging(&journal);
-    remove_publication_journal(&journal_path);
+    if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
+        warn!(
+            "library publication completed but journal removal failed ({remove_err}); recovery pending"
+        );
+        return Err(JellyError::RecoveryPending(format!(
+            "library publication completed but journal removal failed ({remove_err}); recovery pending"
+        )));
+    }
     Ok(outcome.live_updated)
 }
 
@@ -681,7 +699,14 @@ fn await_failed_rollback(
         )));
     }
     cleanup_publication_staging(journal);
-    remove_publication_journal(journal_path);
+    if let Err(remove_err) = remove_publication_journal_checked(journal_path) {
+        warn!(
+            "{context}; restored previous library but journal removal failed ({remove_err}); recovery pending"
+        );
+        return Err(JellyError::RecoveryPending(format!(
+            "{context}; restored previous library but journal removal failed ({remove_err}); recovery pending: {original_error}"
+        )));
+    }
     warn!("{context}; restored previous library");
     Err(original_error)
 }
@@ -757,6 +782,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         skip_initial_delta = true;
     }
     if map_empty && force_rebuild_marker {
+        force_identity_rebuild = true;
         block_delta = true;
         skip_initial_delta = true;
         mark_untagged_playback_blocked(&cfg);
@@ -813,7 +839,15 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
             state.request_resync();
         } else {
-            match full_sync(&client, &cfg, &state).await {
+            match full_sync_with_options(
+                &client,
+                &cfg,
+                &state,
+                force_identity_rebuild,
+                pending_identity.clone(),
+            )
+            .await
+            {
                 Ok(()) => {
                     force_identity_rebuild = false;
                     block_delta = false;
@@ -5195,6 +5229,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn empty_map_rebuild_preserves_existing_backup() {
+        let mock = crate::testutil::spawn_mock();
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let target = db_dir.join("MyVideos150.db");
+        let mut conn = schema::open_fresh_db(&target).unwrap();
+        schema::finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        let normal_backup = swap_backup_path(&target, false);
+        let identity_backup = swap_backup_path(&target, true);
+        std::fs::write(&normal_backup, b"existing-recovery-point").unwrap();
+
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: db_dir,
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            pending_library_rebuild: true,
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(6);
+        while Instant::now() < deadline
+            && (state.library_transition_pending() || !map_path.exists())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!state.library_transition_pending());
+        assert!(map_path.exists());
+        assert_eq!(
+            std::fs::read(&normal_backup).unwrap(),
+            b"existing-recovery-point"
+        );
+        assert!(identity_backup.is_file());
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
     }
 
     #[tokio::test]

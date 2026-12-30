@@ -82,6 +82,10 @@ async fn main() {
         }
     };
 
+    if let Some(server_id) = probed_server_id.as_deref() {
+        client.adopt_server_identity(server_id);
+    }
+
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
     state.set_online(initial_online);
     *state.library_paths.write().await = Some(state::LibraryPaths {

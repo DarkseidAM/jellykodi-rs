@@ -955,6 +955,8 @@ pub async fn search_items(
     if let Some(paths) = state.library_paths.read().await.clone() {
         let term_owned = term.to_string();
         let local = tokio::task::spawn_blocking(move || {
+            let _map_guard =
+                crate::sync::schema::acquire_map_read_guard(&paths.map_db_path)?;
             let videos = crate::sync::find_or_create_myvideos_path(&paths.kodi_db_dir)?;
             crate::sync::schema::search_local(&videos, &paths.map_db_path, &term_owned, 40)
         })

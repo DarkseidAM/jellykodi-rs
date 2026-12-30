@@ -237,6 +237,7 @@ class SetupWizardTest(unittest.TestCase):
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         started = threading.Event()
+        done = threading.Event()
         results = []
         errors = []
 
@@ -248,12 +249,16 @@ class SetupWizardTest(unittest.TestCase):
                 )
             except Exception as exc:
                 errors.append(exc)
+            finally:
+                done.set()
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
         try:
             self.assertTrue(started.wait(2))
-            time.sleep(0.05)
+            self.assertFalse(done.wait(0.2), "worker must block on the config lock")
+            before = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+            self.assertEqual(before["user_id"], "old-user")
             acked = {
                 "server_url": "https://jf.test",
                 "server_id": "srv-1",
@@ -269,6 +274,7 @@ class SetupWizardTest(unittest.TestCase):
             lock_file.close()
         thread.join(5)
         self.assertFalse(thread.is_alive())
+        self.assertTrue(done.is_set())
         if errors:
             raise errors[0]
         self.assertEqual(results, [True])
@@ -310,6 +316,142 @@ class SetupWizardTest(unittest.TestCase):
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertNotIn("pending_library_rebuild", stored)
         self.assertNotIn("pending_library_rebuild_generation", stored)
+
+    def test_token_cache_uses_configured_path(self):
+        custom_dir = os.path.join(self.profile, "cache")
+        os.makedirs(custom_dir)
+        custom_path = os.path.join(custom_dir, "custom_token.json")
+        default_path = os.path.join(self.profile, "token_cache.json")
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "device_id": "dev",
+                "access_token": "stale-config-token",
+                "token_cache_path": custom_path,
+            }
+        )
+        Path(custom_path).write_text(
+            json.dumps(
+                {
+                    "token": "custom-token",
+                    "server_url": "https://jf.test",
+                    "server_id": "srv-1",
+                    "user_id": "u1",
+                    "device_id": "dev",
+                }
+            ),
+            encoding="utf-8",
+        )
+        Path(default_path).write_text(
+            json.dumps(
+                {
+                    "token": "wrong-default-token",
+                    "server_url": "https://jf.test",
+                    "server_id": "srv-1",
+                    "user_id": "u1",
+                    "device_id": "dev",
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.config_store.read_cached_token(self.addon), "custom-token"
+        )
+        self.config_store.save_setup_result(
+            "https://jf.test",
+            "srv-1",
+            {},
+            keep_account=True,
+            store_password=True,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["access_token"], "custom-token")
+        self.assertFalse(os.path.exists(custom_path))
+        self.assertTrue(os.path.exists(default_path))
+
+    def test_save_setup_result_rejects_changed_identity_under_lock(self):
+        snapshot = {
+            "server_url": "https://jf.test",
+            "server_id": "srv-1",
+            "user_id": "u1",
+            "access_token": "tok-old",
+        }
+        changed = {
+            "server_url": "https://jf.test",
+            "server_id": "srv-1",
+            "user_id": "u2",
+            "access_token": "tok-new",
+        }
+        self.config_store.write_config(changed, self.config_path, self.addon)
+        with self.assertRaises(ValueError):
+            self.config_store.save_setup_result(
+                "https://jf.test",
+                "srv-1",
+                {},
+                keep_account=True,
+                store_password=True,
+                expected_server_url=snapshot["server_url"],
+                expected_user_id=snapshot["user_id"],
+                expected_server_id=snapshot["server_id"],
+                addon=self.addon,
+            )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored, changed)
+
+        self.config_store.save_setup_result(
+            "https://jf.test",
+            "srv-1",
+            {},
+            keep_account=True,
+            store_password=True,
+            expected_server_url=changed["server_url"],
+            expected_user_id=changed["user_id"],
+            expected_server_id=changed["server_id"],
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["user_id"], "u2")
+        self.assertEqual(stored["access_token"], "tok-new")
+
+    def test_wizard_rejects_server_identity_change_during_sign_in(self):
+        server = {"id": "srv-A", "name": "A", "server_name": "A"}
+        selected = {
+            "kind": "password",
+            "result": {
+                "access_token": "tok",
+                "user_id": "u1",
+                "server_id": "srv-B",
+            },
+            "username": "alice",
+            "password": "pw",
+            "store_password": True,
+        }
+        with patch.object(
+            self.wizard,
+            "_probe_flow",
+            return_value=("https://jf.test", server, True, False),
+        ), patch.object(self.wizard, "_library_status", return_value={}), patch.object(
+            self.wizard, "_choose_auth", return_value=selected
+        ), patch.object(
+            self.wizard.addon_config, "save_setup_result"
+        ) as save:
+            self.assertFalse(self.wizard.run_wizard())
+            save.assert_not_called()
+
+    def test_password_login_timeout_covers_auth_and_probe(self):
+        with patch.object(self.wizard, "_public_users", return_value=[]), patch.object(
+            self.wizard, "_ask_text", side_effect=["alice", "pw"]
+        ), patch.object(
+            self.wizard,
+            "_helper",
+            return_value={"access_token": "tok", "user_id": "u1", "server_id": "srv-1"},
+        ) as helper:
+            result = self.wizard._password_login("https://jf.test", False, {})
+        self.assertIsNotNone(result)
+        self.assertGreaterEqual(helper.call_args.kwargs.get("timeout", 0), 30.0)
 
     def _write_config_with_age(self, cfg: dict, age_seconds: float = 50.0) -> None:
         self.config_store.write_config(cfg, self.config_path, self.addon)

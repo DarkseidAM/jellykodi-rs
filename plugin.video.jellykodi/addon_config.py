@@ -180,15 +180,27 @@ def config_complete(cfg: dict | None) -> bool:
     return bool(token or (username and password))
 
 
-def remove_token_cache(addon=None) -> None:
+def token_cache_path(cfg: dict | None = None, addon=None) -> str:
+    if cfg is None:
+        try:
+            cfg = load_config(addon=addon)
+        except ConfigError:
+            cfg = {}
+    raw = cfg.get("token_cache_path") if isinstance(cfg, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    return os.path.join(profile_dir(addon), "token_cache.json")
+
+
+def remove_token_cache(addon=None, cfg: dict | None = None) -> None:
     try:
-        os.remove(os.path.join(profile_dir(addon), "token_cache.json"))
+        os.remove(token_cache_path(cfg, addon))
     except OSError:
         pass
 
 
 def read_cached_token(addon=None) -> str:
-    path = os.path.join(profile_dir(addon), "token_cache.json")
+    path = token_cache_path(addon=addon)
     try:
         with open(path, encoding="utf-8") as fh:
             parsed = json.load(fh)
@@ -201,8 +213,8 @@ def read_cached_token(addon=None) -> str:
     return ""
 
 
-def _token_cache_fresh(addon=None) -> bool:
-    cache_path = os.path.join(profile_dir(addon), "token_cache.json")
+def _token_cache_fresh(addon=None, cfg: dict | None = None) -> bool:
+    cache_path = token_cache_path(cfg, addon)
     try:
         cache_mtime = os.path.getmtime(cache_path)
     except OSError:
@@ -220,15 +232,16 @@ def load_active_cached_token(
     user_id: str,
     device_id: str,
     addon=None,
+    cfg: dict | None = None,
 ) -> str:
     """Resolve token_cache.json with the same freshness/identity rules as the daemon.
 
     A stale or foreign cache entry (different server/user/device) is rejected instead
     of being promoted into config.json.
     """
-    if not _token_cache_fresh(addon):
+    if not _token_cache_fresh(addon, cfg):
         return ""
-    path = os.path.join(profile_dir(addon), "token_cache.json")
+    path = token_cache_path(cfg, addon)
     try:
         with open(path, encoding="utf-8") as fh:
             parsed = json.load(fh)
@@ -292,6 +305,7 @@ def resolve_keep_token(
         user_id,
         device_id,
         addon=addon,
+        cfg=existing_cfg,
     )
 
 
@@ -342,7 +356,7 @@ def apply_addon_settings(addon=None, invalidate_token_cache: bool = True) -> dic
         cfg = build_addon_config(addon)
         _write_config_unlocked(cfg, path)
         if invalidate_token_cache:
-            remove_token_cache(addon)
+            remove_token_cache(addon, cfg)
     return cfg
 
 
@@ -357,12 +371,29 @@ def save_setup_result(
     password: str | None = None,
     rebuild_library: bool = False,
     restart: bool = True,
+    expected_server_url: str | None = None,
+    expected_user_id: str | None = None,
+    expected_server_id: str | None = None,
     addon=None,
 ) -> dict:
     addon = _addon(addon)
     path = config_path(addon)
     with _config_lock(path):
         old = load_config(path, addon)
+        if (
+            expected_server_url is not None
+            and (old.get("server_url") or "").rstrip("/")
+            != expected_server_url.rstrip("/")
+        ) or (
+            expected_user_id is not None
+            and (old.get("user_id") or "") != expected_user_id
+        ) or (
+            expected_server_id is not None
+            and (old.get("server_id") or "") != expected_server_id
+        ):
+            raise ValueError(
+                "Configuration changed while setup was open; re-run the setup wizard."
+            )
         result = result or {}
         cfg = dict(old)
         server_url = server_url.rstrip("/")
@@ -416,7 +447,7 @@ def save_setup_result(
                 "Setup did not produce a complete configuration; the previous configuration was kept."
             )
         _write_config_unlocked(cfg, path)
-        remove_token_cache(addon)
+        remove_token_cache(addon, cfg)
         _apply_settings_to_addon(addon, server_url, user_id, saved_user, saved_pass, token)
         if restart:
             request_restart(addon)

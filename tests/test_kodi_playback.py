@@ -310,6 +310,24 @@ class UpNextServiceTest(KodiTest):
                         play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
                 self.assertEqual(self.properties, {})
 
+    def test_ignored_playback_end_skips_play_next(self):
+        self.properties.update(
+            {"jellykodi.item_id": "current", "jellykodi.series_id": "show"}
+        )
+        self.service.notify_daemon = Mock(
+            return_value={"ok": True, "ignored": "stale_account"}
+        )
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.series_id = "show"
+        player.getTime = Mock(return_value=0.0)
+        player.getTotalTime = Mock(return_value=0.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_not_called()
+
     def test_premature_playback_end_reports_current_pos_and_skips_play_next(self):
         self.service.notify_daemon = Mock()
         self.service._setting_on = Mock(return_value=True)

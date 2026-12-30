@@ -491,6 +491,13 @@ pub async fn apply_stop_local_update(
     let map_path = map_db_path.to_path_buf();
     let iid_db = item_id.to_string();
     let _ = tokio::task::spawn_blocking(move || {
+        let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
+            Ok(guard) => guard,
+            Err(e) => {
+                warn!("map read guard: {e}");
+                return;
+            }
+        };
         let videos = match crate::sync::find_or_create_myvideos_path(&db_dir) {
             Ok(p) => p,
             Err(e) => {

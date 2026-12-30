@@ -314,7 +314,7 @@ class UpNextMonitor(xbmc.Monitor):
             xbmc.log(f"[jellykodi] up next play skipped: {exc}", xbmc.LOGINFO)
 
 
-def notify_daemon(payload: dict) -> None:
+def notify_daemon(payload: dict) -> dict | None:
     try:
         xbmc.log(
             f"[jellykodi] notify_daemon event={payload.get('event')} item={payload.get('item_id')} pos={payload.get('pos')}",
@@ -324,9 +324,14 @@ def notify_daemon(payload: dict) -> None:
             s.settimeout(2.0)
             s.connect(sock_path())
             s.sendall(b"EVENT " + json.dumps(payload).encode("utf-8") + b"\n")
-            s.recv(4096)
+            raw = s.recv(4096)
+        if not raw:
+            return None
+        reply = json.loads(raw.decode("utf-8").strip())
+        return reply if isinstance(reply, dict) else None
     except Exception as exc:
         xbmc.log(f"[jellykodi] notify_daemon error: {exc}", xbmc.LOGWARNING)
+        return None
 
 
 class UnifiedJellyPlayer(xbmc.Player):
@@ -343,10 +348,10 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.next_media_type = ""
         self.intro_skipped = False
 
-    def _notify(self, payload: dict) -> None:
+    def _notify(self, payload: dict) -> dict | None:
         if self.account_key:
             payload["account_key"] = self.account_key
-        notify_daemon(payload)
+        return notify_daemon(payload)
 
     def _capture_ids(self) -> None:
         try:
@@ -624,11 +629,13 @@ class UnifiedJellyPlayer(xbmc.Player):
                 and next_playback
             ):
                 payload["next_media_type"] = self.next_media_type
-            self._notify(payload)
+            reply = self._notify(payload)
+            accepted = not (isinstance(reply, dict) and reply.get("ignored"))
             _refresh_visible_container()
             self._clear_session()
             if (
-                not premature
+                accepted
+                and not premature
                 and item_id
                 and series_id
                 and play_next_enabled
