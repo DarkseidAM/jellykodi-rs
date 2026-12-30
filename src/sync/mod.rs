@@ -266,27 +266,35 @@ async fn resolve_library_identity_check(
             if stored.server_id != current.server_id || !same_user {
                 IdentityCheck::Rebuild(current)
             } else if stored.server_url != current.server_url && !stored.server_url.is_empty() {
-                match find_or_create_myvideos_path(&cfg.kodi_db_dir)
-                    .and_then(|p| rewrite_art_urls_in_place(&p, &stored.server_url, &current.server_url))
-                {
-                    Ok(updated) => {
-                        info!(
-                            updated,
-                            old = %stored.server_url,
-                            new = %current.server_url,
-                            "rewrote stored art URLs for new server address"
-                        );
-                        if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current) {
-                            warn!("failed to update library server_url: {e}");
+                let updated = match find_existing_myvideos_path(&cfg.kodi_db_dir) {
+                    Ok(Some(path)) => match rewrite_art_urls_in_place(
+                        &path,
+                        &stored.server_url,
+                        &current.server_url,
+                    ) {
+                        Ok(updated) => updated,
+                        Err(e) => {
+                            warn!("failed to rewrite art URLs: {e}");
                             return IdentityCheck::Unresolved;
                         }
-                        state.bump_library_gen();
-                    }
+                    },
+                    Ok(None) => 0,
                     Err(e) => {
-                        warn!("failed to rewrite art URLs: {e}");
+                        warn!("failed to inspect library database for art rewrite: {e}");
                         return IdentityCheck::Unresolved;
                     }
+                };
+                info!(
+                    updated,
+                    old = %stored.server_url,
+                    new = %current.server_url,
+                    "rewrote stored art URLs for new server address"
+                );
+                if let Err(e) = MapDb::set_library_identity(&cfg.map_db_path, &current) {
+                    warn!("failed to update library server_url: {e}");
+                    return IdentityCheck::Unresolved;
                 }
+                state.bump_library_gen();
                 IdentityCheck::Ready
             } else {
                 IdentityCheck::Ready
@@ -582,6 +590,12 @@ fn commit_library_pair(
             if e.needs_restart() {
                 state.needs_restart.store(true, Ordering::SeqCst);
             }
+            if matches!(e, schema::SwapError::Deferred(_)) {
+                // The live target was not modified, so no rollback journal
+                // should remain to undo later delta writes.
+                cleanup_publication_staging(&journal);
+                remove_publication_journal(&journal_path);
+            }
             return Err(e.into());
         }
     };
@@ -600,16 +614,19 @@ fn commit_library_pair(
         );
     }
     if let Err(map_err) = publish_staged_file(map_staging, map_path) {
-        begin_rollback(&journal_path, &mut journal).map_err(|rb_err| {
-            JellyError::Other(format!(
+        if let Err(rb_err) = begin_rollback(&journal_path, &mut journal) {
+            warn!(
+                "map publish failed ({map_err}); rollback journal write failed ({rb_err}); recovery pending"
+            );
+            return Err(JellyError::RecoveryPending(format!(
                 "map publish failed ({map_err}); rollback journal write failed ({rb_err})"
-            ))
-        })?;
+            )));
+        }
         if let Err(restore_err) = undo_video_swap(&journal) {
             warn!(
                 "map publish failed after video swap ({map_err}); rollback deferred/failed ({restore_err}); recovery journal retained"
             );
-            return Err(JellyError::Other(format!(
+            return Err(JellyError::RecoveryPending(format!(
                 "map publish failed after video swap ({map_err}); rollback deferred: {restore_err}"
             )));
         }
@@ -632,12 +649,16 @@ fn await_failed_rollback(
     original_error: JellyError,
 ) -> Result<bool> {
     if let Err(rb_err) = begin_rollback(journal_path, journal) {
-        warn!("{context}; rollback journal write failed ({rb_err}); recovery state retained");
-        return Err(original_error);
+        warn!("{context}; rollback journal write failed ({rb_err}); recovery pending");
+        return Err(JellyError::RecoveryPending(format!(
+            "{context}; rollback journal write failed ({rb_err}); recovery pending: {original_error}"
+        )));
     }
     if let Err(restore_err) = undo_video_swap(journal) {
-        warn!("{context}; video rollback deferred/failed ({restore_err}); recovery journal retained");
-        return Err(original_error);
+        warn!("{context}; video rollback deferred/failed ({restore_err}); recovery pending");
+        return Err(JellyError::RecoveryPending(format!(
+            "{context}; video rollback deferred/failed ({restore_err}); recovery pending: {original_error}"
+        )));
     }
     cleanup_publication_staging(journal);
     remove_publication_journal(journal_path);
@@ -731,6 +752,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             skip_initial_delta = true;
             mark_untagged_playback_blocked(&cfg);
             state.set_library_transition_pending(true);
+        } else if recovery_pending {
+            // Keep the transition fence until the unfinished publication is
+            // recovered; identity is re-verified after recovery completes.
+            info!("library publication recovery pending; deferring identity check");
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
@@ -1019,12 +1044,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     {
                         let mut proceed = true;
                         if busy_retry_pending {
-                            let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
-                                .ok()
-                                .and_then(|p| schema::database_replacement_deferred_reason(&p));
-                            if let Some(reason) = blocked {
-                                warn!("full sync publication still deferred: {reason}");
-                                state.set_last_error(reason).await;
+                            if let Err(e) = recover_unfinished_publication(&cfg) {
+                                warn!("unfinished library publication recovery deferred: {e}");
+                                recovery_pending = true;
+                                block_delta = true;
+                                state.set_library_transition_pending(true);
                                 schedule_transition_retry(
                                     &state,
                                     &mut transition_retry_failures,
@@ -1032,7 +1056,21 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 );
                                 proceed = false;
                             } else {
-                                busy_retry_pending = false;
+                                let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
+                                    .ok()
+                                    .and_then(|p| schema::database_write_busy_reason(&p));
+                                if let Some(reason) = blocked {
+                                    warn!("full sync publication still deferred: {reason}");
+                                    state.set_last_error(reason).await;
+                                    schedule_transition_retry(
+                                        &state,
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                    proceed = false;
+                                } else {
+                                    busy_retry_pending = false;
+                                }
                             }
                         }
                         if proceed {
@@ -2780,6 +2818,43 @@ fn is_live_myvideos_filename(name: &str) -> bool {
         .and_then(|s| s.strip_prefix("MyVideos"))
         .map(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
         .unwrap_or(false)
+}
+
+/// Locate an existing live MyVideos database for read-only migration work.
+/// Unlike [`find_or_create_myvideos_path`], this never fabricates a fallback
+/// path and propagates errors from candidates that exist but cannot be
+/// inspected (for example a database locked by another writer).
+fn find_existing_myvideos_path(db_dir: &Path) -> Result<Option<PathBuf>> {
+    if !db_dir.try_exists()? {
+        return Ok(None);
+    }
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(db_dir)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(is_live_myvideos_filename)
+            .unwrap_or(false)
+        {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    for p in candidates.iter().rev() {
+        let conn = rusqlite::Connection::open(p)?;
+        conn.busy_timeout(std::time::Duration::from_secs(1))?;
+        match conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='version'",
+            [],
+            |_| Ok(true),
+        ) {
+            Ok(_) => return Ok(Some(p.clone())),
+            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
 }
 
 pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
@@ -4689,6 +4764,163 @@ mod tests {
         assert_eq!(url_after, url);
     }
 
+    #[tokio::test]
+    async fn artwork_migration_defers_when_live_database_is_locked() {
+        let mock = crate::testutil::spawn_mock();
+        let old_base = mock.base.clone();
+        let new_base = format!("{old_base}/jellyfin");
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let video_db = temp.path().join("MyVideos150.db");
+        let mut conn = schema::open_fresh_db(&video_db).unwrap();
+        conn.execute(
+            "INSERT INTO art (media_id, media_type, type, url) VALUES (1, 'movie', 'poster', ?1)",
+            rusqlite::params![format!("{old_base}/Items/a/Images/Primary")],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut conn).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let old_identity = LibraryIdentity {
+            server_id: "mock-server".into(),
+            user_id: "u1".into(),
+            server_url: old_base.clone(),
+        };
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &[],
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &old_identity,
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: new_base,
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().to_path_buf(),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        assert_eq!(
+            resolve_library_identity_check(&client, &cfg, &state).await,
+            IdentityCheck::Unresolved
+        );
+        assert_eq!(
+            MapDb::library_identity(&map_path).unwrap(),
+            Some(old_identity)
+        );
+        let url: String = conn
+            .query_row("SELECT url FROM art LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(url, format!("{old_base}/Items/a/Images/Primary"));
+        conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deferred_publication_removes_prepared_journal_and_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("map-staging.db");
+
+        let mut old_conn = schema::open_fresh_db(&target).unwrap();
+        old_conn
+            .execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+                [],
+            )
+            .unwrap();
+        schema::finalize_staging_db(&mut old_conn).unwrap();
+        drop(old_conn);
+
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+
+        std::fs::write(&map_staging, b"staged-map").unwrap();
+        MapDb::rebuild_from_pass(&map_path, 1, &[], "2026-01-01T00:00:00Z").unwrap();
+
+        // Keep an open handle so the fallback is unsafe, and make the target
+        // read-only so the in-place backup fails immediately instead of
+        // waiting out its busy timeout.
+        let handle = std::fs::File::open(&target).unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_mode(0o444);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        let err = commit_library_pair(
+            "deferred-publication",
+            &staging,
+            &target,
+            &map_staging,
+            &map_path,
+            false,
+            &AppState::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, JellyError::Deferred(_)), "{err}");
+        assert!(!publication_journal_path(&map_path).exists());
+        assert!(!staging.exists());
+        assert!(!map_staging.exists());
+        let title: String = rusqlite::Connection::open(&target)
+            .unwrap()
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original");
+        drop(handle);
+    }
+
+    #[test]
+    fn failed_rollback_reports_recovery_pending_and_keeps_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let backup = temp.path().join("backup.db");
+        let map_path = temp.path().join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        // A directory at the target path makes restore fail immediately.
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(&backup, b"backup-bytes").unwrap();
+        let mut journal = PublicationJournal {
+            publication_id: "rb-fail".into(),
+            phase: PublicationPhase::VideoInstalled,
+            target_video: target,
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup,
+            target_existed: true,
+            backup_created: true,
+        };
+
+        let err = await_failed_rollback(
+            &journal_path,
+            &mut journal,
+            "journal update failed",
+            JellyError::Other("orig".into()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
+        assert!(journal_path.exists());
+        assert_eq!(journal.phase, PublicationPhase::Rollback);
+    }
+
     #[test]
     fn map_publish_failure_removes_new_video_when_target_was_absent_and_ignores_stale_backup() {
         for identity_switch in [false, true] {
@@ -5347,6 +5579,71 @@ mod tests {
         assert!(state.is_playing());
         state.request_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_pending_keeps_transition_fence_despite_matching_identity() {
+        let mock = crate::testutil::spawn_mock();
+        let (client, state) = crate::testutil::client_and_state(&mock);
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "mock-server".into(),
+            user_id: "u1".into(),
+            server_url: mock.base.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "old".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        let journal_path = publication_journal_path(&map_path);
+        write_publication_journal(
+            &journal_path,
+            &PublicationJournal {
+                publication_id: "pending".into(),
+                phase: PublicationPhase::Prepared,
+                target_video: temp.path().join("MyVideos150.db"),
+                staging_video: temp.path().join("staging.db"),
+                // A mismatched target forces recovery to keep failing.
+                target_map: temp.path().join("other-map.db"),
+                staging_map: temp.path().join("map-staging.db"),
+                backup: temp.path().join("bak.db"),
+                target_existed: false,
+                backup_created: false,
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("mock-server".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(state.library_transition_pending());
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+        assert!(
+            state.library_transition_pending(),
+            "matching identity must not clear the fence while recovery is pending"
+        );
     }
 
     #[tokio::test]

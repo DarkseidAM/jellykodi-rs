@@ -598,7 +598,9 @@ async fn wait_for_quick_connect(
 }
 
 pub async fn library_status(map_db: &Path) -> SetupResult<Value> {
-    let present = map_db.exists();
+    let present = map_db.try_exists().map_err(|e| {
+        SetupError::new("library_read_failed", format!("Library read failed: {e}"))
+    })?;
     if !present {
         return Ok(json!({
             "present": false,
@@ -900,6 +902,17 @@ mod tests {
         assert_eq!(flag(&flags, "url"), Some("https://jf.test"));
         assert!(flag_bool(&flags, "allow-private-http"));
         assert_eq!(flag(&flags, "device-id"), Some("dev-1"));
+    }
+
+    #[tokio::test]
+    async fn library_status_reports_unreadable_map_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocker = temp.path().join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = library_status(&blocker.join("jellykodi_map.db"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "library_read_failed");
     }
 
     #[tokio::test]

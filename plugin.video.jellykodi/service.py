@@ -49,12 +49,14 @@ def daemon_log_path() -> str:
 
 def ensure_config() -> str | None:
     path = config_path()
-    cfg = addon_config.load_config(path)
-    if addon_config.config_complete(cfg):
-        return path
-    candidate = addon_config.build_addon_config(ADDON)
-    if addon_config.config_complete(candidate):
-        addon_config.write_config(candidate, path, ADDON)
+    try:
+        if addon_config.ensure_config_file(path, ADDON):
+            return path
+    except addon_config.ConfigError as exc:
+        xbmc.log(
+            f"[jellykodi] existing config.json is invalid; leaving it unchanged: {exc}",
+            xbmc.LOGERROR,
+        )
         return path
     return None
 

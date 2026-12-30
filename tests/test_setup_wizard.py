@@ -207,6 +207,74 @@ class SetupWizardTest(unittest.TestCase):
             )
         )
 
+    def test_load_config_rejects_invalid_json_without_treating_as_missing(self):
+        Path(self.config_path).write_text("{not json", encoding="utf-8")
+        with self.assertRaises(self.config_store.ConfigError):
+            self.config_store.load_config(self.config_path, self.addon)
+        with self.assertRaises(self.config_store.ConfigError):
+            self.config_store.ensure_config_file(self.config_path, self.addon)
+        self.assertEqual(
+            Path(self.config_path).read_text(encoding="utf-8"), "{not json"
+        )
+
+    def test_ensure_config_file_builds_candidate_under_lock(self):
+        import fcntl
+        import threading
+
+        for key, value in {
+            "server_url": "https://old.test",
+            "user_id": "old-user",
+            "access_token": "old-tok",
+            "device_id": "dev",
+        }.items():
+            self.settings[key] = value
+        self.config_store.write_config(
+            {"server_url": "https://old.test", "user_id": "old-user"},
+            self.config_path,
+            self.addon,
+        )
+        lock_path = self.config_path + ".lock"
+        lock_file = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        started = threading.Event()
+        results = []
+        errors = []
+
+        def worker():
+            started.set()
+            try:
+                results.append(
+                    self.config_store.ensure_config_file(self.config_path, self.addon)
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(2))
+            time.sleep(0.05)
+            acked = {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "new-user",
+                "access_token": "new-tok",
+                "device_id": "dev",
+            }
+            Path(self.config_path).write_text(
+                json.dumps(acked), encoding="utf-8"
+            )
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            lock_file.close()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        if errors:
+            raise errors[0]
+        self.assertEqual(results, [True])
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["user_id"], "new-user")
+
     def test_save_setup_result_passwordless_clears_one_sided_credentials(self):
         cfg = self.config_store.save_setup_result(
             "https://jf.test/",
@@ -418,7 +486,7 @@ class SetupWizardTest(unittest.TestCase):
 
         for key, value in {
             "server_url": "https://jf.test",
-            "user_id": "u1",
+            "user_id": "u2",
             "access_token": "tok",
             "username": "",
             "app_password": "",
@@ -442,12 +510,16 @@ class SetupWizardTest(unittest.TestCase):
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         started = threading.Event()
+        errors = []
 
         def worker():
             started.set()
-            self.config_store.apply_addon_settings(
-                addon=self.addon, invalidate_token_cache=False
-            )
+            try:
+                self.config_store.apply_addon_settings(
+                    addon=self.addon, invalidate_token_cache=False
+                )
+            except Exception as exc:
+                errors.append(exc)
 
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
@@ -469,10 +541,13 @@ class SetupWizardTest(unittest.TestCase):
             lock_file.close()
         thread.join(5)
         self.assertFalse(thread.is_alive())
+        if errors:
+            raise errors[0]
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertNotIn("pending_library_rebuild", stored)
         self.assertNotIn("pending_library_rebuild_generation", stored)
         self.assertEqual(stored["server_url"], "https://jf.test")
+        self.assertEqual(stored["user_id"], "u2")
 
     def test_library_status_unreadable_map_propagates_error(self):
         err = self.wizard.WizardError("library_read_failed", "Library read failed")

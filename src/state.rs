@@ -222,6 +222,9 @@ pub struct AppState {
     /// Item and playback session from the latest `started` event. A stop from a
     /// superseded session must not take over the widget cache.
     active_playback: StdMutex<Option<(String, String)>>,
+    /// Latest `started` item/session, retained after playback ends so a delayed
+    /// stop from a superseded session is still rejected.
+    latest_playback: StdMutex<Option<(String, String)>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -317,6 +320,7 @@ impl AppState {
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
+            latest_playback: StdMutex::new(None),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -828,11 +832,15 @@ impl AppState {
             return;
         }
         self.clear_cw_optimistic(item_id);
+        let entry = Some((item_id.to_string(), session_id.to_string()));
         *self
             .active_playback
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some((item_id.to_string(), session_id.to_string()));
+            .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+        *self
+            .latest_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = entry;
     }
 
     /// False when a newer playback session for this item has already started, so
@@ -840,7 +848,7 @@ impl AppState {
     /// Stops without a session id (older shims) are always accepted.
     pub fn stop_is_current(&self, item_id: &str, session_id: &str) -> bool {
         let active = self
-            .active_playback
+            .latest_playback
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match active.as_ref() {
@@ -1459,6 +1467,19 @@ mod tests {
 
         state.begin_playback("id1", "session-2");
         assert!(!state.stop_is_current("id1", "session-1"));
+    }
+
+    #[test]
+    fn delayed_stop_from_a_superseded_session_is_rejected_after_current_ends() {
+        let state = AppState::new();
+        state.begin_playback("id1", "session-1");
+        state.begin_playback("id1", "session-2");
+        state.end_playback("id1", "session-2");
+        assert!(state.stop_is_current("id1", "session-2"));
+        assert!(
+            !state.stop_is_current("id1", "session-1"),
+            "a delayed stop from the superseded session must still be rejected"
+        );
     }
 
     #[tokio::test]

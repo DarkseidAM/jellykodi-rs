@@ -709,11 +709,19 @@ def _notify_action(command: str, ok_text: str) -> None:
 
 
 def _apply_server_settings() -> None:
-    addon_config.apply_addon_settings(addon=ADDON, invalidate_token_cache=True)
-    addon_config.request_restart(ADDON)
-    xbmcgui.Dialog().notification(
-        "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
-    )
+    try:
+        addon_config.apply_addon_settings(addon=ADDON, invalidate_token_cache=True)
+        addon_config.request_restart(ADDON)
+        xbmcgui.Dialog().notification(
+            "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
+        )
+    except Exception as exc:
+        try:
+            xbmcgui.Dialog().notification(
+                "JellyKodi", str(exc), xbmcgui.NOTIFICATION_ERROR, 4000
+            )
+        except Exception:
+            pass
     try:
         xbmcplugin.endOfDirectory(HANDLE)
     except Exception:
@@ -790,7 +798,12 @@ def main() -> None:
         except Exception:
             pass
     else:
-        if not addon_config.config_complete(addon_config.load_config(addon=ADDON)):
+        try:
+            cfg = addon_config.load_config(addon=ADDON)
+        except addon_config.ConfigError as exc:
+            xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
+            cfg = {}
+        if not addon_config.config_complete(cfg):
             show_notice = True
             try:
                 win = xbmcgui.Window(10000)

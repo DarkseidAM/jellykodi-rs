@@ -37,7 +37,7 @@ Hybrid **Jellyfin 12** client for **CoreELEC** (`aarch64`): a Rust sidecar daemo
 4. Open **jellykodi** settings and run **Setup wizard (discover server / sign in)**:
    - Pick a server found by UDP discovery on the LAN or enter the server URL manually.
    - Sign in with **Quick Connect** (open **Settings → Quick Connect** in an already signed-in Jellyfin client such as Jellyfin Web and enter the code shown in Kodi), or with username/password.
-   - Plain `http://` on a private LAN is allowed only after a warning; the password is used once and not saved, so the daemon will not auto-reauthenticate over that server. HTTPS (and loopback HTTP) keeps credentials for reactive re-auth.
+   - Plain `http://` on a private LAN is allowed only after a warning; the password is used once and not saved, so the daemon will not auto-reauthenticate over that server. For password sign-in over HTTPS (and loopback HTTP), credentials are kept for reactive re-auth. Quick Connect stores only a token (no username or app password); if that token is revoked, re-run the setup wizard.
    - The wizard writes `config.json` and restarts `jellykodi-rs` immediately.
    - Manual fields remain available: **Server URL** (e.g. `https://jellyfin.example`, no `/emby` prefix), **User ID**, **Access token** (can be copied from JellyCon `auth.json` if migrating), optional **Device ID**, then **Save and restart service**.
 5. Optional **Playback** toggles in settings: **Skip intros**, **Play next episode**, **Ask before resuming**, and **Ask to select version**.

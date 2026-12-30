@@ -600,7 +600,10 @@ def _choose_auth(
 def run_wizard() -> bool:
     try:
         addon = xbmcaddon.Addon()
-        existing_cfg = addon_config.load_config()
+        try:
+            existing_cfg = addon_config.load_config()
+        except addon_config.ConfigError as exc:
+            raise WizardError("config_invalid", str(exc))
         existing_url = existing_cfg.get("server_url") or ""
         probed = _probe_flow(existing_url)
         if probed is None:

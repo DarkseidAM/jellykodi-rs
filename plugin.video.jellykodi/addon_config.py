@@ -53,16 +53,22 @@ def daemon_log_path(addon=None) -> str:
     return os.path.join(profile_dir(addon), "daemon.log")
 
 
+class ConfigError(Exception):
+    """Raised when an existing config.json cannot be read or parsed."""
+
+
 def load_config(path: str | None = None, addon=None) -> dict:
     path = path or config_path(addon)
-    if not os.path.exists(path):
-        return {}
     try:
         with open(path, encoding="utf-8") as fh:
             loaded = json.load(fh)
-    except Exception:
+    except FileNotFoundError:
         return {}
-    return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"Failed to read {path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"Configuration in {path} is not a JSON object")
+    return loaded
 
 
 @contextmanager
@@ -106,6 +112,25 @@ def write_config(cfg: dict, path: str | None = None, addon=None) -> None:
     path = path or config_path(addon)
     with _config_lock(path):
         _write_config_unlocked(cfg, path)
+
+
+def ensure_config_file(path: str, addon=None) -> bool:
+    """Bootstrap config.json from Kodi settings under the shared lock.
+
+    Reads and rebuilds inside one lock so a concurrent wizard save cannot be
+    overwritten by a candidate built from stale state. Raises ConfigError when
+    an existing file cannot be parsed; callers must leave it unchanged.
+    """
+    addon = _addon(addon)
+    with _config_lock(path):
+        cfg = load_config(path, addon)
+        if config_complete(cfg):
+            return True
+        candidate = build_addon_config(addon)
+        if not config_complete(candidate):
+            return False
+        _write_config_unlocked(candidate, path)
+        return True
 
 
 def _infra_defaults(addon=None) -> dict:

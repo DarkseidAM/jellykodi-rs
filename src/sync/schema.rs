@@ -2228,6 +2228,37 @@ pub fn database_replacement_deferred_reason(target: &Path) -> Option<String> {
     None
 }
 
+/// Lightweight probe for whether the live database currently rejects a write
+/// transaction (for example another connection holds a write lock). Used to
+/// gate retries of the in-place SQLite online-backup path without requiring
+/// Kodi to exit; file replacement still uses
+/// [`database_replacement_deferred_reason`].
+pub fn database_write_busy_reason(target: &Path) -> Option<String> {
+    if !target.try_exists().unwrap_or(false) {
+        return None;
+    }
+    let conn = match Connection::open(target) {
+        Ok(conn) => conn,
+        Err(_) => return None,
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    match conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;") {
+        Ok(()) => None,
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            Some(format!(
+                "live database {} is still write-locked; defer publication retry",
+                target.display()
+            ))
+        }
+        Err(_) => None,
+    }
+}
+
 fn ensure_database_quiesced(target: &Path) -> Result<()> {
     if let Some(reason) = database_replacement_deferred_reason(target) {
         return Err(JellyError::Deferred(reason));
@@ -2256,7 +2287,13 @@ fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {
             ))
         })?,
     }
-    sync_file_and_parent(target)
+    if let Err(e) = sync_file_and_parent(target) {
+        return Err(JellyError::RecoveryPending(format!(
+            "database {} replaced but durability sync failed ({e}); recovery pending",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Safely remove a live database installed at a previously absent path.
@@ -2478,7 +2515,16 @@ pub fn swap_into_place_with_snapshot(
         };
         match backup_result {
             Ok(()) => {
-                sync_file_and_parent(target).map_err(SwapError::Refused)?;
+                if let Err(fsync_err) = sync_file_and_parent(target) {
+                    tracing::warn!(
+                        "live database {} updated but durability sync failed ({fsync_err}); recovery pending",
+                        target.display()
+                    );
+                    return Err(SwapError::Refused(JellyError::RecoveryPending(format!(
+                        "live database {} updated but durability sync failed ({fsync_err}); recovery pending",
+                        target.display()
+                    ))));
+                }
                 let _ = std::fs::remove_file(staging);
                 return Ok(SwapOutcome {
                     live_updated: true,
@@ -3635,11 +3681,14 @@ pub fn rewrite_art_urls_in_place(
     if !kodi_db_path.exists() {
         return Ok(0);
     }
-    // When the new base is nested beneath the old one (e.g. https://host ->
-    // https://host/jellyfin), a retry after a partially committed migration
-    // must not rewrite already-migrated URLs a second time.
+    // When the bases are nested (e.g. https://host -> https://host/jellyfin or
+    // the reverse), a retry after a partially committed migration must not
+    // rewrite already-migrated URLs a second time.
     let new_nested_under_old = new_base
         .strip_prefix(old_base)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
+    let old_nested_under_new = old_base
+        .strip_prefix(new_base)
         .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'));
     let mut conn = Connection::open(kodi_db_path)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
@@ -3650,8 +3699,14 @@ pub fn rewrite_art_urls_in_place(
         let mut out = Vec::new();
         for row in mapped {
             let (rowid, url) = row?;
-            let already_migrated = new_nested_under_old
-                && is_generated_artwork_url_under(&url, new_base);
+            let already_migrated = if new_nested_under_old {
+                is_generated_artwork_url_under(&url, new_base)
+            } else if old_nested_under_new {
+                is_generated_artwork_url_under(&url, new_base)
+                    && !is_generated_artwork_url_under(&url, old_base)
+            } else {
+                false
+            };
             if url_matches_base(&url, old_base) && !already_migrated {
                 out.push((rowid, url));
             }
@@ -7081,6 +7136,65 @@ mod tests {
             vec![
                 "http://host.test:8096/Items/Items/a/Images/Primary?tag=1",
                 "http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn write_busy_probe_detects_and_clears_write_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&target).unwrap();
+        conn.execute_batch("CREATE TABLE movie (idMovie INTEGER, c00 TEXT);")
+            .unwrap();
+        assert!(database_write_busy_reason(&target).is_none());
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(database_write_busy_reason(&target).is_some());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(database_write_busy_reason(&target).is_none());
+    }
+
+    #[test]
+    fn nested_items_to_root_art_base_rewrite_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE art (media_id INTEGER, media_type TEXT, type TEXT, url TEXT);
+             INSERT INTO art VALUES (1,'movie','poster','http://host.test:8096/Items/Items/a/Images/Primary?tag=1');
+             INSERT INTO art VALUES (2,'movie','fanart','http://host.test:8096/Items/b/Images/Backdrop?tag=2');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let first = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096/Items",
+            "http://host.test:8096",
+        )
+        .unwrap();
+        assert_eq!(first, 1, "old artwork route must be rewritten to the new base");
+        let second = rewrite_art_urls_in_place(
+            &db_path,
+            "http://host.test:8096/Items",
+            "http://host.test:8096",
+        )
+        .unwrap();
+        assert_eq!(second, 0, "retry must not strip the /Items prefix again");
+
+        let conn = Connection::open(&db_path).unwrap();
+        let urls: Vec<String> = conn
+            .prepare("SELECT url FROM art ORDER BY media_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://host.test:8096/Items/a/Images/Primary?tag=1",
+                "http://host.test:8096/Items/b/Images/Backdrop?tag=2",
             ]
         );
     }
