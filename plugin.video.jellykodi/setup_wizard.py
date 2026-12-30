@@ -502,7 +502,8 @@ def _password_login(
 
 
 def _confirmation_library(library: dict, existing_cfg: dict) -> dict:
-    if not library.get("present") and addon_config.config_complete(existing_cfg):
+    empty = not library.get("present") or int(library.get("count") or 0) <= 0
+    if empty and addon_config.config_complete(existing_cfg):
         return {
             "present": True,
             "count": 1,

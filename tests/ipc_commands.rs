@@ -175,6 +175,68 @@ async fn fenced_terminal_event_clears_accepted_playback_state() {
 }
 
 #[tokio::test]
+async fn deferred_terminal_event_replays_after_verification() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    state.set_library_transition_pending(true);
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{}\"}}",
+        client.account_key()
+    );
+    let reply = ipc::dispatch(&line, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+    assert!(mock.paths().is_empty());
+
+    state.set_library_transition_pending(false);
+    ipc::replay_deferred_terminals(&client, &state).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "deferred terminal must replay: {:?}",
+        mock.paths()
+    );
+    assert!(!state.is_playing());
+}
+
+#[tokio::test]
+async fn deferred_terminal_event_is_discarded_after_account_change() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    client.adopt_server_identity("srv-a");
+    let old_key = client.account_key();
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    state.set_library_transition_pending(true);
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+    );
+    let reply = ipc::dispatch(&line, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+
+    client.adopt_server_identity("srv-b");
+    state.set_library_transition_pending(false);
+    ipc::replay_deferred_terminals(&client, &state).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        mock.paths().is_empty(),
+        "deferred event from a changed account must be discarded: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn play_with_stale_account_key_is_rejected_before_resolving() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);

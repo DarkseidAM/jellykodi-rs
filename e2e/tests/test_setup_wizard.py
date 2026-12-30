@@ -3,8 +3,10 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import time
 import urllib.request
+from unittest.mock import patch
 
 import pytest
 
@@ -52,6 +54,20 @@ def _pristine_fake(fake_jellyfin):
         yield
     finally:
         admin.reset()
+
+
+@pytest.fixture(autouse=True)
+def _stub_discovery():
+    """Keep UDP discovery deterministic so selection 0 always means manual entry."""
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and "discover" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]\n", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    with patch("subprocess.run", side_effect=run):
+        yield
 
 
 def _poll(check, *, timeout=30.0, interval=0.1, what="condition"):

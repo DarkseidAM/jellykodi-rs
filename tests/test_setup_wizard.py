@@ -610,20 +610,24 @@ class SetupWizardTest(unittest.TestCase):
             "store_password": True,
         }
         missing = {"present": False, "count": 0, "server_id": None, "user_id": None}
-        with patch.object(
-            self.wizard,
-            "_probe_flow",
-            return_value=("https://jf.test", server, True, False),
-        ), patch.object(
-            self.wizard, "_library_status", return_value=missing
-        ), patch.object(
-            self.wizard, "_choose_auth", return_value=selected
-        ), patch.object(self.wizard, "_yesno", return_value=False) as yesno, patch.object(
-            self.wizard.addon_config, "save_setup_result"
-        ) as save:
-            self.assertFalse(self.wizard.run_wizard())
-            yesno.assert_called_once()
-            save.assert_not_called()
+        empty_map = {"present": True, "count": 0, "server_id": None, "user_id": None}
+        for library in (missing, empty_map):
+            with patch.object(
+                self.wizard,
+                "_probe_flow",
+                return_value=("https://jf.test", server, True, False),
+            ), patch.object(
+                self.wizard, "_library_status", return_value=library
+            ), patch.object(
+                self.wizard, "_choose_auth", return_value=selected
+            ), patch.object(
+                self.wizard, "_yesno", return_value=False
+            ) as yesno, patch.object(
+                self.wizard.addon_config, "save_setup_result"
+            ) as save:
+                self.assertFalse(self.wizard.run_wizard())
+                yesno.assert_called_once()
+                save.assert_not_called()
 
     def test_wizard_first_time_missing_map_saves_without_confirmation(self):
         server = {"id": "srv-A", "name": "A", "server_name": "A"}

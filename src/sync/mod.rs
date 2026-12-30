@@ -888,6 +888,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 IdentityCheck::Ready => {
                     if sync_client_identity_from_map(&client, &cfg) {
                         state.set_library_transition_pending(false);
+                        crate::ipc::replay_deferred_terminals(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
                         }
@@ -949,6 +950,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     clear_rebuild_markers(&cfg);
                     if sync_client_identity_from_map(&client, &cfg) {
                         state.set_library_transition_pending(false);
+                        crate::ipc::replay_deferred_terminals(&client, &state).await;
                         if !state.is_shutting_down() && state.take_delta_pending() {
                             state.delta_notify.notify_one();
                         }
@@ -1020,6 +1022,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     clear_rebuild_markers(&cfg);
                     if sync_client_identity_from_map(&client, &cfg) {
                         state.set_library_transition_pending(false);
+                        crate::ipc::replay_deferred_terminals(&client, &state).await;
                     } else {
                         warn!("published library identity unavailable after rebuild; deferring");
                         block_delta = true;
@@ -1183,6 +1186,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
                                     state.set_library_transition_pending(false);
+                                    crate::ipc::replay_deferred_terminals(&client, &state).await;
                                     info!("library identity verified; resuming delta sync");
                                     state.delta_notify.notify_one();
                                 } else {
@@ -1265,6 +1269,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         .unwrap_or_else(|| Utc::now().to_rfc3339());
                                     if sync_client_identity_from_map(&client, &cfg) {
                                         state.set_library_transition_pending(false);
+                                        crate::ipc::replay_deferred_terminals(&client, &state).await;
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
                                         if state.take_delta_pending() {
@@ -1307,9 +1312,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     );
                                 }
                                 Err(e)
-                                    if (force || block_delta)
-                                        && (force_rebuild_marker
-                                            || is_recoverable_sync_error(&e)) =>
+                                    if is_sqlite_busy_error(&e)
+                                        || ((force || block_delta)
+                                            && (force_rebuild_marker
+                                                || is_recoverable_sync_error(&e))) =>
                                 {
                                     if matches!(e, JellyError::Deferred(_)) {
                                         busy_retry_pending = true;
@@ -3003,6 +3009,14 @@ fn is_live_myvideos_filename(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn myvideos_version(path: &Path) -> Option<u32> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|name| name.strip_suffix(".db"))
+        .and_then(|name| name.strip_prefix("MyVideos"))
+        .and_then(|digits| digits.parse::<u32>().ok())
+}
+
 /// Locate an existing live MyVideos database for read-only migration work.
 /// Unlike [`find_or_create_myvideos_path`], this never fabricates a fallback
 /// path and propagates errors from candidates that exist but cannot be
@@ -3023,7 +3037,7 @@ fn find_existing_myvideos_path(db_dir: &Path) -> Result<Option<PathBuf>> {
             candidates.push(path);
         }
     }
-    candidates.sort();
+    candidates.sort_by_key(|p| myvideos_version(p));
     for p in candidates.iter().rev() {
         let conn = rusqlite::Connection::open(p)?;
         conn.busy_timeout(std::time::Duration::from_secs(1))?;
@@ -3064,7 +3078,7 @@ pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
                 .unwrap_or(false)
         })
         .collect();
-    candidates.sort();
+    candidates.sort_by_key(|p| myvideos_version(p));
     for p in candidates.iter().rev() {
         if let Ok(conn) = rusqlite::Connection::open(p) {
             let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
@@ -3347,6 +3361,24 @@ mod tests {
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
+    }
+
+    #[test]
+    fn myvideos_candidates_sort_by_numeric_version() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["MyVideos99.db", "MyVideos150.db"] {
+            let path = temp.path().join(name);
+            let mut conn = schema::open_fresh_db(&path).unwrap();
+            schema::finalize_staging_db(&mut conn).unwrap();
+        }
+        assert_eq!(
+            find_existing_myvideos_path(temp.path()).unwrap(),
+            Some(temp.path().join("MyVideos150.db"))
+        );
+        assert_eq!(
+            find_or_create_myvideos_path(&temp.path().to_path_buf()).unwrap(),
+            temp.path().join("MyVideos150.db")
+        );
     }
 
     #[test]

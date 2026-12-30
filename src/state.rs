@@ -225,6 +225,9 @@ pub struct AppState {
     /// Latest `started` item/session, retained after playback ends so a delayed
     /// stop from a superseded session is still rejected.
     latest_playback: StdMutex<Option<(String, String)>>,
+    /// Terminal playback events deferred while the library transition fence is
+    /// set, kept with their original account key for replay after verification.
+    deferred_terminals: StdMutex<Vec<(String, String)>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -321,6 +324,7 @@ impl AppState {
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
             latest_playback: StdMutex::new(None),
+            deferred_terminals: StdMutex::new(Vec::new()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -861,6 +865,30 @@ impl AppState {
             }
             _ => true,
         }
+    }
+
+    /// Retain a terminal playback event while the identity fence is pending.
+    pub fn defer_terminal_event(&self, account_key: &str, raw: &str) {
+        if account_key.is_empty() || raw.is_empty() {
+            return;
+        }
+        let mut deferred = self
+            .deferred_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if deferred.len() >= 16 {
+            deferred.remove(0);
+        }
+        deferred.push((account_key.to_string(), raw.to_string()));
+    }
+
+    pub fn take_deferred_terminals(&self) -> Vec<(String, String)> {
+        std::mem::take(
+            &mut *self
+                .deferred_terminals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// True only when a previously accepted `started` event matches this
