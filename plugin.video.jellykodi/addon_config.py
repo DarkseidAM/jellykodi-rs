@@ -328,24 +328,61 @@ def _apply_settings_to_addon(addon, server_url: str, user_id: str, username: str
             pass
 
 
+def _map_has_library_identity(map_db_path: str) -> bool:
+    if not map_db_path or not os.path.isfile(map_db_path):
+        return False
+    try:
+        import sqlite3
+        from pathlib import Path
+
+        uri = Path(os.path.abspath(map_db_path)).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except Exception:
+        return False
+    try:
+        rows = dict(
+            conn.execute(
+                "SELECT k, v FROM meta WHERE k IN ('server_id', 'user_id')"
+            ).fetchall()
+        )
+    except Exception:
+        return False
+    finally:
+        conn.close()
+    return bool(rows.get("server_id") and rows.get("user_id"))
+
+
 def build_addon_config(addon=None) -> dict:
     addon = _addon(addon)
     path = config_path(addon)
     cfg = load_config(path, addon)
     previous_url = (cfg.get("server_url") or "").rstrip("/")
+    previous_user = cfg.get("user_id") or ""
+    previous_complete = config_complete(cfg)
     server = (addon.getSetting("server_url") or DEFAULT_SERVER_URL).rstrip("/")
+    user_id = addon.getSetting("user_id") or ""
     if previous_url != server:
         cfg.pop("server_id", None)
     elif not previous_url:
         cfg.pop("server_id", None)
     cfg["server_url"] = server
-    cfg["user_id"] = addon.getSetting("user_id") or ""
+    cfg["user_id"] = user_id
     cfg["username"] = addon.getSetting("username") or ""
     cfg["app_password"] = addon.getSetting("app_password") or ""
     cfg["access_token"] = addon.getSetting("access_token") or ""
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
     for key, value in _infra_defaults(addon).items():
         cfg.setdefault(key, value)
+    if (
+        previous_complete
+        and (
+            previous_url != server
+            or normalize_user_id(previous_user) != normalize_user_id(user_id)
+        )
+        and not _map_has_library_identity(cfg.get("map_db_path") or "")
+    ):
+        cfg["pending_library_rebuild"] = True
+        cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
     return cfg
 
 

@@ -458,6 +458,85 @@ class SetupWizardTest(unittest.TestCase):
             self.assertFalse(self.wizard.run_wizard())
             save.assert_not_called()
 
+    def test_wizard_refreshes_library_status_after_sign_in(self):
+        server = {"id": "srv-A", "name": "A", "server_name": "A"}
+        selected = {
+            "kind": "password",
+            "result": {
+                "access_token": "tok",
+                "user_id": "u1",
+                "server_id": "srv-A",
+            },
+            "username": "alice",
+            "password": "pw",
+            "store_password": True,
+        }
+        initial = {"present": True, "count": 0, "server_id": None, "user_id": None}
+        refreshed = {
+            "present": True,
+            "count": 5,
+            "server_id": "srv-other",
+            "user_id": "u-other",
+        }
+        with patch.object(
+            self.wizard,
+            "_probe_flow",
+            return_value=("https://jf.test", server, True, False),
+        ), patch.object(
+            self.wizard, "_library_status", side_effect=[initial, refreshed]
+        ) as library_status, patch.object(
+            self.wizard, "_choose_auth", return_value=selected
+        ), patch.object(self.wizard, "_yesno", return_value=False) as yesno, patch.object(
+            self.wizard.addon_config, "save_setup_result"
+        ) as save:
+            self.assertFalse(self.wizard.run_wizard())
+            self.assertEqual(library_status.call_count, 2)
+            yesno.assert_called_once()
+            save.assert_not_called()
+
+    def test_apply_settings_marks_rebuild_for_changed_account_on_legacy_map(self):
+        import sqlite3
+
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+        )
+        map_path = os.path.join(self.profile, "jellykodi_map.db")
+        conn = sqlite3.connect(map_path)
+        conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        conn.commit()
+        conn.close()
+        for key, value in {
+            "server_url": "https://jf.test",
+            "user_id": "u2",
+            "access_token": "tok",
+            "device_id": "dev",
+        }.items():
+            self.settings[key] = value
+        cfg = self.config_store.build_addon_config(self.addon)
+        self.assertTrue(cfg.get("pending_library_rebuild"))
+        self.assertTrue(cfg.get("pending_library_rebuild_generation"))
+
+        self.settings["user_id"] = "u1"
+        cfg = self.config_store.build_addon_config(self.addon)
+        self.assertNotIn("pending_library_rebuild", cfg)
+
+        conn = sqlite3.connect(map_path)
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+            [("server_id", "srv-1"), ("user_id", "u1")],
+        )
+        conn.commit()
+        conn.close()
+        self.settings["user_id"] = "u2"
+        cfg = self.config_store.build_addon_config(self.addon)
+        self.assertNotIn("pending_library_rebuild", cfg)
+
     def test_password_login_timeout_covers_auth_and_probe(self):
         with patch.object(self.wizard, "_public_users", return_value=[]), patch.object(
             self.wizard, "_ask_text", side_effect=["alice", "pw"]
@@ -645,11 +724,11 @@ class SetupWizardTest(unittest.TestCase):
 
         for key, value in {
             "server_url": "https://jf.test",
-            "user_id": "u2",
+            "user_id": "u1",
             "access_token": "tok",
             "username": "",
             "app_password": "",
-            "device_id": "dev",
+            "device_id": "dev-2",
         }.items():
             self.settings[key] = value
         self.config_store.write_config(
@@ -706,7 +785,7 @@ class SetupWizardTest(unittest.TestCase):
         self.assertNotIn("pending_library_rebuild", stored)
         self.assertNotIn("pending_library_rebuild_generation", stored)
         self.assertEqual(stored["server_url"], "https://jf.test")
-        self.assertEqual(stored["user_id"], "u2")
+        self.assertEqual(stored["device_id"], "dev-2")
 
     def test_library_status_unreadable_map_propagates_error(self):
         err = self.wizard.WizardError("library_read_failed", "Library read failed")

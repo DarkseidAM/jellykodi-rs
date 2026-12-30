@@ -234,6 +234,30 @@ pub fn identity_transition_required(cfg: &Config, probed_server_id: Option<&str>
     }
 }
 
+/// Resolve the server identity used for the playback account key at startup.
+/// The live probe wins; otherwise recover the last verified library identity so
+/// offline restarts keep the same key; finally fall back to the configured ID.
+pub fn resolve_startup_server_id(
+    cfg: &Config,
+    probed_server_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = probed_server_id.filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    if let Some(id) = MapDb::library_identity(&cfg.map_db_path)
+        .ok()
+        .flatten()
+        .map(|identity| identity.server_id)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(id);
+    }
+    cfg.server_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 async fn resolve_library_identity_check(
     client: &JellyfinClient,
     cfg: &Config,
@@ -330,8 +354,21 @@ fn schedule_transition_retry(
     state.request_resync();
 }
 
+fn is_sqlite_busy_error(err: &JellyError) -> bool {
+    matches!(
+        err,
+        JellyError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 fn is_recoverable_sync_error(err: &JellyError) -> bool {
-    matches!(err, JellyError::Offline | JellyError::Deferred(_)) || is_transient_error(err)
+    matches!(err, JellyError::Offline | JellyError::Deferred(_))
+        || is_sqlite_busy_error(err)
+        || is_transient_error(err)
 }
 
 pub fn untagged_playback_blocked(cfg: &Config) -> bool {
@@ -413,7 +450,8 @@ fn begin_rollback(journal_path: &Path, journal: &mut PublicationJournal) -> Resu
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_PARENT_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_PARENT_DIR_SYNC: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn sync_parent_dir(path: &Path) -> Result<()> {
@@ -422,7 +460,13 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     #[cfg(test)]
-    if FAIL_PARENT_DIR_SYNC.with(|flag| flag.get()) {
+    let injected = FAIL_PARENT_DIR_SYNC.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|fail_dir| fail_dir == parent)
+    });
+    #[cfg(test)]
+    if injected {
         return Err(std::io::Error::other("injected parent dir sync failure").into());
     }
     std::fs::File::open(parent)?.sync_all()?;
@@ -1406,7 +1450,7 @@ async fn full_sync_inner(
     std::fs::create_dir_all(&cfg.kodi_db_dir)?;
 
     // Derive the staging name from the live DB version (149/150/…) instead of a fixed one.
-    let target = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
+    let target = find_or_fallback_myvideos_path(&cfg.kodi_db_dir)?;
     let target_stem = target
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2936,6 +2980,18 @@ fn find_existing_myvideos_path(db_dir: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Resolve the live MyVideos database for a full sync or rebuild. Uses the
+/// strict lookup so a locked/unreadable database stops the sync instead of
+/// publishing into a fallback version, and falls back to 149 only when no live
+/// database exists.
+fn find_or_fallback_myvideos_path(db_dir: &Path) -> Result<PathBuf> {
+    if let Some(path) = find_existing_myvideos_path(db_dir)? {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(db_dir)?;
+    Ok(db_dir.join("MyVideos149.db"))
+}
+
 pub fn find_or_create_myvideos_path(db_dir: &PathBuf) -> Result<PathBuf> {
     std::fs::create_dir_all(db_dir)?;
     let mut candidates: Vec<_> = std::fs::read_dir(db_dir)?
@@ -3103,6 +3159,68 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_busy_errors_are_recoverable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("busy.db");
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder
+            .execute_batch("CREATE TABLE t (x); BEGIN IMMEDIATE;")
+            .unwrap();
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .busy_timeout(std::time::Duration::from_millis(0))
+            .unwrap();
+        let err: JellyError = other
+            .execute_batch("INSERT INTO t VALUES (1);")
+            .unwrap_err()
+            .into();
+        assert!(is_recoverable_sync_error(&err), "{err}");
+        holder.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn startup_server_identity_prefers_probe_then_stored_then_configured() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            server_id: Some("cfg-srv".into()),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_startup_server_id(&cfg, Some("probe-srv")),
+            Some("probe-srv".into())
+        );
+        assert_eq!(
+            resolve_startup_server_id(&cfg, None),
+            Some("cfg-srv".into())
+        );
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "stored-srv".into(),
+                user_id: "u1".into(),
+                server_url: "https://jf.test".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_startup_server_id(&cfg, None),
+            Some("stored-srv".into())
+        );
+        assert_eq!(
+            resolve_startup_server_id(&cfg, Some("probe-srv")),
+            Some("probe-srv".into())
+        );
+        let no_cfg = Config {
+            server_id: None,
+            map_db_path: temp.path().join("missing.db"),
+            ..Config::default()
+        };
+        assert_eq!(resolve_startup_server_id(&no_cfg, None), None);
+    }
+
+    #[test]
     fn live_db_filename_accepts_only_numeric_myvideos() {
         assert!(is_live_myvideos_filename("MyVideos149.db"));
         assert!(is_live_myvideos_filename("MyVideos150.db"));
@@ -3112,6 +3230,24 @@ mod tests {
         assert!(!is_live_myvideos_filename("MyVideos.db"));
         assert!(!is_live_myvideos_filename("MyVideos149.db-wal"));
         assert!(!is_live_myvideos_filename("jellykodi_map.db"));
+    }
+
+    #[test]
+    fn strict_myvideos_lookup_falls_back_only_when_no_live_db_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            find_or_fallback_myvideos_path(temp.path()).unwrap(),
+            temp.path().join("MyVideos149.db")
+        );
+        let db = temp.path().join("MyVideos150.db");
+        let mut conn = schema::open_fresh_db(&db).unwrap();
+        schema::finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        assert_eq!(find_or_fallback_myvideos_path(temp.path()).unwrap(), db);
+        let holder = rusqlite::Connection::open(&db).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(find_or_fallback_myvideos_path(temp.path()).is_err());
+        holder.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]
@@ -4969,15 +5105,17 @@ mod tests {
     struct FailParentDirSync;
 
     impl FailParentDirSync {
-        fn arm() -> Self {
-            FAIL_PARENT_DIR_SYNC.with(|flag| flag.set(true));
+        fn arm(dir: &Path) -> Self {
+            FAIL_PARENT_DIR_SYNC.with(|slot| {
+                *slot.borrow_mut() = Some(dir.to_path_buf());
+            });
             Self
         }
     }
 
     impl Drop for FailParentDirSync {
         fn drop(&mut self) {
-            FAIL_PARENT_DIR_SYNC.with(|flag| flag.set(false));
+            FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
@@ -5001,7 +5139,7 @@ mod tests {
 
         let journal_path = publication_journal_path(&map_path);
         {
-            let _guard = FailParentDirSync::arm();
+            let _guard = FailParentDirSync::arm(temp.path());
             let err = commit_library_pair(
                 "durability-fail",
                 &staging,
@@ -5054,7 +5192,7 @@ mod tests {
             ..Config::default()
         };
         {
-            let _guard = FailParentDirSync::arm();
+            let _guard = FailParentDirSync::arm(&map_dir);
             assert!(recover_unfinished_publication(&cfg).is_err());
             assert!(!journal_path.exists(), "unlink must have completed");
         }

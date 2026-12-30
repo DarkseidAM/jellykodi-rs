@@ -631,6 +631,9 @@ def run_wizard() -> bool:
             )
         server_id = probe_server_id or result_server_id
         user_id = str(result.get("user_id") or existing_cfg.get("user_id") or "")
+        # Refresh the library snapshot after the sign-in dialogs so a library
+        # populated while they were open still requires rebuild confirmation.
+        library = _library_status(existing_cfg)
         needs_rebuild = _needs_rebuild_confirmation(server_id, user_id, library)
         if needs_rebuild and not _yesno(
             "Existing library belongs to another server or user",

@@ -7,7 +7,7 @@
 pub mod types;
 pub mod ws;
 
-use crate::auth::{AuthStatus, DeviceInfo, TokenStore};
+use crate::auth::{AuthStatus, DeviceInfo, TokenStore, normalize_user_id};
 use crate::config::Config;
 use crate::error::{JellyError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -99,7 +99,8 @@ pub struct JellyfinClient {
     http: Client,
     auth_http: Client,
     base: String,
-    server_id: Arc<OnceLock<String>>,
+    configured_server_id: Option<String>,
+    resolved_server_id: Arc<OnceLock<String>>,
     user_id: String,
     auth: Arc<TokenStore>,
     device_id: String,
@@ -171,15 +172,15 @@ impl JellyfinClient {
             .http1_only()
             .use_rustls_tls()
             .build()?;
-        let server_id = Arc::new(OnceLock::new());
-        if let Some(id) = cfg.server_id.as_deref().filter(|s| !s.is_empty()) {
-            let _ = server_id.set(id.to_string());
-        }
         Ok(Self {
             http,
             auth_http,
             base: cfg.base_url().to_string(),
-            server_id,
+            configured_server_id: cfg
+                .server_id
+                .clone()
+                .filter(|s| !s.is_empty()),
+            resolved_server_id: Arc::new(OnceLock::new()),
             user_id: cfg.user_id.clone(),
             auth: Arc::new(TokenStore::new(cfg)),
             device_id: cfg.device_id.clone(),
@@ -293,12 +294,12 @@ impl JellyfinClient {
         &self.base
     }
 
-    /// Adopt the server's public identity once resolved (for example from the
-    /// startup probe). Only the first value is kept so the playback account key
-    /// stays stable for every accepted playback.
+    /// Adopt the verified server identity once resolved at startup (for example
+    /// from the startup probe). Only the first value is kept so the playback
+    /// account key stays stable once playback can begin.
     pub fn adopt_server_identity(&self, server_id: &str) {
         if !server_id.is_empty() {
-            let _ = self.server_id.set(server_id.to_string());
+            let _ = self.resolved_server_id.set(server_id.to_string());
         }
     }
 
@@ -307,12 +308,13 @@ impl JellyfinClient {
     /// discarded during/after a transition.
     pub fn account_key(&self) -> String {
         let identity = self
-            .server_id
+            .resolved_server_id
             .get()
             .filter(|s| !s.is_empty())
             .cloned()
+            .or_else(|| self.configured_server_id.clone())
             .unwrap_or_else(|| format!("endpoint:{}", self.base));
-        format!("{identity}|{}", self.user_id)
+        format!("{identity}|{}", normalize_user_id(&self.user_id))
     }
 
     async fn get_json_once<T: serde::de::DeserializeOwned>(
@@ -1271,12 +1273,27 @@ mod tests {
 
         let configured = Config {
             server_id: Some("srv-c".into()),
-            ..base
+            ..base.clone()
         };
         let c2 = JellyfinClient::new(&configured).unwrap();
         assert_eq!(c2.account_key(), "srv-c|uid");
         c2.adopt_server_identity("srv-d");
-        assert_eq!(c2.account_key(), "srv-c|uid");
+        assert_eq!(c2.account_key(), "srv-d|uid");
+        c2.adopt_server_identity("srv-e");
+        assert_eq!(c2.account_key(), "srv-d|uid");
+
+        let uuid = Config {
+            user_id: "{AAAA-BBBB}".into(),
+            ..base.clone()
+        };
+        let plain = Config {
+            user_id: "aaaabbbb".into(),
+            ..base
+        };
+        assert_eq!(
+            JellyfinClient::new(&uuid).unwrap().account_key(),
+            JellyfinClient::new(&plain).unwrap().account_key()
+        );
     }
 
     #[test]

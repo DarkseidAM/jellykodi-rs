@@ -2142,8 +2142,11 @@ fn copy_replace_atomic(src: &Path, dst: &Path) -> Result<()> {
         std::fs::copy(src, &tmp)?;
         std::fs::File::open(&tmp)?.sync_all()?;
         std::fs::rename(&tmp, dst)?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        if let Err(e) = super::sync_parent_dir(dst) {
+            return Err(JellyError::RecoveryPending(format!(
+                "replaced {} but parent directory sync failed ({e}); recovery pending",
+                dst.display()
+            )));
         }
         Ok(())
     })();
@@ -2281,10 +2284,13 @@ fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {
     match std::fs::rename(staging, target) {
         Ok(()) => {}
         Err(rename_err) => copy_replace_atomic(staging, target).map_err(|copy_err| {
-            JellyError::Other(format!(
-                "atomic rename into {} failed ({rename_err}); temp copy failed ({copy_err})",
-                target.display()
-            ))
+            match copy_err {
+                e @ JellyError::RecoveryPending(_) => e,
+                other => JellyError::Other(format!(
+                    "atomic rename into {} failed ({rename_err}); temp copy failed ({other})",
+                    target.display()
+                )),
+            }
         })?,
     }
     if let Err(e) = sync_file_and_parent(target) {
@@ -7182,6 +7188,70 @@ mod tests {
                 "http://host.test:8096/Items/Items/b/Images/Backdrop?tag=2",
             ]
         );
+    }
+
+    #[test]
+    fn rollback_keeps_journal_when_video_dir_sync_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let video_dir = temp.path().join("video");
+        std::fs::create_dir_all(&video_dir).unwrap();
+        let target = video_dir.join("MyVideos150.db");
+        let mut conn = open_fresh_db(&target).unwrap();
+        conn.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+            [],
+        )
+        .unwrap();
+        finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+        let backup = video_dir.join("backup.db");
+        std::fs::write(&backup, b"not-a-sqlite-db").unwrap();
+
+        let map_path = temp.path().join("map.db");
+        let journal_path = super::super::publication_journal_path(&map_path);
+        let mut journal = super::super::PublicationJournal {
+            publication_id: "rollback-sync".into(),
+            phase: super::super::PublicationPhase::VideoInstalled,
+            target_video: target,
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path,
+            staging_map: temp.path().join("map-staging.db"),
+            backup,
+            target_existed: true,
+            backup_created: true,
+        };
+
+        struct FailVideoDirSync;
+        impl FailVideoDirSync {
+            fn arm(dir: &std::path::Path) -> Self {
+                super::super::FAIL_PARENT_DIR_SYNC.with(|slot| {
+                    *slot.borrow_mut() = Some(dir.to_path_buf());
+                });
+                Self
+            }
+        }
+        impl Drop for FailVideoDirSync {
+            fn drop(&mut self) {
+                super::super::FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        let err = {
+            let _guard = FailVideoDirSync::arm(&video_dir);
+            super::super::await_failed_rollback(
+                &journal_path,
+                &mut journal,
+                "journal update failed",
+                crate::error::JellyError::Other("orig".into()),
+            )
+            .unwrap_err()
+        };
+        assert!(
+            matches!(err, crate::error::JellyError::RecoveryPending(_)),
+            "{err}"
+        );
+        assert!(journal_path.exists(), "journal must be kept for recovery");
+        assert_eq!(journal.phase, super::super::PublicationPhase::Rollback);
     }
 
     #[test]
