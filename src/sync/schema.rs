@@ -2454,12 +2454,11 @@ pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Resul
     let pending_force_rebuild = MapDb::get_meta(target, "force_rebuild")
         .ok()
         .flatten()
-        .as_deref()
-        == Some("1");
-    if pending_force_rebuild {
+        .filter(|value| !value.is_empty() && value != "0");
+    if let Some(token) = pending_force_rebuild {
         // Write the request into the staged map before the atomic rename so a
         // crash or failed write can never drop it between rename steps.
-        MapDb::set_meta(staging, "force_rebuild", "1")?;
+        MapDb::set_meta(staging, "force_rebuild", &token)?;
         let conn = Connection::open(staging)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;

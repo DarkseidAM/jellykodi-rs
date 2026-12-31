@@ -203,12 +203,7 @@ pub fn identity_transition_required(cfg: &Config, probed_server_id: Option<&str>
     if cfg.pending_library_rebuild {
         return true;
     }
-    if MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1")
-    {
+    if force_rebuild_marker_requested(cfg) {
         return true;
     }
     match MapDb::map_row_count(&cfg.map_db_path) {
@@ -411,21 +406,20 @@ pub fn mark_untagged_playback_blocked(cfg: &Config) {
     }
 }
 
-fn force_rebuild_marker_requested(cfg: &Config) -> bool {
+fn force_rebuild_marker_token(cfg: &Config) -> Option<String> {
     MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
         .ok()
         .flatten()
-        .as_deref()
-        == Some("1")
+        .filter(|value| !value.is_empty() && value != "0")
 }
 
-fn take_force_rebuild_marker(cfg: &Config) -> bool {
+fn force_rebuild_marker_requested(cfg: &Config) -> bool {
+    force_rebuild_marker_token(cfg).is_some()
+}
+
+fn take_force_rebuild_marker(cfg: &Config) -> Option<String> {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
-    if !force_rebuild_marker_requested(cfg) {
-        return false;
-    }
-    let _ = MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
-    true
+    force_rebuild_marker_token(cfg)
 }
 
 #[cfg(test)]
@@ -434,9 +428,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn finish_rebuild_markers(cfg: &Config) -> bool {
+fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> bool {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
-    let requested_again = force_rebuild_marker_requested(cfg);
+    let current_token = force_rebuild_marker_token(cfg);
+    let requested_again = match (&current_token, active_token) {
+        (Some(current), Some(active)) => current != active,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
     #[cfg(test)]
     FINISH_MARKER_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
@@ -444,8 +443,8 @@ fn finish_rebuild_markers(cfg: &Config) -> bool {
         }
     });
     if requested_again {
-        // Leave the map marker set so a restart before the follow-up rebuild
-        // still sees the request.
+        // Leave the newer map marker set so a restart before the follow-up
+        // rebuild still sees the request.
         if let Err(e) = cfg.clear_pending_library_rebuild() {
             warn!("failed to clear pending library rebuild flag: {e}");
         }
@@ -915,13 +914,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut busy_retry_pending = false;
     let mut transition_retry_at: Option<Instant> = None;
     let mut transition_retry_failures: u32 = 0;
+    let mut active_rebuild_token: Option<String> = None;
 
-    let mut force_rebuild_marker = cfg.pending_library_rebuild
-        || MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1");
+    let mut force_rebuild_marker =
+        cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg);
     if recovery_pending {
         block_delta = true;
         skip_initial_delta = true;
@@ -995,7 +991,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
             state.request_resync();
         } else {
-            if take_force_rebuild_marker(&cfg) {
+            if let Some(token) = take_force_rebuild_marker(&cfg) {
+                active_rebuild_token = Some(token);
                 force_identity_rebuild = true;
                 block_delta = true;
                 skip_initial_delta = true;
@@ -1012,7 +1009,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let rebuild_again = finish_rebuild_markers(&cfg);
+                    let rebuild_again =
+                        finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    active_rebuild_token = None;
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1076,7 +1075,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         if state.is_playing() {
             state.request_resync();
         } else {
-            let _ = take_force_rebuild_marker(&cfg);
+            if let Some(token) = take_force_rebuild_marker(&cfg) {
+                active_rebuild_token = Some(token);
+            }
             match full_sync_with_options(
                 &client,
                 &cfg,
@@ -1087,7 +1088,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let rebuild_again = finish_rebuild_markers(&cfg);
+                    let rebuild_again =
+                        finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    active_rebuild_token = None;
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1336,7 +1339,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                         if proceed {
                             state.take_pending_resync();
-                            if take_force_rebuild_marker(&cfg) {
+                            if let Some(token) = take_force_rebuild_marker(&cfg) {
+                                active_rebuild_token = Some(token);
                                 force_identity_rebuild = true;
                                 block_delta = true;
                                 state.set_library_transition_pending(true);
@@ -1347,7 +1351,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 .await
                             {
                                 Ok(()) => {
-                                    let rebuild_again = finish_rebuild_markers(&cfg);
+                                    let rebuild_again = finish_rebuild_markers(
+                                        &cfg,
+                                        active_rebuild_token.as_deref(),
+                                    );
+                                    active_rebuild_token = None;
                                     force_identity_rebuild = rebuild_again;
                                     block_delta = false;
                                     pending_identity = None;
@@ -3573,7 +3581,7 @@ mod tests {
                     let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                 }));
             });
-            let result = finish_rebuild_markers(&cfg_for_finish);
+            let result = finish_rebuild_markers(&cfg_for_finish, None);
             FINISH_MARKER_HOOK.with(|slot| *slot.borrow_mut() = None);
             result
         });
@@ -3599,21 +3607,60 @@ mod tests {
     }
 
     #[test]
-    fn finish_rebuild_markers_keeps_request_for_followup_restart() {
+    fn finish_rebuild_markers_keeps_newer_request_for_followup_restart() {
         let temp = tempfile::tempdir().unwrap();
         let map_path = temp.path().join("map.db");
-        MapDb::set_meta(&map_path, "force_rebuild", "1").unwrap();
+        MapDb::set_meta(&map_path, "force_rebuild", "req-new").unwrap();
         let cfg = Config {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        assert!(finish_rebuild_markers(&cfg));
+        assert!(finish_rebuild_markers(&cfg, Some("req-old")));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()
                 .as_deref(),
-            Some("1"),
+            Some("req-new"),
             "a follow-up request must survive a restart before its rebuild"
+        );
+    }
+
+    #[test]
+    fn rebuild_request_taken_before_restart_stays_durable() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_meta(&map_path, "force_rebuild", "req-a").unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert_eq!(take_force_rebuild_marker(&cfg).as_deref(), Some("req-a"));
+        assert!(
+            force_rebuild_marker_requested(&cfg),
+            "a taken request must remain visible to a restart before publication"
+        );
+        assert_eq!(
+            MapDb::get_meta(&map_path, "force_rebuild")
+                .unwrap()
+                .as_deref(),
+            Some("req-a")
+        );
+
+        MapDb::set_meta(&map_path, "force_rebuild", "req-b").unwrap();
+        assert!(finish_rebuild_markers(&cfg, Some("req-a")));
+        assert_eq!(
+            MapDb::get_meta(&map_path, "force_rebuild")
+                .unwrap()
+                .as_deref(),
+            Some("req-b"),
+            "a later request must be distinguished from the in-flight one"
+        );
+        assert!(!finish_rebuild_markers(&cfg, Some("req-b")));
+        assert_eq!(
+            MapDb::get_meta(&map_path, "force_rebuild")
+                .unwrap()
+                .as_deref(),
+            Some("0")
         );
     }
 
