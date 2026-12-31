@@ -662,6 +662,118 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    #[tokio::test]
+    async fn play_rejects_identity_change_during_resolution() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let seen = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                let release = Arc::clone(&release);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let header_end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .unwrap_or(buf.len())
+                        + 4;
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let line = req.lines().next().unwrap_or("");
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let body = if path.contains("/PlaybackInfo") {
+                        if let Some(tx) = seen.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}],"PlaySessionId":"ps-1"}"#.to_string()
+                    } else if path.contains("/Users/u1/Items/play-item") {
+                        r#"{"Id":"play-item","Name":"Movie","Type":"Movie","RunTimeTicks":100000000}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        client.adopt_server_identity("srv-a");
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            let line = format!("PLAY play-item - {old_key}");
+            async move { dispatch(&line, &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        client.adopt_server_identity("srv-b");
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("stale playback must be rejected after resolution");
+        assert!(err.to_string().contains("account changed"), "{err}");
+        server.abort();
+    }
+
     #[test]
     fn playback_account_recheck_rejects_identity_change_during_request() {
         let base = Config {
