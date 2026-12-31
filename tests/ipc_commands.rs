@@ -364,6 +364,32 @@ async fn untagged_started_with_empty_session_for_admitted_item_is_tracked() {
 }
 
 #[tokio::test]
+async fn repeated_empty_session_admissions_use_latest_account() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    client.adopt_server_identity("srv-a");
+    let old_key = client.account_key();
+    state.record_admitted_play_session("list-movie", "", &old_key);
+    client.adopt_server_identity("srv-b");
+    let new_key = client.account_key();
+    state.record_admitted_play_session("list-movie", "", &new_key);
+    state.set_library_transition_pending(true);
+
+    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"\",\"pos\":0.0,\"duration\":10.0}";
+    let reply = ipc::dispatch(started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_none(), "{reply}");
+    assert!(state.is_playing());
+
+    // A delayed tagged event from the superseded admission is still rejected.
+    state.set_library_transition_pending(false);
+    let delayed = format!(
+        "EVENT {{\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+    );
+    let delayed_reply = ipc::dispatch(&delayed, &client, &state).await.unwrap();
+    assert_eq!(delayed_reply["ignored"], "stale_account");
+}
+
+#[tokio::test]
 async fn untagged_started_for_admitted_session_is_rejected_after_account_change() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
@@ -456,6 +482,7 @@ async fn stop_local_write_is_skipped_while_recovery_journal_exists() {
         stopped_ok: true,
         fetched_item: None,
         admitted_account_key: "",
+        admitted_library_server_id: None,
     })
     .await;
     let conn = rusqlite::Connection::open(&video_db).unwrap();
@@ -466,6 +493,61 @@ async fn stop_local_write_is_skipped_while_recovery_journal_exists() {
         bookmarks, 0,
         "local stop write must be skipped while recovery is pending"
     );
+}
+
+#[tokio::test]
+async fn stop_local_write_skips_endpoint_key_for_changed_library_identity() {
+    let mock = spawn_mock();
+    let (client, _state) = client_and_state(&mock);
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "new-srv".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+
+    // A stop admitted with the endpoint fallback for the old library must not
+    // write into the replacement library now stored in the map.
+    ipc::apply_stop_local_update(jellykodi_rs::ipc::StopLocalUpdate {
+        kodi_db_dir: temp.path(),
+        map_db_path: &map_path,
+        item_id: "list-movie",
+        pos: 5.0,
+        duration: 10.0,
+        stopped_ok: true,
+        fetched_item: None,
+        admitted_account_key: "endpoint:http://jf.test|u1",
+        admitted_library_server_id: Some("old-srv"),
+    })
+    .await;
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bookmarks, 0);
+
+    // The same endpoint admission writes when the library identity is unchanged.
+    ipc::apply_stop_local_update(jellykodi_rs::ipc::StopLocalUpdate {
+        kodi_db_dir: temp.path(),
+        map_db_path: &map_path,
+        item_id: "list-movie",
+        pos: 5.0,
+        duration: 10.0,
+        stopped_ok: true,
+        fetched_item: None,
+        admitted_account_key: "endpoint:http://jf.test|u1",
+        admitted_library_server_id: Some("new-srv"),
+    })
+    .await;
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bookmarks, 1);
 }
 
 #[tokio::test]

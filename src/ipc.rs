@@ -492,6 +492,20 @@ async fn handle_event_inner(
             }
         }
         "stopped" | "ended" => {
+            let admitted_library_server_id = match state.library_paths.read().await.clone() {
+                Some(paths) => {
+                    let map_path = paths.map_db_path;
+                    tokio::task::spawn_blocking(move || {
+                        crate::sync::schema::MapDb::library_identity(&map_path)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .flatten()
+                    .map(|identity| identity.server_id)
+                }
+                None => None,
+            };
             if !replay {
                 state.end_playback_session(&item_id, &play_session_id);
             }
@@ -518,6 +532,18 @@ async fn handle_event_inner(
                 tokio::spawn(async move {
                     let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
+                    // Hold the shared map guard across reporting and the local
+                    // write so publication waits for admitted stop writes.
+                    let guard_map_path = s.library_paths.read().await.clone().map(|p| p.map_db_path);
+                    let _map_guard = match guard_map_path {
+                        Some(path) => tokio::task::spawn_blocking(move || {
+                            crate::sync::schema::acquire_map_read_guard(&path)
+                        })
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok()),
+                        None => None,
+                    };
                     let stopped_ok = match c
                         .reporting_stopped(
                             &iid,
@@ -591,25 +617,25 @@ async fn handle_event_inner(
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
-                        if c.account_key_matches(&admitted_key) {
-                            if let Some(paths) = s.library_paths.read().await.clone() {
-                                apply_stop_local_update(StopLocalUpdate {
-                                    kodi_db_dir: &paths.kodi_db_dir,
-                                    map_db_path: &paths.map_db_path,
-                                    item_id: &iid,
-                                    pos,
-                                    duration,
-                                    stopped_ok,
-                                    fetched_item,
-                                    admitted_account_key: &admitted_key,
-                                })
-                                .await;
-                            }
-                        } else {
+                        if s.library_transition_pending() || !c.account_key_matches(&admitted_key) {
                             warn!(
                                 item = %iid,
-                                "skipping local stop write for superseded account"
+                                "skipping local stop write during transition or superseded account"
                             );
+                        } else if let Some(paths) = s.library_paths.read().await.clone() {
+                            apply_stop_local_update(StopLocalUpdate {
+                                kodi_db_dir: &paths.kodi_db_dir,
+                                map_db_path: &paths.map_db_path,
+                                item_id: &iid,
+                                pos,
+                                duration,
+                                stopped_ok,
+                                fetched_item,
+                                admitted_account_key: &admitted_key,
+                                admitted_library_server_id: admitted_library_server_id
+                                    .as_deref(),
+                            })
+                            .await;
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
@@ -632,13 +658,18 @@ async fn handle_event_inner(
 fn stop_identity_matches(
     identity: &crate::sync::schema::LibraryIdentity,
     admitted_account_key: &str,
+    admitted_library_server_id: Option<&str>,
 ) -> bool {
     let (identity_part, user_part) = admitted_account_key
         .rsplit_once('|')
         .unwrap_or(("", ""));
-    crate::auth::normalize_user_id(&identity.user_id)
-        == crate::auth::normalize_user_id(user_part)
-        && (identity_part == identity.server_id || identity_part.starts_with("endpoint:"))
+    let user_matches = crate::auth::normalize_user_id(&identity.user_id)
+        == crate::auth::normalize_user_id(user_part);
+    if identity_part.starts_with("endpoint:") {
+        user_matches && admitted_library_server_id == Some(identity.server_id.as_str())
+    } else {
+        user_matches && identity_part == identity.server_id
+    }
 }
 
 pub struct StopLocalUpdate<'a> {
@@ -650,6 +681,7 @@ pub struct StopLocalUpdate<'a> {
     pub stopped_ok: bool,
     pub fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
     pub admitted_account_key: &'a str,
+    pub admitted_library_server_id: Option<&'a str>,
 }
 
 pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
@@ -662,11 +694,13 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
         stopped_ok,
         fetched_item,
         admitted_account_key,
+        admitted_library_server_id,
     } = update;
     let db_dir = kodi_db_dir.to_path_buf();
     let map_path = map_db_path.to_path_buf();
     let iid_db = item_id.to_string();
     let admitted_account_key = admitted_account_key.to_string();
+    let admitted_library_server_id = admitted_library_server_id.map(str::to_string);
     let _ = tokio::task::spawn_blocking(move || {
         let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
             Ok(guard) => guard,
@@ -689,7 +723,11 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
         if !admitted_account_key.is_empty() {
             match crate::sync::schema::MapDb::library_identity(&map_path) {
                 Ok(Some(identity)) => {
-                    if !stop_identity_matches(&identity, &admitted_account_key) {
+                    if !stop_identity_matches(
+                        &identity,
+                        &admitted_account_key,
+                        admitted_library_server_id.as_deref(),
+                    ) {
                         warn!(
                             item = %iid_db,
                             admitted = %admitted_account_key,
@@ -699,7 +737,19 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                         return;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if admitted_account_key
+                        .rsplit_once('|')
+                        .is_some_and(|(id, _)| id.starts_with("endpoint:"))
+                        && admitted_library_server_id.is_some()
+                    {
+                        warn!(
+                            item = %iid_db,
+                            "skipping local stop write: library identity was removed"
+                        );
+                        return;
+                    }
+                }
                 Err(e) => {
                     warn!("map identity check failed; skipping local stop write: {e}");
                     return;
@@ -957,12 +1007,23 @@ mod tests {
             user_id: "u1".into(),
             server_url: "https://jf.test".into(),
         };
-        assert!(stop_identity_matches(&identity, "new-srv|u1"));
-        assert!(!stop_identity_matches(&identity, "old-srv|u1"));
-        assert!(!stop_identity_matches(&identity, "new-srv|u2"));
+        assert!(stop_identity_matches(&identity, "new-srv|u1", None));
+        assert!(!stop_identity_matches(&identity, "old-srv|u1", None));
+        assert!(!stop_identity_matches(&identity, "new-srv|u2", None));
+        assert!(!stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1",
+            None
+        ));
+        assert!(!stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1",
+            Some("old-srv")
+        ));
         assert!(stop_identity_matches(
             &identity,
-            "endpoint:http://jf.test|u1"
+            "endpoint:http://jf.test|u1",
+            Some("new-srv")
         ));
     }
 

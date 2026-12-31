@@ -3927,6 +3927,7 @@ mod tests {
             stopped_ok: true,
             fetched_item: None,
             admitted_account_key: "",
+            admitted_library_server_id: None,
         })
         .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();
@@ -3952,6 +3953,7 @@ mod tests {
             stopped_ok: true,
             fetched_item: Some(watched_snap.clone()),
             admitted_account_key: "",
+            admitted_library_server_id: None,
         })
         .await;
         {
@@ -4572,6 +4574,7 @@ mod tests {
             stopped_ok: true,
             fetched_item: None,
             admitted_account_key: "",
+            admitted_library_server_id: None,
         })
         .await;
 
@@ -4705,6 +4708,7 @@ mod tests {
             stopped_ok: true,
             fetched_item: None,
             admitted_account_key: "",
+            admitted_library_server_id: None,
         })
         .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();

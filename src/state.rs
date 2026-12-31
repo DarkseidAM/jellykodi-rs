@@ -853,6 +853,9 @@ impl AppState {
             .admitted_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if session_id.is_empty() {
+            sessions.retain(|(item, session, _)| !(session.is_empty() && item == item_id));
+        }
         if sessions.len() >= 32 {
             sessions.remove(0);
         }
@@ -875,6 +878,7 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .rev()
             .find(|(admitted_item, admitted_session, _)| {
                 if session_id.is_empty() {
                     admitted_session.is_empty() && admitted_item == item_id
