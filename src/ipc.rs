@@ -566,26 +566,55 @@ async fn handle_event_inner(
                     // write so publication waits for admitted stop writes.
                     let guard_map_path = s.library_paths.read().await.clone().map(|p| p.map_db_path);
                     let guarded_map_path = guard_map_path.clone();
+                    let mut guard_error = false;
                     let _map_guard = match guard_map_path {
-                        Some(path) => tokio::task::spawn_blocking(move || {
-                            crate::sync::schema::acquire_map_read_guard(&path)
-                        })
-                        .await
-                        .ok()
-                        .and_then(|result| result.ok()),
+                        Some(path) => {
+                            match tokio::task::spawn_blocking(move || {
+                                crate::sync::schema::acquire_map_read_guard(&path)
+                            })
+                            .await
+                            {
+                                Ok(Ok(guard)) => Some(guard),
+                                Ok(Err(e)) => {
+                                    warn!("map read guard: {e}");
+                                    guard_error = true;
+                                    None
+                                }
+                                Err(e) => {
+                                    warn!("map read guard join: {e}");
+                                    guard_error = true;
+                                    None
+                                }
+                            }
+                        }
                         None => None,
                     };
-                    let guarded_identity = match guarded_map_path {
-                        Some(path) => tokio::task::spawn_blocking(move || {
-                            crate::sync::schema::MapDb::library_identity(&path)
-                        })
-                        .await
-                        .ok()
-                        .and_then(|result| result.ok())
-                        .flatten(),
-                        None => None,
+                    let guarded_identity = if guard_error {
+                        None
+                    } else {
+                        match guarded_map_path {
+                            Some(path) => match tokio::task::spawn_blocking(move || {
+                                crate::sync::schema::MapDb::library_identity(&path)
+                            })
+                            .await
+                            {
+                                Ok(Ok(identity)) => identity,
+                                Ok(Err(e)) => {
+                                    warn!("map identity read failed: {e}");
+                                    guard_error = true;
+                                    None
+                                }
+                                Err(e) => {
+                                    warn!("map identity read join: {e}");
+                                    guard_error = true;
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
                     };
-                    let identity_ok = !endpoint_unbound
+                    let identity_ok = !guard_error
+                        && !endpoint_unbound
                         && stop_identity_matches_opt(
                             guarded_identity.as_ref(),
                             &admitted_key,

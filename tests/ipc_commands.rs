@@ -742,6 +742,43 @@ async fn stop_report_deferred_during_fence_is_replayed() {
 }
 
 #[tokio::test]
+async fn stop_report_is_skipped_when_map_identity_cannot_be_read() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        server_id: Some("srv-map".into()),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let map_path = temp.path().join("map.db");
+    std::fs::write(&map_path, b"not a sqlite database").unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    let key = client.account_key();
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    ipc::dispatch(&line, &client, &state).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "stop report must be skipped when the guarded identity cannot be read: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn play_with_stale_account_key_is_rejected_before_resolving() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
