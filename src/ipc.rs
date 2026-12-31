@@ -730,7 +730,16 @@ async fn handle_event_inner(
                         );
                     let defer_for_retry = identity_ok
                         && s.library_transition_pending()
-                        && s.defer_terminal_if_fenced(&admitted_key, &raw_event);
+                        && {
+                            if s.admitted_session_provenance(&psid).is_none() {
+                                s.record_admitted_play_session(
+                                    &psid,
+                                    &admitted_key,
+                                    task_server_id.as_deref(),
+                                );
+                            }
+                            s.defer_terminal_if_fenced(&admitted_key, &raw_event)
+                        };
                     if !identity_ok || defer_for_retry {
                         if identity_ok {
                             warn!(

@@ -431,6 +431,11 @@ def build_addon_config(addon=None, confirm_rebuild=None) -> dict:
     has_identity = bool(snapshot.get("server_id") and snapshot.get("user_id"))
     populated = bool(snapshot.get("present") and int(snapshot.get("count") or 0) > 0)
     if (changed_url or changed_user) and not has_identity:
+        if populated:
+            if confirm_rebuild is None:
+                raise RebuildConfirmationRequired()
+            if not confirm_rebuild():
+                raise RebuildConfirmationCancelled()
         cfg["pending_library_rebuild"] = True
         cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
     elif (changed_url or changed_user) and has_identity:
