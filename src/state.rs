@@ -203,6 +203,13 @@ pub struct StatusSnapshot {
     pub needs_restart: bool,
 }
 
+struct AdmittedPlaySession {
+    session_id: String,
+    account_key: String,
+    library_server_id: Option<String>,
+    admission_server_id: Option<String>,
+}
+
 pub struct AppState {
     pub online: AtomicBool,
     pub playing: AtomicBool,
@@ -222,6 +229,27 @@ pub struct AppState {
     /// Item and playback session from the latest `started` event. A stop from a
     /// superseded session must not take over the widget cache.
     active_playback: StdMutex<Option<(String, String)>>,
+    /// Latest `started` item/session, retained after playback ends so a delayed
+    /// stop from a superseded session is still rejected.
+    latest_playback: StdMutex<Option<(String, String)>>,
+    /// Terminal playback events deferred while the library transition fence is
+    /// set, kept with their original account key for replay after verification.
+    deferred_terminals: StdMutex<Vec<(String, String)>>,
+    /// Serializes fence clearing with terminal-event deferral so a concurrent
+    /// stop cannot be queued after the queue has already been drained.
+    transition_lock: StdMutex<()>,
+    /// Serializes updates to the active playback session and `playing` flag.
+    playback_lock: StdMutex<()>,
+    /// Library server ID captured when the active session started.
+    active_playback_server_id: StdMutex<Option<String>>,
+    /// Play sessions issued by PLAY mapped to their admission provenance.
+    admitted_sessions: StdMutex<Vec<AdmittedPlaySession>>,
+    /// Recently completed play session IDs, so a delayed `started` arriving
+    /// after its `stopped` cannot reactivate playback.
+    ended_playback_sessions: StdMutex<Vec<String>>,
+    /// Serializes session provenance recording with same-server identity binding
+    /// so a session cannot be recorded after binding has already passed it.
+    provenance_lock: StdMutex<()>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -236,6 +264,20 @@ pub struct AppState {
     pub shutdown_notify: Notify,
     /// True while a blocking staging-to-live DB swap is in progress.
     swap_in_flight: AtomicBool,
+    /// True while the library belongs to a different account/identity than the
+    /// configured one, or a rebuild transition is pending. Account-bound IPC is
+    /// gated and stale playback events are discarded until the pair is consistent.
+    library_transition_pending: AtomicBool,
+    /// Server identity discovered by a verification check that differs from
+    /// the admitted account while the transition fence is pending.
+    transition_identity_server_id: StdMutex<Option<String>>,
+    /// Set once this process has entered an account/library transition; untagged
+    /// legacy playback events are then rejected for the rest of the process so
+    /// pre-switch playback can never be attributed to the new account.
+    reject_untagged_playback: AtomicBool,
+    /// True while publication recovery (including missing-journal durability
+    /// confirmation) still needs to complete before the transition fence clears.
+    publication_recovery_pending: AtomicBool,
     swap_done: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
@@ -309,6 +351,14 @@ impl AppState {
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
+            latest_playback: StdMutex::new(None),
+            deferred_terminals: StdMutex::new(Vec::new()),
+            transition_lock: StdMutex::new(()),
+            playback_lock: StdMutex::new(()),
+            active_playback_server_id: StdMutex::new(None),
+            admitted_sessions: StdMutex::new(Vec::new()),
+            ended_playback_sessions: StdMutex::new(Vec::new()),
+            provenance_lock: StdMutex::new(()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -317,6 +367,10 @@ impl AppState {
             shutdown: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             swap_in_flight: AtomicBool::new(false),
+            library_transition_pending: AtomicBool::new(false),
+            transition_identity_server_id: StdMutex::new(None),
+            reject_untagged_playback: AtomicBool::new(false),
+            publication_recovery_pending: AtomicBool::new(false),
             swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
@@ -631,6 +685,50 @@ impl AppState {
         self.playing.load(Ordering::SeqCst)
     }
 
+    pub fn set_library_transition_pending(&self, v: bool) {
+        self.library_transition_pending.store(v, Ordering::SeqCst);
+        if v {
+            self.reject_untagged_playback.store(true, Ordering::SeqCst);
+        } else {
+            self.set_transition_identity_server_id(None);
+        }
+    }
+
+    pub fn set_transition_identity_server_id(&self, server_id: Option<String>) {
+        *self
+            .transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = server_id;
+    }
+
+    pub fn transition_identity_server_id(&self) -> Option<String> {
+        self.transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn library_transition_pending(&self) -> bool {
+        self.library_transition_pending.load(Ordering::SeqCst)
+    }
+
+    pub fn reject_untagged_playback(&self) -> bool {
+        self.reject_untagged_playback.load(Ordering::SeqCst)
+    }
+
+    pub fn set_reject_untagged_playback(&self, v: bool) {
+        self.reject_untagged_playback.store(v, Ordering::SeqCst);
+    }
+
+    pub fn set_publication_recovery_pending(&self, v: bool) {
+        self.publication_recovery_pending
+            .store(v, Ordering::SeqCst);
+    }
+
+    pub fn publication_recovery_pending(&self) -> bool {
+        self.publication_recovery_pending.load(Ordering::SeqCst)
+    }
+
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         StatusSnapshot {
             online: self.is_online(),
@@ -792,6 +890,341 @@ impl AppState {
             .remove(item_id);
     }
 
+    fn push_ended_session(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let mut ended = self
+            .ended_playback_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !ended.iter().any(|id| id == session_id) {
+            if ended.len() >= 32 {
+                ended.remove(0);
+            }
+            ended.push(session_id.to_string());
+        }
+    }
+
+    pub fn mark_playback_session_ended(&self, session_id: &str) {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.push_ended_session(session_id);
+    }
+
+    pub fn begin_playback_session_if_not_ended(
+        &self,
+        item_id: &str,
+        session_id: &str,
+        library_server_id: Option<&str>,
+    ) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !session_id.is_empty()
+            && self
+                .ended_playback_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|id| id == session_id)
+        {
+            return false;
+        }
+        if !item_id.is_empty() {
+            self.clear_cw_optimistic(item_id);
+            let entry = Some((item_id.to_string(), session_id.to_string()));
+            *self
+                .active_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+            *self
+                .latest_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                library_server_id.map(str::to_string);
+        }
+        self.playing.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn playback_session_ended(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        self.ended_playback_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == session_id)
+    }
+
+    pub fn record_admitted_play_session(
+        &self,
+        session_id: &str,
+        account_key: &str,
+        library_server_id: Option<&str>,
+    ) {
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.push_admitted_play_session(
+            session_id,
+            account_key,
+            library_server_id,
+            library_server_id,
+        );
+    }
+
+    /// Resolve the library server ID and record the session under the same
+    /// lock used by binding, so binding either sees this session or the later
+    /// resolution sees the published identity.
+    pub fn record_admitted_play_session_with_library(
+        &self,
+        session_id: &str,
+        account_key: &str,
+        resolve_library_server_id: impl FnOnce() -> Option<String>,
+        admission_server_id: Option<&str>,
+    ) -> Option<String> {
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resolved = resolve_library_server_id();
+        let library_server_id = match (resolved.as_deref(), admission_server_id) {
+            (Some(library), Some(admission)) if library == admission => resolved.clone(),
+            _ => None,
+        };
+        self.push_admitted_play_session(
+            session_id,
+            account_key,
+            library_server_id.as_deref(),
+            admission_server_id,
+        );
+        library_server_id
+    }
+
+    fn push_admitted_play_session(
+        &self,
+        session_id: &str,
+        account_key: &str,
+        library_server_id: Option<&str>,
+        admission_server_id: Option<&str>,
+    ) {
+        if account_key.is_empty() || session_id.is_empty() {
+            return;
+        }
+        let mut sessions = self
+            .admitted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sessions.len() >= 32 {
+            sessions.remove(0);
+        }
+        sessions.push(AdmittedPlaySession {
+            session_id: session_id.to_string(),
+            account_key: account_key.to_string(),
+            library_server_id: library_server_id.map(str::to_string),
+            admission_server_id: admission_server_id.map(str::to_string),
+        });
+    }
+
+    pub fn admitted_session_provenance(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        if session_id.is_empty() {
+            return None;
+        }
+        self.admitted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|session| session.session_id == session_id)
+            .map(|session| (session.account_key.clone(), session.library_server_id.clone()))
+    }
+
+    /// Bind playback sessions admitted under the endpoint fallback key (before
+    /// any library identity existed) to the same server resolved by publication.
+    pub fn bind_unbound_playback_provenance(&self, server_id: &str) -> Vec<String> {
+        if server_id.is_empty() {
+            return Vec::new();
+        }
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bound_sessions: Vec<String> = {
+            let mut sessions = self
+                .admitted_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut bound = Vec::new();
+            for session in sessions.iter_mut() {
+                if session.library_server_id.is_none()
+                    && session.account_key.starts_with("endpoint:")
+                    && session.admission_server_id.as_deref() == Some(server_id)
+                {
+                    session.library_server_id = Some(server_id.to_string());
+                    bound.push(session.session_id.clone());
+                }
+            }
+            bound
+        };
+        if bound_sessions.is_empty() {
+            return bound_sessions;
+        }
+        let active_session = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, sid)| sid.clone());
+        if active_session.is_some_and(|sid| bound_sessions.contains(&sid)) {
+            let mut active_server_id = self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active_server_id.is_none() {
+                *active_server_id = Some(server_id.to_string());
+            }
+        }
+        bound_sessions
+    }
+
+    /// Atomically record a new playback session and mark playback active.
+    pub fn begin_playback_session(
+        &self,
+        item_id: &str,
+        session_id: &str,
+        library_server_id: Option<&str>,
+    ) {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !item_id.is_empty() {
+            self.clear_cw_optimistic(item_id);
+            let entry = Some((item_id.to_string(), session_id.to_string()));
+            *self
+                .active_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+            *self
+                .latest_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                library_server_id.map(str::to_string);
+        }
+        self.playing.store(true, Ordering::SeqCst);
+    }
+
+    /// Server ID captured when the matching active session started.
+    pub fn active_playback_server_id(
+        &self,
+        item_id: &str,
+        session_id: &str,
+    ) -> Option<Option<String>> {
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some((active_item, active_session))
+                if active_item == item_id && active_session == session_id =>
+            {
+                Some(
+                    self.active_playback_server_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomically clear the matching active session and mark playback idle.
+    /// Returns false when a newer session is active (playback state is kept).
+    pub fn end_playback_session(&self, item_id: &str, session_id: &str) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = if item_id.is_empty() {
+            active.is_none()
+        } else {
+            match active.as_ref() {
+                Some((active_item, active_session)) => {
+                    active_item == item_id
+                        && (active_session.is_empty()
+                            || session_id.is_empty()
+                            || active_session == session_id)
+                }
+                None => true,
+            }
+        };
+        self.push_ended_session(session_id);
+        if matches {
+            *active = None;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.playing.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically clear a fenced terminal event's exact active session and mark
+    /// playback idle. A non-matching (newer) session leaves `playing` set.
+    pub fn end_fenced_playback(&self, item_id: &str, session_id: &str) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = matches!(
+            active.as_ref(),
+            Some((active_item, active_session))
+                if active_item == item_id && active_session == session_id
+        );
+        self.push_ended_session(session_id);
+        if matches {
+            *active = None;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.playing.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Remember the session a `started` event announced and drop any stop-time
     /// authority left over from the previous session.
     pub fn begin_playback(&self, item_id: &str, session_id: &str) {
@@ -799,11 +1232,15 @@ impl AppState {
             return;
         }
         self.clear_cw_optimistic(item_id);
+        let entry = Some((item_id.to_string(), session_id.to_string()));
         *self
             .active_playback
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) =
-            Some((item_id.to_string(), session_id.to_string()));
+            .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+        *self
+            .latest_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = entry;
     }
 
     /// False when a newer playback session for this item has already started, so
@@ -811,7 +1248,7 @@ impl AppState {
     /// Stops without a session id (older shims) are always accepted.
     pub fn stop_is_current(&self, item_id: &str, session_id: &str) -> bool {
         let active = self
-            .active_playback
+            .latest_playback
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match active.as_ref() {
@@ -826,8 +1263,95 @@ impl AppState {
         }
     }
 
-    /// Number of pending stop-time values (bounded by the admission cap).
+    /// Retain a terminal playback event if the identity fence is still set.
+    /// Returns false when the fence cleared concurrently, so the caller can
+    /// process the event normally instead of queuing it after the drain.
+    pub fn defer_terminal_if_fenced(&self, account_key: &str, raw: &str) -> bool {
+        if account_key.is_empty() || raw.is_empty() {
+            return false;
+        }
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.library_transition_pending.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut deferred = self
+            .deferred_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if deferred.len() >= 16 {
+            deferred.remove(0);
+        }
+        deferred.push((account_key.to_string(), raw.to_string()));
+        true
+    }
+
+    /// Clear the transition fence and atomically take any deferred terminal
+    /// events for replay after identity verification.
+    pub fn clear_transition_and_take_deferred(&self) -> Vec<(String, String)> {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.library_transition_pending
+            .store(false, Ordering::SeqCst);
+        *self
+            .transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        std::mem::take(
+            &mut *self
+                .deferred_terminals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
     #[cfg(test)]
+    pub fn take_deferred_terminals(&self) -> Vec<(String, String)> {
+        std::mem::take(
+            &mut *self
+                .deferred_terminals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// True only when a previously accepted `started` event matches this
+    /// item/session pair; used to clear local playback state for a fenced
+    /// terminal event without reporting it to Jellyfin.
+    pub fn active_playback_matches(&self, item_id: &str, session_id: &str) -> bool {
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some((active_item, active_session)) if active_item == item_id => {
+                active_session == session_id
+            }
+            _ => false,
+        }
+    }
+
+    pub fn end_playback(&self, item_id: &str, session_id: &str) {
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((active_item, active_session)) = active.as_ref()
+            && active_item == item_id
+            && (active_session.is_empty()
+                || session_id.is_empty()
+                || active_session == session_id)
+        {
+            *active = None;
+        }
+    }
+
+    /// Number of pending stop-time values (bounded by the admission cap).
+    #[cfg(any(test, feature = "test-util"))]
     pub fn cw_optimistic_len(&self) -> usize {
         self.cw_optimistic
             .lock()
@@ -1399,6 +1923,67 @@ mod tests {
         assert!(!state.stop_is_current("id1", "session-1"));
     }
 
+    #[test]
+    fn playback_state_updates_are_atomic_across_sessions() {
+        let state = AppState::new();
+        state.begin_playback_session("id1", "s1", Some("srv-a"));
+        assert!(state.is_playing());
+        assert!(state.end_playback_session("id1", "s1"));
+        assert!(!state.is_playing());
+
+        state.begin_playback_session("id1", "s1", None);
+        state.begin_playback_session("id1", "s2", Some("srv-b"));
+        assert!(!state.end_playback_session("id1", "s1"));
+        assert!(
+            state.is_playing(),
+            "a superseded terminal event must not clear playing"
+        );
+        assert!(!state.end_fenced_playback("id1", "s1"));
+        assert!(state.is_playing());
+        assert!(state.end_fenced_playback("id1", "s2"));
+        assert!(!state.is_playing());
+    }
+
+    #[test]
+    fn defer_terminal_if_fenced_is_atomic_with_fence_clear() {
+        let state = AppState::new();
+        state.set_library_transition_pending(true);
+        assert!(state.defer_terminal_if_fenced("srv|u1", "raw"));
+        let events = state.clear_transition_and_take_deferred();
+        assert_eq!(events, vec![("srv|u1".into(), "raw".into())]);
+        assert!(!state.defer_terminal_if_fenced("srv|u1", "late"));
+        assert!(state.take_deferred_terminals().is_empty());
+    }
+
+    #[test]
+    fn active_playback_matches_requires_the_exact_session_id() {
+        let state = AppState::new();
+        state.begin_playback("id1", "session-1");
+        assert!(state.active_playback_matches("id1", "session-1"));
+        assert!(
+            !state.active_playback_matches("id1", ""),
+            "an empty incoming session must not clear a session with an ID"
+        );
+        assert!(!state.active_playback_matches("id2", "session-1"));
+
+        state.begin_playback("id2", "");
+        assert!(state.active_playback_matches("id2", ""));
+        assert!(!state.active_playback_matches("id2", "session-2"));
+    }
+
+    #[test]
+    fn delayed_stop_from_a_superseded_session_is_rejected_after_current_ends() {
+        let state = AppState::new();
+        state.begin_playback("id1", "session-1");
+        state.begin_playback("id1", "session-2");
+        state.end_playback("id1", "session-2");
+        assert!(state.stop_is_current("id1", "session-2"));
+        assert!(
+            !state.stop_is_current("id1", "session-1"),
+            "a delayed stop from the superseded session must still be rejected"
+        );
+    }
+
     #[tokio::test]
     async fn optimistic_cw_is_recorded_before_the_item_is_cached() {
         let state = AppState::new();
@@ -1773,5 +2358,49 @@ mod tests {
         // Matching generation clears it.
         state.clear_last_error_if_gen(gen2).await;
         assert!(state.last_error.read().await.is_none());
+    }
+
+    #[test]
+    fn admission_mismatch_keeps_session_unbound() {
+        let state = AppState::new();
+        state.record_admitted_play_session_with_library(
+            "ps",
+            "endpoint:http://jf.test|u1",
+            || Some("srv-b".into()),
+            Some("srv-a"),
+        );
+        assert_eq!(
+            state.admitted_session_provenance("ps"),
+            Some(("endpoint:http://jf.test|u1".into(), None)),
+            "a publication between probe and recording must not bind the session"
+        );
+    }
+
+    #[test]
+    fn concurrent_stop_and_start_never_leave_playback_active() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..200 {
+            let state = AppState::new();
+            let barrier = Arc::new(Barrier::new(2));
+            let start_state = Arc::clone(&state);
+            let start_barrier = Arc::clone(&barrier);
+            let starter = std::thread::spawn(move || {
+                start_barrier.wait();
+                start_state.begin_playback_session_if_not_ended("id", "session", None);
+            });
+            let stop_state = Arc::clone(&state);
+            let stop_barrier = Arc::clone(&barrier);
+            let stopper = std::thread::spawn(move || {
+                stop_barrier.wait();
+                stop_state.mark_playback_session_ended("session");
+                stop_state.end_playback_session("id", "session");
+            });
+            starter.join().unwrap();
+            stopper.join().unwrap();
+            assert!(
+                !state.is_playing(),
+                "a stopped session must not remain active after both events"
+            );
+        }
     }
 }

@@ -49,9 +49,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
-      - run: python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+      - run: python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py plugin.video.jellykodi/addon_config.py plugin.video.jellykodi/setup_wizard.py
       - run: python3 tests/test_version_match.py
       - run: python3 tests/test_kodi_playback.py
+      - run: python3 tests/test_setup_wizard.py
       - run: python3 tests/test_release_scripts.py
 
   host:

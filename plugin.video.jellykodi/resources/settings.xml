@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <settings>
   <category label="32001">
+    <setting id="setup_wizard" type="action" label="32041" action="RunPlugin(plugin://plugin.video.jellykodi/?mode=setup_wizard)" />
     <setting id="server_url" type="text" label="32002" default="https://jellyfin.example.com" />
     <setting id="user_id" type="text" label="32003" default="" />
     <setting id="username" type="text" label="32007" default="" />

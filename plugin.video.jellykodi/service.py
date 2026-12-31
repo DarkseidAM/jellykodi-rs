@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import quote
@@ -16,7 +17,9 @@ from urllib.parse import quote
 import xbmc
 import xbmcaddon
 import xbmcgui
-import xbmcvfs
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import addon_config
 
 ADDON = xbmcaddon.Addon()
 # Match the daemon's completion threshold in src/state.rs and src/sync/schema.rs.
@@ -25,76 +28,37 @@ xbmc.log("[jellykodi] service module loaded", xbmc.LOGINFO)
 
 
 def profile() -> str:
-    return xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
+    return addon_config.profile_dir(ADDON)
 
 
 def sock_path() -> str:
-    return os.path.join(profile(), "jellykodi.sock")
+    return addon_config.sock_path(ADDON)
 
 
 def config_path() -> str:
-    return os.path.join(profile(), "config.json")
+    return addon_config.config_path(ADDON)
 
 
 def binary_path() -> str:
-    base = xbmcvfs.translatePath(ADDON.getAddonInfo("path"))
-    return os.path.join(base, "bin", "jellykodi-rs")
+    return addon_config.binary_path(ADDON)
 
 
 def daemon_log_path() -> str:
-    return os.path.join(profile(), "daemon.log")
+    return addon_config.daemon_log_path(ADDON)
 
 
-def ensure_config() -> str:
-    os.makedirs(profile(), exist_ok=True)
+def ensure_config() -> str | None:
     path = config_path()
-    if os.path.exists(path):
+    try:
+        if addon_config.ensure_config_file(path, ADDON):
+            return path
+    except addon_config.ConfigError as exc:
+        xbmc.log(
+            f"[jellykodi] existing config.json is invalid; leaving it unchanged: {exc}",
+            xbmc.LOGERROR,
+        )
         return path
-
-    server = ADDON.getSetting("server_url") or "https://jellyfin.example.com"
-    user_id = ADDON.getSetting("user_id") or ""
-    username = ADDON.getSetting("username") or ""
-    app_password = ADDON.getSetting("app_password") or ""
-    token = ADDON.getSetting("access_token") or ""
-    device_id = ADDON.getSetting("device_id") or "jellykodi-coreelec"
-    cfg = {
-        "server_url": server.rstrip("/"),
-        "user_id": user_id,
-        "username": username,
-        "app_password": app_password,
-        "access_token": token,
-        "device_id": device_id,
-        "device_name": "CoreELEC",
-        "socket_path": sock_path(),
-        "kodi_db_dir": xbmcvfs.translatePath("special://database"),
-        "staging_dir": xbmcvfs.translatePath("special://temp"),
-        "map_db_path": os.path.join(profile(), "jellykodi_map.db"),
-        "playback_timeout_secs": 20,
-        "http_timeout_secs": 60,
-        "sync_page_size": 300,
-        "sync_concurrency": 4,
-        "sync_concurrency_playing": 1,
-        "cast_limit": 15,
-        "kodisync_poll_secs": 300,
-    }
-    tmp = os.path.join(profile(), f".config.json.tmp.{os.getpid()}")
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    return path
+    return None
 
 
 def daemon_status() -> dict | None:
@@ -181,11 +145,21 @@ def daemon_pid_path() -> str:
     return os.path.join(profile(), "jellykodi.pid")
 
 
+def _cmdline_is_daemon(raw: bytes, bin_path: str) -> bool:
+    cmdline = raw.decode("utf-8", errors="ignore")
+    parts = [part for part in cmdline.split("\x00") if part]
+    if not parts or bin_path not in cmdline:
+        return False
+    if len(parts) >= 2 and parts[1] == "setup":
+        return False
+    return True
+
+
 def _pid_matches_binary(pid: int, bin_path: str) -> bool:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            cmdline = fh.read().decode("utf-8", errors="ignore")
-        return bin_path in cmdline
+            raw = fh.read()
+        return _cmdline_is_daemon(raw, bin_path)
     except OSError:
         return False
 
@@ -267,7 +241,9 @@ def _setting_on(name: str) -> bool:
     return ADDON.getSetting(name) == "true"
 
 
-def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+def _sticky_play_url(
+    item_id: str, name: str, tier, hdr: str, account_key: str = ""
+) -> str:
     return (
         "plugin://plugin.video.jellykodi/?mode=play"
         f"&id={quote(item_id, safe='')}"
@@ -275,20 +251,31 @@ def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
         f"&prefer_name={quote(str(name or ''), safe='')}"
         f"&prefer_tier={quote(str(tier or ''), safe='')}"
         f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+        f"&account_key={quote(str(account_key or ''), safe='')}"
     )
 
 
-def _play_next(item_id: str, series_id: str, name: str = "", tier: str = "", hdr: str = "") -> None:
+def _play_next(
+    item_id: str,
+    series_id: str,
+    name: str = "",
+    tier: str = "",
+    hdr: str = "",
+    account_key: str = "",
+) -> None:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(8.0)
             s.connect(sock_path())
-            s.sendall(f"NEXT {item_id} {series_id}\n".encode("utf-8"))
+            command = f"NEXT {item_id} {series_id} {account_key}".strip()
+            s.sendall((command + "\n").encode("utf-8"))
             raw = s.recv(4096)
         payload = json.loads(raw.decode("utf-8").strip() or "{}")
         nxt = payload.get("id")
         if nxt:
-            xbmc.executebuiltin(f"PlayMedia({_sticky_play_url(nxt, name, tier, hdr)})")
+            xbmc.executebuiltin(
+                f"PlayMedia({_sticky_play_url(nxt, name, tier, hdr, account_key)})"
+            )
     except Exception as exc:
         xbmc.log(f"[jellykodi] play next skipped: {exc}", xbmc.LOGINFO)
 
@@ -343,6 +330,7 @@ class UpNextMonitor(xbmc.Monitor):
                 play_info.get("prefer_name") or "",
                 play_info.get("prefer_tier") or "",
                 play_info.get("prefer_hdr") or "",
+                play_info.get("account_key") or "",
             )
             xbmc.log(f"[jellykodi] up next play_action item_id={item_id}", xbmc.LOGINFO)
             xbmc.executebuiltin(f"PlayMedia({url})")
@@ -350,7 +338,7 @@ class UpNextMonitor(xbmc.Monitor):
             xbmc.log(f"[jellykodi] up next play skipped: {exc}", xbmc.LOGINFO)
 
 
-def notify_daemon(payload: dict) -> None:
+def notify_daemon(payload: dict) -> dict | None:
     try:
         xbmc.log(
             f"[jellykodi] notify_daemon event={payload.get('event')} item={payload.get('item_id')} pos={payload.get('pos')}",
@@ -360,9 +348,14 @@ def notify_daemon(payload: dict) -> None:
             s.settimeout(2.0)
             s.connect(sock_path())
             s.sendall(b"EVENT " + json.dumps(payload).encode("utf-8") + b"\n")
-            s.recv(4096)
+            raw = s.recv(4096)
+        if not raw:
+            return None
+        reply = json.loads(raw.decode("utf-8").strip())
+        return reply if isinstance(reply, dict) else None
     except Exception as exc:
         xbmc.log(f"[jellykodi] notify_daemon error: {exc}", xbmc.LOGWARNING)
+        return None
 
 
 class UnifiedJellyPlayer(xbmc.Player):
@@ -375,12 +368,19 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.play_session_id = ""
         self.play_method = "DirectPlay"
         self.series_id = ""
+        self.account_key = ""
         self.next_media_type = ""
         self.intro_skipped = False
+
+    def _notify(self, payload: dict) -> dict | None:
+        if self.account_key:
+            payload["account_key"] = self.account_key
+        return notify_daemon(payload)
 
     def _capture_ids(self) -> None:
         try:
             win = xbmcgui.Window(10000)
+            self.account_key = win.getProperty("jellykodi.account_key")
             self.item_id = win.getProperty("jellykodi.item_id")
             self.media_source_id = win.getProperty("jellykodi.media_source_id")
             self.play_session_id = win.getProperty("jellykodi.play_session_id")
@@ -433,7 +433,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                         self.current_pos = req_offset
                 except Exception as exc:
                     xbmc.log(f"[jellykodi] seekTime error: {exc}", xbmc.LOGWARNING)
-                notify_daemon(
+                reply = self._notify(
                     {
                         "event": "started",
                         "file": self.getPlayingFile(),
@@ -445,7 +445,8 @@ class UnifiedJellyPlayer(xbmc.Player):
                         "duration": self.duration,
                     }
                 )
-                self._notify_upnext()
+                if not (isinstance(reply, dict) and reply.get("ignored")):
+                    self._notify_upnext()
 
     def _notify_upnext(self) -> None:
         # Skip the whole round trip (send AND payload consumption) when Up Next
@@ -502,7 +503,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             xbmc.LOGINFO,
         )
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "progress",
                     "item_id": self.item_id,
@@ -523,7 +524,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         except RuntimeError:
             pass
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "progress",
                     "item_id": self.item_id,
@@ -544,7 +545,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         except RuntimeError:
             pass
         if self.item_id:
-            notify_daemon(
+            self._notify(
                 {
                     "event": "paused",
                     "item_id": self.item_id,
@@ -565,7 +566,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-            notify_daemon(
+            self._notify(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
@@ -619,6 +620,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 report_pos = self.duration if self.duration > 0.0 else self.current_pos
             item_id = self.item_id
             series_id = self.series_id
+            account_key = self.account_key
             version_name = ""
             version_tier = ""
             version_hdr = ""
@@ -653,17 +655,26 @@ class UnifiedJellyPlayer(xbmc.Player):
                 and next_playback
             ):
                 payload["next_media_type"] = self.next_media_type
-            notify_daemon(payload)
+            reply = self._notify(payload)
+            accepted = not (isinstance(reply, dict) and reply.get("ignored"))
             _refresh_visible_container()
             self._clear_session()
             if (
-                not premature
+                accepted
+                and not premature
                 and item_id
                 and series_id
                 and play_next_enabled
                 and not upnext_installed
             ):
-                _play_next(item_id, series_id, version_name, version_tier, version_hdr)
+                _play_next(
+                    item_id,
+                    series_id,
+                    version_name,
+                    version_tier,
+                    version_hdr,
+                    account_key,
+                )
 
     def onPlayBackError(self) -> None:
         xbmc.log(f"[jellykodi] onPlayBackError item_id={self.item_id}", xbmc.LOGINFO)
@@ -674,7 +685,7 @@ class UnifiedJellyPlayer(xbmc.Player):
                 self.current_pos = self.getTime()
             except RuntimeError:
                 pass
-            notify_daemon(
+            self._notify(
                 {
                     "event": "stopped",
                     "item_id": self.item_id,
@@ -698,6 +709,7 @@ class UnifiedJellyPlayer(xbmc.Player):
         self.play_session_id = ""
         self.play_method = "DirectPlay"
         self.series_id = ""
+        self.account_key = ""
         self.duration = 0.0
         self.next_media_type = ""
         try:
@@ -716,6 +728,7 @@ class UnifiedJellyPlayer(xbmc.Player):
             win.clearProperty("jellykodi.intro_start")
             win.clearProperty("jellykodi.intro_end")
             win.clearProperty("jellykodi.series_id")
+            win.clearProperty("jellykodi.account_key")
             win.clearProperty("jellykodi.next_media_type")
             win.clearProperty("jellykodi.version_name")
             win.clearProperty("jellykodi.version_tier")
@@ -860,22 +873,24 @@ def run_service() -> None:
     _cleanup_stale_skin_flags()
     cfg = ensure_config()
     bin_path = binary_path()
-    stop_stale_daemon()
+    setup_notified = False
+    if cfg is not None:
+        stop_stale_daemon()
     proc = None
     log_writer = _RotatingDaemonLog(daemon_log_path())
     last_spawn_at = 0.0
     restart_backoff = 2.0
     next_spawn_at = 0.0
     restart_requested = False
-    adopted = daemon_healthy()
+    adopted = daemon_healthy() if cfg is not None else False
     if adopted:
         xbmc.log("[jellykodi] adopting already-running daemon", xbmc.LOGINFO)
-    elif os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
+    elif cfg is not None and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK):
         proc = _spawn_daemon(bin_path, cfg, log_writer)
         _write_pid_file(proc.pid)
         last_spawn_at = time.monotonic()
         xbmc.log(f"[jellykodi] started daemon pid={proc.pid} bin={bin_path}", xbmc.LOGINFO)
-    else:
+    elif cfg is not None:
         xbmc.log(f"[jellykodi] missing binary at {bin_path}", xbmc.LOGERROR)
 
     player = UnifiedJellyPlayer()
@@ -892,6 +907,30 @@ def run_service() -> None:
     try:
         while not monitor.abortRequested():
             _tick += 1
+            if cfg is None:
+                cfg = ensure_config()
+                if cfg is None:
+                    if not setup_notified:
+                        setup_notified = True
+                        xbmc.log(
+                            "[jellykodi] setup required; waiting for a complete config",
+                            xbmc.LOGWARNING,
+                        )
+                        try:
+                            xbmcgui.Dialog().notification(
+                                "JellyKodi",
+                                "Setup required in Settings -> Jellyfin -> Setup wizard",
+                                xbmcgui.NOTIFICATION_INFO,
+                                5000,
+                            )
+                        except Exception:
+                            pass
+                    if monitor.waitForAbort(2.0):
+                        break
+                    continue
+                xbmc.log("[jellykodi] setup completed; starting daemon", xbmc.LOGINFO)
+                restart_requested = True
+                next_spawn_at = 0.0
             if not pid_registered and register_kodi_pid():
                 pid_registered = True
             # Capture library baseline before widget prime (which can block up to 90s)
@@ -977,7 +1016,7 @@ def run_service() -> None:
                     last_spawn_at = time.monotonic()
                     pid_registered = False
                     force_widget_refresh = True
-            elif proc is None and not daemon_healthy():
+            elif proc is None and cfg is not None and not daemon_healthy():
                 # Adopted daemon died, or never started — bring it back with backoff.
                 # Wait for the previous process to exit so a replacement never
                 # overlaps its staging build or live-DB swap.
@@ -1027,7 +1066,7 @@ def run_service() -> None:
                             player.intro_skipped = True
                     player._cache_played_duration()
                     if _tick % 5 == 0 and player.item_id:
-                        notify_daemon(
+                        player._notify(
                             {
                                 "event": "progress",
                                 "item_id": player.item_id,

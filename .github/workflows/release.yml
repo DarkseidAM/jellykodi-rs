@@ -132,12 +132,16 @@ jobs:
             plugin.video.jellykodi/default.py \
             plugin.video.jellykodi/service.py \
             plugin.video.jellykodi/context.py \
-            plugin.video.jellykodi/version_match.py
+            plugin.video.jellykodi/version_match.py \
+            plugin.video.jellykodi/addon_config.py \
+            plugin.video.jellykodi/setup_wizard.py
           cp plugin.video.jellykodi/addon.xml "$ADDON/"
           cp plugin.video.jellykodi/default.py "$ADDON/"
           cp plugin.video.jellykodi/service.py "$ADDON/"
           cp plugin.video.jellykodi/context.py "$ADDON/"
           cp plugin.video.jellykodi/version_match.py "$ADDON/"
+          cp plugin.video.jellykodi/addon_config.py "$ADDON/"
+          cp plugin.video.jellykodi/setup_wizard.py "$ADDON/"
           cp plugin.video.jellykodi/resources/settings.xml "$ADDON/resources/"
           cp plugin.video.jellykodi/resources/language/resource.language.en_gb/strings.po \
             "$ADDON/resources/language/resource.language.en_gb/"
