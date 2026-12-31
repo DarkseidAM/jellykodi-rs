@@ -127,6 +127,10 @@ fn ensure_no_library_transition(state: &AppState, action: &str) -> Result<()> {
     Ok(())
 }
 
+fn playback_account_allowed(client: &JellyfinClient, account_key: &str) -> bool {
+    account_key.is_empty() || client.account_key_matches(account_key)
+}
+
 pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
@@ -154,7 +158,7 @@ pub async fn dispatch(
             Some(source) => Some(source),
         };
         let account_key = parts.next().unwrap_or("");
-        if !account_key.is_empty() && !client.account_key_matches(account_key) {
+        if !playback_account_allowed(client, account_key) {
             info!(
                 item_id = id,
                 %account_key,
@@ -166,6 +170,17 @@ pub async fn dispatch(
             ));
         }
         let play = playback::resolve_play(client, Some(state), id, source).await?;
+        if !playback_account_allowed(client, account_key) {
+            info!(
+                item_id = id,
+                %account_key,
+                expected = %client.account_key(),
+                "discarding playback resolved under a superseded account"
+            );
+            return Err(JellyError::Other(
+                "playback cancelled: account changed".into(),
+            ));
+        }
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -646,6 +661,28 @@ pub async fn apply_stop_local_update(
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn playback_account_recheck_rejects_identity_change_during_request() {
+        let base = Config {
+            access_token: "tok".into(),
+            user_id: "u1".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&base).unwrap();
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        client.adopt_server_identity("srv-a");
+        assert!(
+            playback_account_allowed(&client, &old_key),
+            "endpoint alias is allowed before the identity change"
+        );
+        client.adopt_server_identity("srv-b");
+        assert!(
+            !playback_account_allowed(&client, &old_key),
+            "alias cleared during the request must be rejected after resolution"
+        );
+    }
 
     #[tokio::test]
     async fn fence_clear_race_rechecks_account_before_accepting_event() {
