@@ -146,17 +146,28 @@ fn event_with_account_key(raw: &str, account_key: &str) -> String {
 }
 
 async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
-    let paths = state.library_paths.read().await.clone()?;
+    current_library_server_id_checked(state).await.ok().flatten()
+}
+
+async fn current_library_server_id_checked(
+    state: &Arc<AppState>,
+) -> std::result::Result<Option<String>, String> {
+    let Some(paths) = state.library_paths.read().await.clone() else {
+        return Ok(None);
+    };
     let map_path = paths.map_db_path;
-    tokio::task::spawn_blocking(move || {
-        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
-        crate::sync::schema::MapDb::library_identity(&map_path)
+    match tokio::task::spawn_blocking(move || {
+        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path)
+            .map_err(|e| e.to_string())?;
+        crate::sync::schema::MapDb::library_identity_strict(&map_path)
+            .map(|identity| identity.map(|identity| identity.server_id))
+            .map_err(|e| e.to_string())
     })
     .await
-    .ok()
-    .and_then(|result| result.ok())
-    .flatten()
-    .map(|identity| identity.server_id)
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("map identity join failed: {e}")),
+    }
 }
 
 async fn verified_endpoint_library_server_id(
@@ -499,9 +510,13 @@ async fn handle_event_inner(
     let endpoint_library_mismatch = if admitted_key.starts_with("endpoint:")
         && !account_key.is_empty()
     {
-        match current_library_server_id(state).await {
-            Some(current) => admitted_library_server_id.as_deref() != Some(current.as_str()),
-            None => false,
+        match current_library_server_id_checked(state).await {
+            Ok(Some(current)) => admitted_library_server_id.as_deref() != Some(current.as_str()),
+            Ok(None) => false,
+            Err(e) => {
+                warn!("map identity read failed; rejecting endpoint event: {e}");
+                true
+            }
         }
     } else {
         false

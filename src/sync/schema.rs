@@ -4155,6 +4155,25 @@ impl MapDb {
         Ok((count, identity))
     }
 
+    pub fn library_identity_strict(path: &Path) -> Result<Option<LibraryIdentity>> {
+        let Some(server_id) = Self::get_meta_strict(path, "server_id")? else {
+            return Ok(None);
+        };
+        if server_id.is_empty() {
+            return Ok(None);
+        }
+        let user_id = Self::get_meta_strict(path, "user_id")?.unwrap_or_default();
+        if user_id.is_empty() {
+            return Ok(None);
+        }
+        let server_url = Self::get_meta_strict(path, "server_url")?.unwrap_or_default();
+        Ok(Some(LibraryIdentity {
+            server_id,
+            user_id,
+            server_url,
+        }))
+    }
+
     pub fn set_library_identity(path: &Path, identity: &LibraryIdentity) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

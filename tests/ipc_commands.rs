@@ -1141,6 +1141,44 @@ async fn unverified_endpoint_session_is_rejected_after_replacement_publication()
 }
 
 #[tokio::test]
+async fn unverified_endpoint_session_is_rejected_when_map_identity_read_fails() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let endpoint_key = client.account_key();
+    client.adopt_startup_server_identity("srv-b", true);
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let map_path = temp.path().join("corrupt_map.db");
+    std::fs::write(&map_path, b"not a sqlite database").unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    state.record_admitted_play_session("ps-unverified", &endpoint_key, None);
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-unverified\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "endpoint_unbound");
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing")),
+        "identity read failure must reject endpoint playback events: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn endpoint_session_bound_during_stop_is_reported() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
