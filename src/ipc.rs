@@ -158,6 +158,7 @@ pub async fn dispatch(
             Some(source) => Some(source),
         };
         let account_key = parts.next().unwrap_or("");
+        let admitted_key = client.account_key();
         if !playback_account_allowed(client, account_key) {
             info!(
                 item_id = id,
@@ -170,7 +171,9 @@ pub async fn dispatch(
             ));
         }
         let play = playback::resolve_play(client, Some(state), id, source).await?;
-        if !playback_account_allowed(client, account_key) {
+        if !client.account_key_matches(&admitted_key)
+            || !playback_account_allowed(client, account_key)
+        {
             info!(
                 item_id = id,
                 %account_key,
@@ -179,6 +182,12 @@ pub async fn dispatch(
             );
             return Err(JellyError::Other(
                 "playback cancelled: account changed".into(),
+            ));
+        }
+        if state.library_transition_pending() {
+            info!(item_id = id, "discarding playback resolved during library transition");
+            return Err(JellyError::Other(
+                "playback cancelled: library transition in progress".into(),
             ));
         }
         return Ok(serde_json::to_value(play)?);
@@ -368,67 +377,83 @@ async fn handle_event_inner(
                 hook();
             }
         });
-        // Allow a terminal event for a session we previously accepted to clear
-        // the local idle gate, without reporting or touching account-bound data.
-        if terminal && state.active_playback_matches(&item_id, &play_session_id) {
-            state.set_playing(false);
-            state.end_playback(&item_id, &play_session_id);
-        }
-        if transition_pending
-            && terminal
+        // A playback admitted before the fence may start while the fence is
+        // pending; track and report it rather than discarding the session.
+        let started_during_fence = event == "started"
             && !stale_account
             && !account_key.is_empty()
-            && state.defer_terminal_if_fenced(&account_key, raw)
-        {
-            // A temporary identity fence may clear with the same account;
-            // keep the terminal event for replay after verification.
-            info!(event, item_id, "ignoring account-bound playback event during library transition");
-            return Ok(json!({"ok": true, "ignored": "transition_pending"}));
-        }
-        if state.library_transition_pending() {
-            info!(event, item_id, "ignoring account-bound playback event during library transition");
-            return Ok(json!({"ok": true, "ignored": "transition_pending"}));
-        }
-        if stale_account {
-            info!(
-                event,
-                item_id,
-                %account_key,
-                expected = %client.account_key(),
-                "ignoring stale playback event from superseded account"
-            );
-            return Ok(json!({"ok": true, "ignored": "stale_account"}));
-        }
-        if account_key.is_empty() && state.reject_untagged_playback() {
-            info!(
-                event,
-                item_id,
-                "ignoring untagged playback event after an account/library transition"
-            );
-            return Ok(json!({"ok": true, "ignored": "untagged_account"}));
-        }
-        // The fence cleared concurrently; re-check the account identity before
-        // accepting the event under the possibly changed server key.
-        if !account_key.is_empty() && !client.account_key_matches(&account_key) {
-            info!(
-                event,
-                item_id,
-                %account_key,
-                expected = %client.account_key(),
-                "ignoring stale playback event from superseded account"
-            );
-            return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            && client.account_key_matches(&account_key);
+        if !started_during_fence {
+            // Allow a terminal event for a session we previously accepted to
+            // clear the local idle gate, without reporting account-bound data.
+            if terminal {
+                state.end_fenced_playback(&item_id, &play_session_id);
+            }
+            if transition_pending
+                && terminal
+                && !stale_account
+                && !account_key.is_empty()
+                && state.defer_terminal_if_fenced(&account_key, raw)
+            {
+                // A temporary identity fence may clear with the same account;
+                // keep the terminal event for replay after verification.
+                info!(event, item_id, "ignoring account-bound playback event during library transition");
+                return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+            }
+            if state.library_transition_pending() {
+                info!(event, item_id, "ignoring account-bound playback event during library transition");
+                return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+            }
+            if stale_account {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback event from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
+            if account_key.is_empty() && state.reject_untagged_playback() {
+                info!(
+                    event,
+                    item_id,
+                    "ignoring untagged playback event after an account/library transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "untagged_account"}));
+            }
+            // The fence cleared concurrently; re-check the account identity
+            // before accepting the event under the possibly changed server key.
+            if !account_key.is_empty() && !client.account_key_matches(&account_key) {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback event from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
         }
     }
 
     match event {
         "started" => {
-            state.set_playing(true);
-            if !item_id.is_empty() {
-                // Playback restarted: server reports become authoritative again
-                // and a stop from the previous session is no longer current.
-                state.begin_playback(&item_id, &play_session_id);
-                if let Err(e) = client
+            if !account_key.is_empty() && !client.account_key_matches(&account_key) {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback start from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
+            // Playback restarted: server reports become authoritative again
+            // and a stop from the previous session is no longer current.
+            state.begin_playback_session(&item_id, &play_session_id);
+            if !item_id.is_empty()
+                && let Err(e) = client
                     .reporting_started(
                         &item_id,
                         &media_source_id,
@@ -437,9 +462,8 @@ async fn handle_event_inner(
                         &play_method,
                     )
                     .await
-                {
-                    warn!("reporting_started failed for {item_id}: {e}");
-                }
+            {
+                warn!("reporting_started failed for {item_id}: {e}");
             }
         }
         "paused" | "progress" => {
@@ -462,12 +486,9 @@ async fn handle_event_inner(
         }
         "stopped" | "ended" => {
             if !replay {
-                state.set_playing(false);
+                state.end_playback_session(&item_id, &play_session_id);
             }
             if !item_id.is_empty() {
-                if !replay {
-                    state.end_playback(&item_id, &play_session_id);
-                }
                 // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
                 // A stop from a session that a newer `started` superseded must not
                 // take over the widget cache.
@@ -478,6 +499,7 @@ async fn handle_event_inner(
                 // 2. Background authoritative reporting and widget refresh
                 let c = client.clone();
                 let s = Arc::clone(state);
+                let admitted_key = client.account_key();
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();
@@ -563,17 +585,25 @@ async fn handle_event_inner(
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
-                        if let Some(paths) = s.library_paths.read().await.clone() {
-                            apply_stop_local_update(
-                                &paths.kodi_db_dir,
-                                &paths.map_db_path,
-                                &iid,
-                                pos,
-                                duration,
-                                stopped_ok,
-                                fetched_item,
-                            )
-                            .await;
+                        if c.account_key_matches(&admitted_key) {
+                            if let Some(paths) = s.library_paths.read().await.clone() {
+                                apply_stop_local_update(StopLocalUpdate {
+                                    kodi_db_dir: &paths.kodi_db_dir,
+                                    map_db_path: &paths.map_db_path,
+                                    item_id: &iid,
+                                    pos,
+                                    duration,
+                                    stopped_ok,
+                                    fetched_item,
+                                    admitted_account_key: &admitted_key,
+                                })
+                                .await;
+                            }
+                        } else {
+                            warn!(
+                                item = %iid,
+                                "skipping local stop write for superseded account"
+                            );
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
@@ -593,18 +623,44 @@ async fn handle_event_inner(
     Ok(json!({"ok": true}))
 }
 
-pub async fn apply_stop_local_update(
-    kodi_db_dir: &Path,
-    map_db_path: &Path,
-    item_id: &str,
-    pos: f64,
-    duration: f64,
-    stopped_ok: bool,
-    fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
-) {
+fn stop_identity_matches(
+    identity: &crate::sync::schema::LibraryIdentity,
+    admitted_account_key: &str,
+) -> bool {
+    let (identity_part, user_part) = admitted_account_key
+        .rsplit_once('|')
+        .unwrap_or(("", ""));
+    crate::auth::normalize_user_id(&identity.user_id)
+        == crate::auth::normalize_user_id(user_part)
+        && (identity_part == identity.server_id || identity_part.starts_with("endpoint:"))
+}
+
+pub struct StopLocalUpdate<'a> {
+    pub kodi_db_dir: &'a Path,
+    pub map_db_path: &'a Path,
+    pub item_id: &'a str,
+    pub pos: f64,
+    pub duration: f64,
+    pub stopped_ok: bool,
+    pub fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
+    pub admitted_account_key: &'a str,
+}
+
+pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
+    let StopLocalUpdate {
+        kodi_db_dir,
+        map_db_path,
+        item_id,
+        pos,
+        duration,
+        stopped_ok,
+        fetched_item,
+        admitted_account_key,
+    } = update;
     let db_dir = kodi_db_dir.to_path_buf();
     let map_path = map_db_path.to_path_buf();
     let iid_db = item_id.to_string();
+    let admitted_account_key = admitted_account_key.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
             Ok(guard) => guard,
@@ -613,6 +669,26 @@ pub async fn apply_stop_local_update(
                 return;
             }
         };
+        if !admitted_account_key.is_empty() {
+            match crate::sync::schema::MapDb::library_identity(&map_path) {
+                Ok(Some(identity)) => {
+                    if !stop_identity_matches(&identity, &admitted_account_key) {
+                        warn!(
+                            item = %iid_db,
+                            admitted = %admitted_account_key,
+                            stored = %identity.server_id,
+                            "skipping local stop write: library identity changed"
+                        );
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("map identity check failed; skipping local stop write: {e}");
+                    return;
+                }
+            }
+        }
         let videos = match crate::sync::find_or_create_myvideos_path(&db_dir) {
             Ok(p) => p,
             Err(e) => {
@@ -662,8 +738,14 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    #[tokio::test]
-    async fn play_rejects_identity_change_during_resolution() {
+    type GatedPlaybackServer = (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    async fn spawn_gated_playback_server() -> GatedPlaybackServer {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -745,14 +827,23 @@ mod tests {
                 });
             }
         });
+        (format!("http://{addr}"), seen_rx, release_tx, server)
+    }
 
-        let cfg = Config {
-            server_url: format!("http://{addr}"),
+    fn playback_client(base: &str) -> JellyfinClient {
+        JellyfinClient::new(&Config {
+            server_url: base.to_string(),
             user_id: "u1".into(),
             access_token: "tok".into(),
             ..Config::default()
-        };
-        let client = JellyfinClient::new(&cfg).unwrap();
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn play_rejects_identity_change_during_resolution() {
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let client = playback_client(&base);
         let old_key = client.account_key();
         assert!(old_key.starts_with("endpoint:"));
         client.adopt_server_identity("srv-a");
@@ -772,6 +863,65 @@ mod tests {
             .expect_err("stale playback must be rejected after resolution");
         assert!(err.to_string().contains("account changed"), "{err}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_rejects_untagged_identity_change_during_resolution() {
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let client = playback_client(&base);
+        client.adopt_server_identity("srv-a");
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        client.adopt_server_identity("srv-b");
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("untagged playback must be rejected after identity change");
+        assert!(err.to_string().contains("account changed"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_rejects_when_transition_fence_set_during_resolution() {
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let client = playback_client(&base);
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        state.set_library_transition_pending(true);
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("playback must fail when the fence is set during resolution");
+        assert!(err.to_string().contains("library transition"), "{err}");
+        server.abort();
+    }
+
+    #[test]
+    fn stop_identity_matches_requires_same_library_identity() {
+        let identity = crate::sync::schema::LibraryIdentity {
+            server_id: "new-srv".into(),
+            user_id: "u1".into(),
+            server_url: "https://jf.test".into(),
+        };
+        assert!(stop_identity_matches(&identity, "new-srv|u1"));
+        assert!(!stop_identity_matches(&identity, "old-srv|u1"));
+        assert!(!stop_identity_matches(&identity, "new-srv|u2"));
+        assert!(stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1"
+        ));
     }
 
     #[test]

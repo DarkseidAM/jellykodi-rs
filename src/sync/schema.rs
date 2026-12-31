@@ -2271,12 +2271,7 @@ fn ensure_database_quiesced(target: &Path) -> Result<()> {
 
 fn sync_file_and_parent(path: &Path) -> Result<()> {
     std::fs::File::open(path)?.sync_all()?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        dir.sync_all()?;
-    }
-    Ok(())
+    super::sync_parent_dir(path)
 }
 
 fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {

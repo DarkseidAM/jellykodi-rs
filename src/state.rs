@@ -231,6 +231,8 @@ pub struct AppState {
     /// Serializes fence clearing with terminal-event deferral so a concurrent
     /// stop cannot be queued after the queue has already been drained.
     transition_lock: StdMutex<()>,
+    /// Serializes updates to the active playback session and `playing` flag.
+    playback_lock: StdMutex<()>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -329,6 +331,7 @@ impl AppState {
             latest_playback: StdMutex::new(None),
             deferred_terminals: StdMutex::new(Vec::new()),
             transition_lock: StdMutex::new(()),
+            playback_lock: StdMutex::new(()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -831,6 +834,85 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(item_id);
+    }
+
+    /// Atomically record a new playback session and mark playback active.
+    pub fn begin_playback_session(&self, item_id: &str, session_id: &str) {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !item_id.is_empty() {
+            self.clear_cw_optimistic(item_id);
+            let entry = Some((item_id.to_string(), session_id.to_string()));
+            *self
+                .active_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+            *self
+                .latest_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry;
+        }
+        self.playing.store(true, Ordering::SeqCst);
+    }
+
+    /// Atomically clear the matching active session and mark playback idle.
+    /// Returns false when a newer session is active (playback state is kept).
+    pub fn end_playback_session(&self, item_id: &str, session_id: &str) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = if item_id.is_empty() {
+            active.is_none()
+        } else {
+            match active.as_ref() {
+                Some((active_item, active_session)) => {
+                    active_item == item_id
+                        && (active_session.is_empty()
+                            || session_id.is_empty()
+                            || active_session == session_id)
+                }
+                None => true,
+            }
+        };
+        if matches {
+            *active = None;
+            self.playing.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically clear a fenced terminal event's exact active session and mark
+    /// playback idle. A non-matching (newer) session leaves `playing` set.
+    pub fn end_fenced_playback(&self, item_id: &str, session_id: &str) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = matches!(
+            active.as_ref(),
+            Some((active_item, active_session))
+                if active_item == item_id && active_session == session_id
+        );
+        if matches {
+            *active = None;
+            self.playing.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     /// Remember the session a `started` event announced and drop any stop-time
@@ -1525,6 +1607,27 @@ mod tests {
 
         state.begin_playback("id1", "session-2");
         assert!(!state.stop_is_current("id1", "session-1"));
+    }
+
+    #[test]
+    fn playback_state_updates_are_atomic_across_sessions() {
+        let state = AppState::new();
+        state.begin_playback_session("id1", "s1");
+        assert!(state.is_playing());
+        assert!(state.end_playback_session("id1", "s1"));
+        assert!(!state.is_playing());
+
+        state.begin_playback_session("id1", "s1");
+        state.begin_playback_session("id1", "s2");
+        assert!(!state.end_playback_session("id1", "s1"));
+        assert!(
+            state.is_playing(),
+            "a superseded terminal event must not clear playing"
+        );
+        assert!(!state.end_fenced_playback("id1", "s1"));
+        assert!(state.is_playing());
+        assert!(state.end_fenced_playback("id1", "s2"));
+        assert!(!state.is_playing());
     }
 
     #[test]

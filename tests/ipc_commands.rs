@@ -281,6 +281,25 @@ async fn deferred_terminal_event_is_discarded_after_account_change() {
 }
 
 #[tokio::test]
+async fn started_during_transition_fence_is_tracked_and_reported() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let key = client.account_key();
+    state.set_library_transition_pending(true);
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    let reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_none(), "{reply}");
+    assert!(state.is_playing());
+    assert!(
+        mock.paths().iter().any(|p| p.contains("/Sessions/Playing")),
+        "started during fence must be reported: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn play_with_stale_account_key_is_rejected_before_resolving() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);

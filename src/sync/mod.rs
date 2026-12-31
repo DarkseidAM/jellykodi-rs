@@ -3845,8 +3845,17 @@ mod tests {
         apply_userdata_guarded(&state, &videos, &map_path, "m1", &watched_snap, ep_a)
             .await
             .unwrap();
-        crate::ipc::apply_stop_local_update(&db_dir, &map_path, "m1", 950.0, 1000.0, true, None)
-            .await;
+        crate::ipc::apply_stop_local_update(crate::ipc::StopLocalUpdate {
+            kodi_db_dir: &db_dir,
+            map_db_path: &map_path,
+            item_id: "m1",
+            pos: 950.0,
+            duration: 1000.0,
+            stopped_ok: true,
+            fetched_item: None,
+            admitted_account_key: "",
+        })
+        .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count_a: Option<i64> = conn
             .query_row("SELECT playCount FROM files LIMIT 1", [], |r| r.get(0))
@@ -3861,15 +3870,16 @@ mod tests {
         // Write Order B: delta captures epoch, IPC completes playback, then stale unwatched delta arrives.
         let ep_b = state.userdata_epoch();
         state.begin_local_userdata("m1").await;
-        crate::ipc::apply_stop_local_update(
-            &db_dir,
-            &map_path,
-            "m1",
-            950.0,
-            1000.0,
-            true,
-            Some(watched_snap.clone()),
-        )
+        crate::ipc::apply_stop_local_update(crate::ipc::StopLocalUpdate {
+            kodi_db_dir: &db_dir,
+            map_db_path: &map_path,
+            item_id: "m1",
+            pos: 950.0,
+            duration: 1000.0,
+            stopped_ok: true,
+            fetched_item: Some(watched_snap.clone()),
+            admitted_account_key: "",
+        })
         .await;
         {
             let _guard = state.userdata_lock.lock().await;
@@ -4480,9 +4490,16 @@ mod tests {
         drop(conn);
 
         // Simulate IPC stop on highest-ranked unmapped sibling sib-uhd with get_item returning None (500).
-        crate::ipc::apply_stop_local_update(
-            &db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None,
-        )
+        crate::ipc::apply_stop_local_update(crate::ipc::StopLocalUpdate {
+            kodi_db_dir: &db_dir,
+            map_db_path: &map_path,
+            item_id: "sib-uhd",
+            pos: 950.0,
+            duration: 1000.0,
+            stopped_ok: true,
+            fetched_item: None,
+            admitted_account_key: "",
+        })
         .await;
 
         let conn = rusqlite::Connection::open(&videos).unwrap();
@@ -4606,9 +4623,16 @@ mod tests {
         );
 
         // Failed-fetch fallback on unmapped sib-uhd now updates ep-1080 without any item refresh.
-        crate::ipc::apply_stop_local_update(
-            &db_dir, &map_path, "sib-uhd", 950.0, 1000.0, true, None,
-        )
+        crate::ipc::apply_stop_local_update(crate::ipc::StopLocalUpdate {
+            kodi_db_dir: &db_dir,
+            map_db_path: &map_path,
+            item_id: "sib-uhd",
+            pos: 950.0,
+            duration: 1000.0,
+            stopped_ok: true,
+            fetched_item: None,
+            admitted_account_key: "",
+        })
         .await;
         let conn = rusqlite::Connection::open(&videos).unwrap();
         let count: Option<i64> = conn
