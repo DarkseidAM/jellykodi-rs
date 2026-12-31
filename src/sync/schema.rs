@@ -2546,10 +2546,63 @@ fn checkpoint_map_for_publication(target: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedEndpointSessionBindings {
+    server_id: String,
+    sessions: Vec<String>,
+}
+
+fn merge_live_endpoint_session_bindings(target: &Path, staging: &Path) -> Result<Option<String>> {
+    let live_raw = match MapDb::get_meta_strict(target, "endpoint_session_bindings")? {
+        Some(raw) if !raw.is_empty() && raw != "0" => raw,
+        _ => return Ok(None),
+    };
+    let live: PersistedEndpointSessionBindings =
+        match serde_json::from_str::<PersistedEndpointSessionBindings>(&live_raw) {
+            Ok(parsed) if !parsed.server_id.is_empty() && !parsed.sessions.is_empty() => parsed,
+            _ => return Ok(None),
+        };
+    let staging_server_id = match MapDb::library_identity(staging)? {
+        Some(identity) => identity.server_id,
+        None => return Ok(None),
+    };
+    if live.server_id != staging_server_id {
+        return Ok(None);
+    }
+    let mut merged = match MapDb::get_meta_strict(staging, "endpoint_session_bindings")?
+        .filter(|raw| !raw.is_empty() && raw != "0")
+        .and_then(|raw| serde_json::from_str::<PersistedEndpointSessionBindings>(&raw).ok())
+    {
+        Some(existing) if existing.server_id == staging_server_id => existing,
+        _ => PersistedEndpointSessionBindings {
+            server_id: staging_server_id,
+            sessions: Vec::new(),
+        },
+    };
+    let mut changed = false;
+    for session_id in live.sessions {
+        if !session_id.is_empty() && !merged.sessions.iter().any(|s| s == &session_id) {
+            merged.sessions.push(session_id);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    if merged.sessions.len() > 64 {
+        let excess = merged.sessions.len() - 64;
+        merged.sessions.drain(0..excess);
+    }
+    let encoded = serde_json::to_string(&merged)
+        .map_err(|e| JellyError::Other(format!("serialize endpoint session bindings: {e}")))?;
+    Ok(Some(encoded))
+}
+
 pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Result<()> {
     // Flush committed WAL frames into the live map before deleting sidecars so
     // a failed rename cannot discard them.
     checkpoint_map_for_publication(target)?;
+    let mut staging_dirty = false;
     let pending_force_rebuild =
         MapDb::get_meta_strict(target, "force_rebuild")?
             .filter(|value| !value.is_empty() && value != "0");
@@ -2557,6 +2610,13 @@ pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Resul
         // Write the request into the staged map before the atomic rename so a
         // crash or failed write can never drop it between rename steps.
         MapDb::set_meta(staging, "force_rebuild", &token)?;
+        staging_dirty = true;
+    }
+    if let Some(merged_bindings) = merge_live_endpoint_session_bindings(target, staging)? {
+        MapDb::set_meta(staging, "endpoint_session_bindings", &merged_bindings)?;
+        staging_dirty = true;
+    }
+    if staging_dirty {
         let conn = Connection::open(staging)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;

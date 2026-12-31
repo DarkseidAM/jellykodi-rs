@@ -717,55 +717,70 @@ async fn handle_event_inner(
                     s.begin_local_userdata(&iid).await;
                     // Hold the shared map guard across reporting and the local
                     // write so publication waits for admitted stop writes.
-                    let guard_map_path = s.library_paths.read().await.clone().map(|p| p.map_db_path);
-                    let guarded_map_path = guard_map_path.clone();
                     let mut guard_error = false;
-                    let _map_guard = match guard_map_path {
-                        Some(path) => {
-                            match tokio::task::spawn_blocking(move || {
-                                crate::sync::schema::acquire_map_read_guard(&path)
-                            })
-                            .await
-                            {
-                                Ok(Ok(guard)) => Some(guard),
-                                Ok(Err(e)) => {
-                                    warn!("map read guard: {e}");
-                                    guard_error = true;
-                                    None
-                                }
-                                Err(e) => {
-                                    warn!("map read guard join: {e}");
-                                    guard_error = true;
-                                    None
+                    let mut _map_guard = None;
+                    let mut guarded_map_path = None;
+                    let mut guarded_identity = None;
+                    for attempt in 0..5u32 {
+                        if attempt > 0 {
+                            let delay_ms = 50u64 << (attempt - 1);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        let guard_map_path =
+                            s.library_paths.read().await.clone().map(|p| p.map_db_path);
+                        guarded_map_path = guard_map_path.clone();
+                        guard_error = false;
+                        _map_guard = match guard_map_path {
+                            Some(path) => {
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::sync::schema::acquire_map_read_guard(&path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(guard)) => Some(guard),
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "map read guard: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "map read guard join: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
                                 }
                             }
-                        }
-                        None => None,
-                    };
-                    let guarded_identity = if guard_error {
-                        None
-                    } else {
-                        match guarded_map_path.clone() {
-                            Some(path) => match tokio::task::spawn_blocking(move || {
-                                crate::sync::schema::MapDb::library_identity(&path)
-                            })
-                            .await
-                            {
-                                Ok(Ok(identity)) => identity,
-                                Ok(Err(e)) => {
-                                    warn!("map identity read failed: {e}");
-                                    guard_error = true;
-                                    None
-                                }
-                                Err(e) => {
-                                    warn!("map identity read join: {e}");
-                                    guard_error = true;
-                                    None
-                                }
-                            },
                             None => None,
+                        };
+                        guarded_identity = if guard_error {
+                            None
+                        } else {
+                            match guarded_map_path.clone() {
+                                Some(path) => match tokio::task::spawn_blocking(move || {
+                                    crate::sync::schema::MapDb::library_identity(&path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(identity)) => identity,
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "map identity read failed: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "map identity read join: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                },
+                                None => None,
+                            }
+                        };
+                        if !guard_error {
+                            break;
                         }
-                    };
+                        drop(_map_guard.take());
+                    }
                     let (mut task_server_id, mut task_bound) =
                         match s.admitted_session_provenance(&psid) {
                             Some((_, server_id)) => (server_id, true),
@@ -777,7 +792,8 @@ async fn handle_event_inner(
                                 ),
                             },
                         };
-                    if admitted_key.starts_with("endpoint:")
+                    if !guard_error
+                        && admitted_key.starts_with("endpoint:")
                         && (!task_bound || task_server_id.is_none())
                         && let Some(identity) = guarded_identity.as_ref()
                         && let Some(path) = guarded_map_path.as_ref()
@@ -803,7 +819,7 @@ async fn handle_event_inner(
                             &admitted_key,
                             task_server_id.as_deref(),
                         );
-                    let defer_for_retry = identity_ok
+                    let defer_for_retry = (identity_ok || guard_error)
                         && s.library_transition_pending()
                         && {
                             if s.admitted_session_provenance(&psid).is_none() {
@@ -816,10 +832,16 @@ async fn handle_event_inner(
                             s.defer_terminal_if_fenced(&admitted_key, &raw_event)
                         };
                     if !identity_ok || defer_for_retry {
-                        if identity_ok {
+                        if defer_for_retry {
                             warn!(
                                 item = %iid,
+                                guard_error,
                                 "deferring stop report during library transition"
+                            );
+                        } else if guard_error {
+                            warn!(
+                                item = %iid,
+                                "skipping stop report after retries: map identity read failed"
                             );
                         } else {
                             warn!(

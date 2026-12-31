@@ -2237,7 +2237,24 @@ async fn full_sync_inner(
         }
     };
     let new_map_count = distinct_map_item_count(&map_rows);
-    if should_abort_swap_for_rebuild(previous_count, new_map_count, confirmed_rebuild) {
+    let effective_confirmed_rebuild = confirmed_rebuild
+        && match (
+            cfg.server_id.as_deref().filter(|s| !s.is_empty()),
+            library_identity.as_ref(),
+        ) {
+            (Some(expected_server_id), Some(probed))
+                if probed.server_id != expected_server_id =>
+            {
+                warn!(
+                    expected = %expected_server_id,
+                    probed = %probed.server_id,
+                    "probed server differs from configured server; disabling confirmed rebuild shrink bypass"
+                );
+                false
+            }
+            _ => true,
+        };
+    if should_abort_swap_for_rebuild(previous_count, new_map_count, effective_confirmed_rebuild) {
         drop(conn);
         let _ = std::fs::remove_file(&staging);
         return Err(JellyError::Other(format!(

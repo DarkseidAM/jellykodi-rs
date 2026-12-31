@@ -96,6 +96,10 @@ def _config_lock(path: str):
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+class ConfigDurabilityError(ConfigError):
+    """Raised when config.json was replaced on disk but directory fsync failed."""
+
+
 def _write_config_unlocked(cfg: dict, path: str) -> None:
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
@@ -105,6 +109,7 @@ def _write_config_unlocked(cfg: dict, path: str) -> None:
     except FileNotFoundError:
         pass
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    replaced = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=2)
@@ -112,17 +117,22 @@ def _write_config_unlocked(cfg: dict, path: str) -> None:
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        replaced = True
         dir_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    except Exception as exc:
+        if not replaced:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        raise ConfigDurabilityError(
+            f"Configuration was written to {path}, but directory fsync failed: {exc}"
+        ) from exc
 
 
 def write_config(cfg: dict, path: str | None = None, addon=None) -> None:
@@ -595,12 +605,9 @@ def save_setup_result(
                 )
             )
         )
-        if rebuild_library:
+        if rebuild_library or (old.get("pending_library_rebuild") and not same_pending_target):
             cfg["pending_library_rebuild"] = True
             cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
-        elif not same_pending_target:
-            cfg.pop("pending_library_rebuild", None)
-            cfg.pop("pending_library_rebuild_generation", None)
         cfg["device_id"] = (
             old.get("device_id") or addon.getSetting("device_id") or "jellykodi-coreelec"
         )
@@ -610,9 +617,15 @@ def save_setup_result(
             raise ValueError(
                 "Setup did not produce a complete configuration; the previous configuration was kept."
             )
-        _write_config_unlocked(cfg, path)
+        durability_err = None
+        try:
+            _write_config_unlocked(cfg, path)
+        except ConfigDurabilityError as exc:
+            durability_err = exc
         remove_token_cache(addon, cfg)
         _apply_settings_to_addon(addon, server_url, user_id, saved_user, saved_pass, token)
         if restart:
             request_restart(addon)
+        if durability_err is not None:
+            raise durability_err
         return cfg

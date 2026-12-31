@@ -412,8 +412,46 @@ class SetupWizardTest(unittest.TestCase):
             addon=self.addon,
         )
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
-        self.assertNotIn("pending_library_rebuild", stored)
-        self.assertNotIn("pending_library_rebuild_generation", stored)
+        # Replacing another pending target keeps pending_library_rebuild with a
+        # fresh generation so an in-flight publish from srv-1 cannot leave srv-2
+        # blocked by the shrink guard (and Rust binds the bypass to cfg.server_id).
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertNotEqual(stored["pending_library_rebuild_generation"], "gen-1")
+
+    def test_save_setup_result_finishes_settings_and_restart_on_dir_fsync_failure(self):
+        self.config_store.write_config(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok-old",
+                "device_id": "dev",
+            },
+            self.config_path,
+            self.addon,
+        )
+        real_fsync = os.fsync
+        calls = {"count": 0}
+
+        def fail_second_fsync(fd):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise OSError("directory fsync failed")
+            return real_fsync(fd)
+
+        with patch.object(self.config_store.os, "fsync", side_effect=fail_second_fsync):
+            with patch.object(self.config_store, "request_restart") as mock_restart:
+                with self.assertRaises(self.config_store.ConfigDurabilityError):
+                    self.config_store.save_setup_result(
+                        "https://jf.test",
+                        "srv-1",
+                        {"access_token": "tok-new", "user_id": "u1"},
+                        keep_account=False,
+                        store_password=False,
+                        addon=self.addon,
+                    )
+                mock_restart.assert_called_once_with(self.addon)
+        self.assertEqual(self.settings.get("access_token"), "tok-new")
 
     def test_save_setup_result_keeps_pending_rebuild_when_new_server_id_is_missing(self):
         self.config_store.write_config(
