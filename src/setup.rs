@@ -821,7 +821,7 @@ async fn run_command(command: &str, flags: &BTreeMap<String, String>) -> SetupRe
                     )
                 })?;
             let token = uuid::Uuid::new_v4().simple().to_string();
-            MapDb::set_meta(map_path, "force_rebuild", &token).map_err(|e| {
+            MapDb::set_meta_durable(map_path, "force_rebuild", &token).map_err(|e| {
                 SetupError::new("library_write_failed", format!("Library write failed: {e}"))
             })?;
             print_json(&json!({"ok": true}));

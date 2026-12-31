@@ -461,6 +461,24 @@ async fn repeated_admissions_use_per_session_provenance() {
 }
 
 #[tokio::test]
+async fn delayed_started_after_stopped_does_not_reactivate_playback() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let key = client.account_key();
+    let stopped = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    ipc::dispatch(&stopped, &client, &state).await.unwrap();
+    assert!(!state.is_playing());
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    let reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "already_stopped");
+    assert!(!state.is_playing());
+}
+
+#[tokio::test]
 async fn started_during_fence_is_not_reported_for_different_server_identity() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
@@ -868,7 +886,12 @@ async fn endpoint_session_without_library_id_reports_after_same_server_binding()
         map_db_path: map_path,
     });
     let key = client.account_key();
-    state.record_admitted_play_session("ps-bind", &key, None);
+    state.record_admitted_play_session_with_library(
+        "ps-bind",
+        &key,
+        || None,
+        Some("srv-map"),
+    );
     state.begin_playback("list-movie", "ps-bind");
     state.bind_unbound_playback_provenance("srv-map");
     let line = "EVENT {\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-bind\",\"pos\":5.0,\"duration\":10.0}";
@@ -1077,7 +1100,12 @@ async fn endpoint_session_bound_during_stop_is_reported() {
         map_db_path: map_path.clone(),
     });
     let key = client.account_key();
-    state.record_admitted_play_session("ps-bind", &key, None);
+    state.record_admitted_play_session_with_library(
+        "ps-bind",
+        &key,
+        || None,
+        Some("srv-map"),
+    );
     state.begin_playback("list-movie", "ps-bind");
     let gate = state.stop_gate("list-movie").await;
     let held = gate.lock().await;

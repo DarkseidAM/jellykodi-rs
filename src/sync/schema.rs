@@ -2387,6 +2387,12 @@ pub fn swap_backup_path(target: &Path, identity_switch: bool) -> PathBuf {
 }
 
 fn validate_sqlite_snapshot(path: &Path) -> Result<()> {
+    if std::fs::metadata(path)?.len() == 0 {
+        return Err(JellyError::Other(format!(
+            "recovery snapshot {} is empty",
+            path.display()
+        )));
+    }
     let conn = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -7638,6 +7644,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
             .unwrap();
         assert_eq!(movies, 1, "corrupt snapshot must not overwrite the live database");
+    }
+
+    #[test]
+    fn restore_from_backup_rejects_empty_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let backup = temp.path().join("backup.db");
+        {
+            let conn = Connection::open(&target).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
+                 INSERT INTO movie VALUES (1);",
+            )
+            .unwrap();
+        }
+        std::fs::write(&backup, b"").unwrap();
+        assert!(restore_from_backup(&backup, &target).is_err());
+        let conn = Connection::open(&target).unwrap();
+        let movies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(movies, 1);
     }
 
     #[test]

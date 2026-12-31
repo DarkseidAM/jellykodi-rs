@@ -248,6 +248,15 @@ pub async fn dispatch(
             .await
             .clone()
             .map(|paths| paths.map_db_path);
+        let admission_server_id = match current_library_server_id(state).await {
+            Some(server_id) => Some(server_id),
+            None => client
+                .public_server_info()
+                .await
+                .ok()
+                .map(|info| info.id)
+                .filter(|id| !id.is_empty()),
+        };
         let state_for_record = Arc::clone(state);
         let session_id = play.play_session_id.clone();
         let key_for_record = admitted_key.clone();
@@ -264,6 +273,7 @@ pub async fn dispatch(
                         .flatten()
                         .map(|identity| identity.server_id)
                 },
+                admission_server_id.as_deref(),
             );
             if key_for_record.starts_with("endpoint:")
                 && let (Some(server_id), Some(map_path)) =
@@ -521,6 +531,7 @@ async fn handle_event_inner(
             // clear the local idle gate, without reporting account-bound data.
             if terminal {
                 state.end_fenced_playback(&item_id, &play_session_id);
+                state.mark_playback_session_ended(&play_session_id);
             }
             if transition_pending
                 && terminal
@@ -594,6 +605,15 @@ async fn handle_event_inner(
                 );
                 return Ok(json!({"ok": true, "ignored": "stale_account"}));
             }
+            if state.playback_session_ended(&play_session_id) {
+                info!(
+                    event,
+                    item_id,
+                    play_session_id,
+                    "ignoring delayed start for already stopped session"
+                );
+                return Ok(json!({"ok": true, "ignored": "already_stopped"}));
+            }
             // Playback restarted: server reports become authoritative again
             // and a stop from the previous session is no longer current.
             state.begin_playback_session(
@@ -643,6 +663,7 @@ async fn handle_event_inner(
             }
         }
         "stopped" | "ended" => {
+            state.mark_playback_session_ended(&play_session_id);
             if !replay {
                 state.end_playback_session(&item_id, &play_session_id);
             }
@@ -1411,6 +1432,7 @@ mod tests {
                         let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                         None
                     },
+                    Some("srv-map"),
                 );
             })
         };

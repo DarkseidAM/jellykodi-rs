@@ -1036,7 +1036,12 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                 Err(e) => {
                     warn!("ipc-only recovery full sync failed: {e}");
                     state.set_last_error(e.to_string()).await;
-                    state.set_library_transition_pending(true);
+                    let fence_required = state.library_transition_pending()
+                        || state.publication_recovery_pending()
+                        || state.transition_identity_server_id().is_some();
+                    if fence_required {
+                        state.set_library_transition_pending(true);
+                    }
                     state.request_resync();
                 }
             }
@@ -4037,7 +4042,12 @@ mod tests {
         .unwrap();
         let endpoint_key = client.account_key();
         let state = Arc::new(AppState::new());
-        state.record_admitted_play_session("ps-1", &endpoint_key, None);
+        state.record_admitted_play_session_with_library(
+            "ps-1",
+            &endpoint_key,
+            || None,
+            Some("srv-new"),
+        );
         state.begin_playback_session("item-1", "ps-1", None);
         MapDb::set_library_identity(
             &map_path,
@@ -4389,6 +4399,49 @@ mod tests {
                 .server_id,
             "srv-old"
         );
+    }
+
+    #[test]
+    fn sync_bind_ignores_session_admitted_by_different_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            user_id: "u1".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&Config {
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        let endpoint_key = client.account_key();
+        let state = Arc::new(AppState::new());
+        state.record_admitted_play_session_with_library(
+            "ps-a",
+            &endpoint_key,
+            || None,
+            Some("srv-a"),
+        );
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "srv-b".into(),
+                user_id: "u1".into(),
+                server_url: "https://jf.test".into(),
+            },
+        )
+        .unwrap();
+        assert!(sync_client_identity_from_map_blocking(&client, &cfg, &state));
+        assert_eq!(
+            state.admitted_session_provenance("ps-a"),
+            Some((endpoint_key.clone(), None)),
+            "a session admitted by another server must stay unbound"
+        );
+        assert!(!verify_endpoint_session_binding(
+            &map_path, "srv-b", "ps-a"
+        ));
     }
 
     #[test]

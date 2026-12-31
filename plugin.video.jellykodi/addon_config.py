@@ -491,6 +491,8 @@ def build_addon_config(addon=None, confirm_rebuild=None) -> dict:
                 raise RebuildConfirmationCancelled()
             cfg["pending_library_rebuild"] = True
             cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
+    if (changed_url or changed_user) and cfg.get("pending_library_rebuild"):
+        cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
     return cfg
 
 

@@ -207,6 +207,7 @@ struct AdmittedPlaySession {
     session_id: String,
     account_key: String,
     library_server_id: Option<String>,
+    admission_server_id: Option<String>,
 }
 
 pub struct AppState {
@@ -243,6 +244,9 @@ pub struct AppState {
     active_playback_server_id: StdMutex<Option<String>>,
     /// Play sessions issued by PLAY mapped to their admission provenance.
     admitted_sessions: StdMutex<Vec<AdmittedPlaySession>>,
+    /// Recently completed play session IDs, so a delayed `started` arriving
+    /// after its `stopped` cannot reactivate playback.
+    ended_playback_sessions: StdMutex<Vec<String>>,
     /// Serializes session provenance recording with same-server identity binding
     /// so a session cannot be recorded after binding has already passed it.
     provenance_lock: StdMutex<()>,
@@ -353,6 +357,7 @@ impl AppState {
             playback_lock: StdMutex::new(()),
             active_playback_server_id: StdMutex::new(None),
             admitted_sessions: StdMutex::new(Vec::new()),
+            ended_playback_sessions: StdMutex::new(Vec::new()),
             provenance_lock: StdMutex::new(()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
@@ -885,6 +890,33 @@ impl AppState {
             .remove(item_id);
     }
 
+    pub fn mark_playback_session_ended(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let mut ended = self
+            .ended_playback_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !ended.iter().any(|id| id == session_id) {
+            if ended.len() >= 32 {
+                ended.remove(0);
+            }
+            ended.push(session_id.to_string());
+        }
+    }
+
+    pub fn playback_session_ended(&self, session_id: &str) -> bool {
+        if session_id.is_empty() {
+            return false;
+        }
+        self.ended_playback_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == session_id)
+    }
+
     pub fn record_admitted_play_session(
         &self,
         session_id: &str,
@@ -895,7 +927,12 @@ impl AppState {
             .provenance_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.push_admitted_play_session(session_id, account_key, library_server_id);
+        self.push_admitted_play_session(
+            session_id,
+            account_key,
+            library_server_id,
+            library_server_id,
+        );
     }
 
     /// Resolve the library server ID and record the session under the same
@@ -906,6 +943,7 @@ impl AppState {
         session_id: &str,
         account_key: &str,
         resolve_library_server_id: impl FnOnce() -> Option<String>,
+        admission_server_id: Option<&str>,
     ) -> Option<String> {
         let _provenance = self
             .provenance_lock
@@ -916,6 +954,7 @@ impl AppState {
             session_id,
             account_key,
             library_server_id.as_deref(),
+            admission_server_id,
         );
         library_server_id
     }
@@ -925,6 +964,7 @@ impl AppState {
         session_id: &str,
         account_key: &str,
         library_server_id: Option<&str>,
+        admission_server_id: Option<&str>,
     ) {
         if account_key.is_empty() || session_id.is_empty() {
             return;
@@ -940,6 +980,7 @@ impl AppState {
             session_id: session_id.to_string(),
             account_key: account_key.to_string(),
             library_server_id: library_server_id.map(str::to_string),
+            admission_server_id: admission_server_id.map(str::to_string),
         });
     }
 
@@ -978,6 +1019,7 @@ impl AppState {
             for session in sessions.iter_mut() {
                 if session.library_server_id.is_none()
                     && session.account_key.starts_with("endpoint:")
+                    && session.admission_server_id.as_deref() == Some(server_id)
                 {
                     session.library_server_id = Some(server_id.to_string());
                     bound.push(session.session_id.clone());

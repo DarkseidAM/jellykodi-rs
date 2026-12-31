@@ -771,6 +771,38 @@ class SetupWizardTest(unittest.TestCase):
         with self.assertRaises(self.config_store.RebuildConfirmationRequired):
             self.config_store.build_addon_config(self.addon)
 
+    def test_apply_settings_changed_target_rotates_pending_rebuild_generation(self):
+        import sqlite3
+
+        self._write_config_with_age(
+            {
+                "server_url": "https://a.test",
+                "server_id": "srv-a",
+                "user_id": "u-a",
+                "access_token": "tok",
+                "pending_library_rebuild": True,
+                "pending_library_rebuild_generation": "gen-a",
+                "device_id": "dev",
+            }
+        )
+        map_path = os.path.join(self.profile, "jellykodi_map.db")
+        conn = sqlite3.connect(map_path)
+        conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        conn.execute("CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO map (jellyfin_id) VALUES ('m1')")
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+            [("server_id", "srv-b"), ("user_id", "u-b")],
+        )
+        conn.commit()
+        conn.close()
+        self.settings["server_url"] = "https://b.test"
+        self.settings["user_id"] = "u-b"
+        with patch.object(self.config_store, "_probe_server_id", return_value="srv-b"):
+            cfg = self.config_store.build_addon_config(self.addon)
+        self.assertTrue(cfg.get("pending_library_rebuild"))
+        self.assertNotEqual(cfg.get("pending_library_rebuild_generation"), "gen-a")
+
     def test_apply_settings_map_connect_failure_requires_confirmation(self):
         import sqlite3
 
