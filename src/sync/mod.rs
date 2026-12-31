@@ -788,6 +788,7 @@ fn undo_video_swap(journal: &PublicationJournal) -> Result<bool> {
             Ok(()) => Ok(false),
             Err(JellyError::Deferred(_)) => {
                 schema::clear_video_database_rows(&journal.target_video)?;
+                MapDb::set_meta(&journal.target_map, "needs_full_sync", "1")?;
                 warn!(
                     target = %journal.target_video.display(),
                     "first-time database cannot be unlinked while Kodi runs; cleared media rows in place"
@@ -811,7 +812,10 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Confirm a prior journal removal is durable before resuming deltas.
             sync_parent_dir(&journal_path)?;
-            return Ok(false);
+            let needs_full_sync = MapDb::get_meta_strict(&cfg.map_db_path, "needs_full_sync")?
+                .as_deref()
+                == Some("1");
+            return Ok(needs_full_sync);
         }
         Err(e) => return Err(e.into()),
     };
@@ -920,9 +924,15 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         if state.is_playing() {
             continue;
         }
+        let needs_full_sync = MapDb::get_meta_strict(&cfg.map_db_path, "needs_full_sync")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
         if publication_journal_path(&cfg.map_db_path)
             .try_exists()
             .unwrap_or(true)
+            || needs_full_sync
         {
             let cfg_recover = cfg.clone();
             match tokio::task::spawn_blocking(move || {
@@ -2167,6 +2177,7 @@ async fn full_sync_inner(
     }
     // Only advertise a library generation change once both the Kodi DB and its
     // matching map were published successfully.
+    let _ = MapDb::set_meta(&cfg.map_db_path, "needs_full_sync", "0");
     state.bump_library_gen();
     *state.library_items.write().await = total_seen;
     *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
@@ -3960,6 +3971,157 @@ mod tests {
             Some(Some("srv-new".into()))
         );
         assert!(verify_endpoint_session_binding(&map_path, "srv-new", "ps-1"));
+    }
+
+    #[tokio::test]
+    async fn ipc_recovery_full_sync_keeps_fence_without_server_identity() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.contains("/System/Info/Public") {
+                    r#"{"Id":""}"#.to_string()
+                } else {
+                    r#"{"Items":[]}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let identity = LibraryIdentity {
+            server_id: "srv-old".into(),
+            user_id: "u1".into(),
+            server_url: "http://old.test".into(),
+        };
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            0,
+            &[],
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("kodi"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        state.set_library_transition_pending(true);
+        state.request_resync();
+        let maintenance = tokio::spawn(run_ipc_maintenance(
+            client.clone(),
+            cfg.clone(),
+            Arc::clone(&state),
+        ));
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline
+            && state.last_full_sync.read().await.is_none()
+        {
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            state.last_full_sync.read().await.is_some(),
+            "recovery full sync must complete"
+        );
+        assert!(
+            state.library_transition_pending(),
+            "fence must stay without a verified server identity"
+        );
+        assert_eq!(
+            MapDb::library_identity(&map_path)
+                .unwrap()
+                .unwrap()
+                .server_id,
+            "srv-old"
+        );
+        state.request_shutdown();
+        maintenance.abort();
+    }
+
+    #[test]
+    fn recovery_preserves_full_sync_requirement_when_journal_sync_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let map_path = temp.path().join("map.db");
+        let journal_path = publication_journal_path(&map_path);
+        {
+            let conn = rusqlite::Connection::open(&target).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE version (idVersion INTEGER PRIMARY KEY, iMajorVersion INTEGER);
+                 INSERT INTO version VALUES (150, 12);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
+                 INSERT INTO movie VALUES (1);
+                 CREATE TABLE files (idFile INTEGER PRIMARY KEY);
+                 INSERT INTO files VALUES (1);",
+            )
+            .unwrap();
+        }
+        let open_conn = rusqlite::Connection::open(&target).unwrap();
+        let journal = PublicationJournal {
+            publication_id: "first".into(),
+            phase: PublicationPhase::Prepared,
+            target_video: target.clone(),
+            staging_video: temp.path().join("staging.db"),
+            target_map: map_path.clone(),
+            staging_map: temp.path().join("map-staging.db"),
+            backup: temp.path().join("backup.db"),
+            target_existed: false,
+            backup_created: false,
+        };
+        write_publication_journal(&journal_path, &journal).unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        {
+            let _guard = FailParentDirSync::arm(temp.path());
+            assert!(recover_unfinished_publication(&cfg).is_err());
+        }
+        assert!(!journal_path.exists());
+        drop(open_conn);
+        assert_eq!(
+            MapDb::get_meta(&map_path, "needs_full_sync")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(
+            recover_unfinished_publication(&cfg).unwrap(),
+            "the full sync requirement must survive the failed journal sync"
+        );
+        let conn = rusqlite::Connection::open(&target).unwrap();
+        let movies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
+            .unwrap();
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(movies, 0);
+        assert_eq!(versions, 1);
     }
 
     #[tokio::test]
