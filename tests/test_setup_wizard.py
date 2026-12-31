@@ -908,6 +908,45 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["server_url"], "https://jf.test")
         self.assertEqual(stored["device_id"], "dev-2")
 
+    def test_same_origin_rejects_backslash_and_userinfo(self):
+        self.assertFalse(
+            self.wizard._same_origin(
+                "https://trusted.test", "https://attacker.test\\@trusted.test"
+            )
+        )
+        self.assertFalse(
+            self.wizard._same_origin(
+                "https://trusted.test", "https://trusted.test\\@attacker.test"
+            )
+        )
+        self.assertFalse(
+            self.wizard._same_origin(
+                "https://trusted.test", "https://user:pass@trusted.test"
+            )
+        )
+        self.assertTrue(
+            self.wizard._same_origin(
+                "https://trusted.test/jellyfin", "https://trusted.test:443/other"
+            )
+        )
+
+    def test_keep_account_rejects_daemon_host_mismatch(self):
+        existing = {
+            "server_url": "https://trusted.test",
+            "server_id": "srv-1",
+            "user_id": "u1",
+            "access_token": "tok",
+        }
+        self.assertFalse(
+            self.wizard._keep_account_available(
+                existing,
+                {"id": "srv-1"},
+                {},
+                "https://attacker.test\\@trusted.test",
+                True,
+            )
+        )
+
     def test_library_status_unreadable_map_propagates_error(self):
         err = self.wizard.WizardError("library_read_failed", "Library read failed")
         with patch.object(self.wizard, "_helper", side_effect=err):

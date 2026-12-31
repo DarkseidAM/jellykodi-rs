@@ -152,7 +152,13 @@ impl Config {
             .map_err(|e| JellyError::Config(format!("parse {}: {e}", path.display())))?;
         cfg.config_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         cfg.config_path = Some(path.to_path_buf());
-        cfg.server_url = cfg.server_url.trim_end_matches('/').to_string();
+        let trimmed_url = cfg.server_url.trim();
+        if trimmed_url.chars().any(char::is_whitespace) {
+            return Err(JellyError::Config(
+                "server_url must not contain whitespace".into(),
+            ));
+        }
+        cfg.server_url = trimmed_url.trim_end_matches('/').to_string();
         let parsed_url = url::Url::parse(&cfg.server_url)
             .map_err(|e| JellyError::Config(format!("invalid server_url: {e}")))?;
         if !matches!(parsed_url.scheme(), "http" | "https")
@@ -561,6 +567,26 @@ mod tests {
             let err = Config::load(&path).unwrap_err().to_string();
             assert!(err.contains("reauth_"), "{err}");
         }
+    }
+
+    #[test]
+    fn load_trims_ends_and_rejects_internal_whitespace_in_server_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let make = |url: &str| Config {
+            user_id: "user".into(),
+            access_token: "token".into(),
+            server_url: url.into(),
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&make("  https://example.test/  ")).unwrap())
+            .unwrap();
+        assert_eq!(Config::load(&path).unwrap().server_url, "https://example.test");
+
+        std::fs::write(&path, serde_json::to_string_pretty(&make("https://example.test/a b")).unwrap())
+            .unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(err.contains("whitespace"), "{err}");
     }
 
     #[test]

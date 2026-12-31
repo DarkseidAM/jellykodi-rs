@@ -178,12 +178,13 @@ async fn fenced_terminal_event_clears_accepted_playback_state() {
 async fn deferred_terminal_event_replays_after_verification() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
+    let key = client.account_key();
+    state.record_admitted_play_session("ps-1", &key, None);
     state.begin_playback("list-movie", "ps-1");
     state.set_playing(true);
     state.set_library_transition_pending(true);
     let line = format!(
-        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{}\"}}",
-        client.account_key()
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
     );
     let reply = ipc::dispatch(&line, &client, &state).await.unwrap();
     assert_eq!(reply["ignored"], "transition_pending");
@@ -215,6 +216,7 @@ async fn deferred_terminal_replay_preserves_newer_playing_state() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
     let key = client.account_key();
+    state.record_admitted_play_session("ps-1", &key, None);
     state.begin_playback("list-movie", "ps-1");
     state.set_playing(true);
     state.set_library_transition_pending(true);
@@ -596,17 +598,15 @@ async fn stop_without_provenance_skips_endpoint_write_after_publication() {
     .unwrap();
     drop(paths_guard);
     dispatch_task.await.unwrap().unwrap();
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < deadline
-        && !mock
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !mock
             .paths()
             .iter()
-            .any(|p| p.contains("/Sessions/Playing/Stopped"))
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "unbound endpoint stop must not report: {:?}",
+        mock.paths()
+    );
     let conn = rusqlite::Connection::open(&video_db).unwrap();
     let bookmarks: i64 = conn
         .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
@@ -652,6 +652,72 @@ async fn stop_without_provenance_skips_endpoint_write_after_server_adoption() {
         "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_endpoint_key}\"}}"
     );
     ipc::dispatch(&line, &client, &state).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "endpoint stop after server adoption must not report: {:?}",
+        mock.paths()
+    );
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        bookmarks, 0,
+        "endpoint stop after server adoption must not write into the replacement library"
+    );
+}
+
+#[tokio::test]
+async fn stop_report_deferred_during_fence_is_replayed() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "srv-map".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    state.record_admitted_play_session("ps-retry", &client.account_key(), Some("srv-map"));
+
+    let gate = state.stop_gate("list-movie").await;
+    let held = gate.lock().await;
+    let line = "EVENT {\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-retry\",\"pos\":5.0,\"duration\":10.0}";
+    let dispatch_task = tokio::spawn({
+        let client = client.clone();
+        let state = std::sync::Arc::clone(&state);
+        async move { ipc::dispatch(line, &client, &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    state.set_library_transition_pending(true);
+    drop(held);
+    dispatch_task.await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "stop report must wait during the fence"
+    );
+    let deferred = state.clear_transition_and_take_deferred();
+    assert!(
+        !deferred.is_empty(),
+        "same-account terminal event must stay retryable"
+    );
+    ipc::replay_deferred_terminals(deferred, &client, &state).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < deadline
         && !mock
@@ -661,15 +727,18 @@ async fn stop_without_provenance_skips_endpoint_write_after_server_adoption() {
     {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "deferred stop report must be replayed: {:?}",
+        mock.paths()
+    );
     let conn = rusqlite::Connection::open(&video_db).unwrap();
     let bookmarks: i64 = conn
         .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(
-        bookmarks, 0,
-        "endpoint stop after server adoption must not write into the replacement library"
-    );
+    assert_eq!(bookmarks, 1);
 }
 
 #[tokio::test]

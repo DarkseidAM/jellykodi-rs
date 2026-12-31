@@ -49,13 +49,20 @@ def _normalize_user_id(value: str) -> str:
 
 
 def _url_origin(url: str) -> tuple[str, str, int] | None:
+    raw = url or ""
+    if "\\" in raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+        return None
     try:
-        parsed = urlparse(url or "")
+        parsed = urlparse(raw)
         hostname = parsed.hostname
         port = parsed.port
     except ValueError:
         return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
     if parsed.scheme not in ("http", "https") or not hostname:
+        return None
+    if "\\" in hostname or any(ch.isspace() for ch in hostname):
         return None
     if port is None:
         port = 443 if parsed.scheme == "https" else 80

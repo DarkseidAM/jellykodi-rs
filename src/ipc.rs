@@ -554,6 +554,7 @@ async fn handle_event_inner(
                 let endpoint_unbound = !admitted_identity_bound
                     && !account_key.is_empty()
                     && admitted_key.starts_with("endpoint:");
+                let raw_event = raw.to_string();
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -564,6 +565,7 @@ async fn handle_event_inner(
                     // Hold the shared map guard across reporting and the local
                     // write so publication waits for admitted stop writes.
                     let guard_map_path = s.library_paths.read().await.clone().map(|p| p.map_db_path);
+                    let guarded_map_path = guard_map_path.clone();
                     let _map_guard = match guard_map_path {
                         Some(path) => tokio::task::spawn_blocking(move || {
                             crate::sync::schema::acquire_map_read_guard(&path)
@@ -573,6 +575,43 @@ async fn handle_event_inner(
                         .and_then(|result| result.ok()),
                         None => None,
                     };
+                    let guarded_identity = match guarded_map_path {
+                        Some(path) => tokio::task::spawn_blocking(move || {
+                            crate::sync::schema::MapDb::library_identity(&path)
+                        })
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .flatten(),
+                        None => None,
+                    };
+                    let identity_ok = !endpoint_unbound
+                        && stop_identity_matches_opt(
+                            guarded_identity.as_ref(),
+                            &admitted_key,
+                            admitted_library_server_id.as_deref(),
+                        );
+                    let defer_for_retry = identity_ok
+                        && s.library_transition_pending()
+                        && s.defer_terminal_if_fenced(&admitted_key, &raw_event);
+                    if !identity_ok || defer_for_retry {
+                        if identity_ok {
+                            warn!(
+                                item = %iid,
+                                "deferring stop report during library transition"
+                            );
+                        } else {
+                            warn!(
+                                item = %iid,
+                                "skipping stop report: library identity changed"
+                            );
+                        }
+                        let _guard = s.userdata_lock.lock().await;
+                        s.end_local_userdata_locked(&iid).await;
+                        drop(_stop);
+                        s.release_stop_gate(&iid, &gate).await;
+                        return;
+                    }
                     let stopped_ok = match c
                         .reporting_stopped(
                             &iid,
@@ -685,6 +724,27 @@ async fn handle_event_inner(
         _ => {}
     }
     Ok(json!({"ok": true}))
+}
+
+fn stop_identity_matches_opt(
+    identity: Option<&crate::sync::schema::LibraryIdentity>,
+    admitted_account_key: &str,
+    admitted_library_server_id: Option<&str>,
+) -> bool {
+    if admitted_account_key.is_empty() {
+        return true;
+    }
+    match identity {
+        Some(identity) => {
+            stop_identity_matches(identity, admitted_account_key, admitted_library_server_id)
+        }
+        None => {
+            !(admitted_account_key
+                .rsplit_once('|')
+                .is_some_and(|(id, _)| id.starts_with("endpoint:"))
+                && admitted_library_server_id.is_some())
+        }
+    }
 }
 
 fn stop_identity_matches(
