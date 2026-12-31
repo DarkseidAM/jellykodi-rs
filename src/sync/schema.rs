@@ -2316,7 +2316,6 @@ pub fn clear_video_database_rows(target: &Path) -> Result<()> {
         "bookmark",
         "streamdetails",
         "videoversion",
-        "version",
         "art",
         "rating",
         "uniqueid",
@@ -6677,6 +6676,37 @@ mod tests {
     }
 
     #[test]
+    fn clear_video_database_rows_keeps_version_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("MyVideos150.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE version (idVersion INTEGER PRIMARY KEY, iMajorVersion INTEGER);
+             INSERT INTO version VALUES (150, 12);
+             CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
+             INSERT INTO movie VALUES (1);
+             CREATE TABLE files (idFile INTEGER PRIMARY KEY);
+             INSERT INTO files VALUES (1);",
+        )
+        .unwrap();
+        drop(conn);
+        clear_video_database_rows(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let movies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
+            .unwrap();
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .unwrap();
+        let versions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(movies, 0);
+        assert_eq!(files, 0);
+        assert_eq!(versions, 1, "the schema version row must be preserved");
+    }
+
+    #[test]
     fn delete_mapped_tvshow_cascades_episodes_and_files() {
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("MyVideos150.db");
@@ -7415,11 +7445,13 @@ mod tests {
 
         let err = {
             let _guard = FailVideoDirSync::arm(&video_dir);
+            let state = std::sync::Arc::new(crate::state::AppState::new());
             super::super::await_failed_rollback(
                 &journal_path,
                 &mut journal,
                 "journal update failed",
                 crate::error::JellyError::Other("orig".into()),
+                &state,
             )
             .unwrap_err()
         };
@@ -7485,11 +7517,13 @@ mod tests {
 
         let err = {
             let _guard = FailVideoDirSync::arm(&video_dir);
+            let state = std::sync::Arc::new(crate::state::AppState::new());
             super::super::await_failed_rollback(
                 &journal_path,
                 &mut journal,
                 "journal update failed",
                 crate::error::JellyError::Other("orig".into()),
+                &state,
             )
             .unwrap_err()
         };

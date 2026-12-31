@@ -906,6 +906,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                     if resync_needed {
                         recovery_resync_waiting = true;
                         state.set_library_transition_pending(true);
+                        state.request_resync();
                     }
                 }
                 Ok(Err(e)) => {
@@ -917,6 +918,32 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                     continue;
                 }
             }
+        }
+        if state.has_pending_resync() && !state.is_playing() {
+            state.take_pending_resync();
+            match full_sync(&client, &cfg, &state).await {
+                Ok(()) => {
+                    recovery_resync_waiting = false;
+                    if sync_client_identity_from_map(&client, &cfg, &state).await {
+                        clear_transition_fence(&client, &state).await;
+                        if untagged_playback_blocked(&cfg) {
+                            state.set_reject_untagged_playback(true);
+                        }
+                        info!(
+                            "recovery full sync completed in ipc-only mode; transition fence cleared"
+                        );
+                    } else {
+                        state.set_library_transition_pending(true);
+                    }
+                }
+                Err(e) => {
+                    warn!("ipc-only recovery full sync failed: {e}");
+                    state.set_last_error(e.to_string()).await;
+                    state.set_library_transition_pending(true);
+                    state.request_resync();
+                }
+            }
+            continue;
         }
         if recovery_resync_waiting || !state.library_transition_pending() {
             continue;
@@ -1028,6 +1055,7 @@ fn commit_library_pair(
             &mut journal,
             &format!("journal update failed during publication ({journal_err})"),
             journal_err,
+            state,
         );
     }
     if let Err(map_err) = schema::publish_staged_file_locked(map_staging, map_path) {
@@ -1039,13 +1067,21 @@ fn commit_library_pair(
                 "map publish failed ({map_err}); rollback journal write failed ({rb_err})"
             )));
         }
-        if let Err(restore_err) = undo_video_swap(&journal) {
-            warn!(
-                "map publish failed after video swap ({map_err}); rollback deferred/failed ({restore_err}); recovery journal retained"
-            );
-            return Err(JellyError::RecoveryPending(format!(
-                "map publish failed after video swap ({map_err}); rollback deferred: {restore_err}"
-            )));
+        match undo_video_swap(&journal) {
+            Ok(resync_required) => {
+                if resync_required {
+                    state.set_library_transition_pending(true);
+                    state.request_resync();
+                }
+            }
+            Err(restore_err) => {
+                warn!(
+                    "map publish failed after video swap ({map_err}); rollback deferred/failed ({restore_err}); recovery journal retained"
+                );
+                return Err(JellyError::RecoveryPending(format!(
+                    "map publish failed after video swap ({map_err}); rollback deferred: {restore_err}"
+                )));
+            }
         }
         cleanup_publication_staging(&journal);
         if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
@@ -1082,6 +1118,7 @@ fn await_failed_rollback(
     journal: &mut PublicationJournal,
     context: &str,
     original_error: JellyError,
+    state: &Arc<AppState>,
 ) -> Result<bool> {
     if let Err(rb_err) = begin_rollback(journal_path, journal) {
         warn!("{context}; rollback journal write failed ({rb_err}); recovery pending");
@@ -1089,11 +1126,19 @@ fn await_failed_rollback(
             "{context}; rollback journal write failed ({rb_err}); recovery pending: {original_error}"
         )));
     }
-    if let Err(restore_err) = undo_video_swap(journal) {
-        warn!("{context}; video rollback deferred/failed ({restore_err}); recovery pending");
-        return Err(JellyError::RecoveryPending(format!(
-            "{context}; video rollback deferred/failed ({restore_err}); recovery pending: {original_error}"
-        )));
+    match undo_video_swap(journal) {
+        Ok(resync_required) => {
+            if resync_required {
+                state.set_library_transition_pending(true);
+                state.request_resync();
+            }
+        }
+        Err(restore_err) => {
+            warn!("{context}; video rollback deferred/failed ({restore_err}); recovery pending");
+            return Err(JellyError::RecoveryPending(format!(
+                "{context}; video rollback deferred/failed ({restore_err}); recovery pending: {original_error}"
+            )));
+        }
     }
     cleanup_publication_staging(journal);
     if let Err(remove_err) = remove_publication_journal_checked(journal_path) {
@@ -6220,11 +6265,13 @@ mod tests {
             backup_created: true,
         };
 
+        let state = Arc::new(AppState::new());
         let err = await_failed_rollback(
             &journal_path,
             &mut journal,
             "journal update failed",
             JellyError::Other("orig".into()),
+            &state,
         )
         .unwrap_err();
         assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
