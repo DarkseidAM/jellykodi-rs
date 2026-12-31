@@ -204,12 +204,30 @@ pub async fn dispatch(
                 "playback cancelled: library transition in progress".into(),
             ));
         }
-        let admitted_library_server_id = current_library_server_id(state).await;
-        state.record_admitted_play_session(
-            &play.play_session_id,
-            &admitted_key,
-            admitted_library_server_id.as_deref(),
-        );
+        let map_db_path = state
+            .library_paths
+            .read()
+            .await
+            .clone()
+            .map(|paths| paths.map_db_path);
+        let state_for_record = Arc::clone(state);
+        let session_id = play.play_session_id.clone();
+        let key_for_record = admitted_key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            state_for_record.record_admitted_play_session_with_library(
+                &session_id,
+                &key_for_record,
+                || {
+                    let map_path = map_db_path?;
+                    let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
+                    crate::sync::schema::MapDb::library_identity(&map_path)
+                        .ok()
+                        .flatten()
+                        .map(|identity| identity.server_id)
+                },
+            );
+        })
+        .await;
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -1245,6 +1263,45 @@ mod tests {
             paths.lock().unwrap()
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn binding_between_identity_read_and_session_record_is_serialized() {
+        let state = Arc::new(AppState::new());
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let recorder = {
+            let state = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                state.record_admitted_play_session_with_library(
+                    "ps-race",
+                    "endpoint:http://jf.test|u1",
+                    || {
+                        let _ = read_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        None
+                    },
+                );
+            })
+        };
+        read_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let binder = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || state.bind_unbound_playback_provenance("srv-map"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        recorder.await.unwrap();
+        binder.join().unwrap();
+        assert_eq!(
+            state.admitted_session_provenance("ps-race"),
+            Some((
+                "endpoint:http://jf.test|u1".into(),
+                Some("srv-map".into())
+            ))
+        );
     }
 
     #[tokio::test]

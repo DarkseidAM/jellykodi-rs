@@ -443,7 +443,15 @@ fn finish_rebuild_markers(cfg: &Config) -> bool {
             hook();
         }
     });
-    clear_rebuild_markers(cfg);
+    if requested_again {
+        // Leave the map marker set so a restart before the follow-up rebuild
+        // still sees the request.
+        if let Err(e) = cfg.clear_pending_library_rebuild() {
+            warn!("failed to clear pending library rebuild flag: {e}");
+        }
+    } else {
+        clear_rebuild_markers(cfg);
+    }
     requested_again
 }
 
@@ -3587,6 +3595,25 @@ mod tests {
                 .as_deref(),
             Some("1"),
             "a request blocked on the swap lock must land after the finish clear"
+        );
+    }
+
+    #[test]
+    fn finish_rebuild_markers_keeps_request_for_followup_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_meta(&map_path, "force_rebuild", "1").unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert!(finish_rebuild_markers(&cfg));
+        assert_eq!(
+            MapDb::get_meta(&map_path, "force_rebuild")
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "a follow-up request must survive a restart before its rebuild"
         );
     }
 

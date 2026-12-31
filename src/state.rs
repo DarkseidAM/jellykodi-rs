@@ -243,6 +243,9 @@ pub struct AppState {
     active_playback_server_id: StdMutex<Option<String>>,
     /// Play sessions issued by PLAY mapped to their admission provenance.
     admitted_sessions: StdMutex<Vec<AdmittedPlaySession>>,
+    /// Serializes session provenance recording with same-server identity binding
+    /// so a session cannot be recorded after binding has already passed it.
+    provenance_lock: StdMutex<()>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -344,6 +347,7 @@ impl AppState {
             playback_lock: StdMutex::new(()),
             active_playback_server_id: StdMutex::new(None),
             admitted_sessions: StdMutex::new(Vec::new()),
+            provenance_lock: StdMutex::new(()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -854,6 +858,40 @@ impl AppState {
         account_key: &str,
         library_server_id: Option<&str>,
     ) {
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.push_admitted_play_session(session_id, account_key, library_server_id);
+    }
+
+    /// Resolve the library server ID and record the session under the same
+    /// lock used by binding, so binding either sees this session or the later
+    /// resolution sees the published identity.
+    pub fn record_admitted_play_session_with_library(
+        &self,
+        session_id: &str,
+        account_key: &str,
+        resolve_library_server_id: impl FnOnce() -> Option<String>,
+    ) {
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let library_server_id = resolve_library_server_id();
+        self.push_admitted_play_session(
+            session_id,
+            account_key,
+            library_server_id.as_deref(),
+        );
+    }
+
+    fn push_admitted_play_session(
+        &self,
+        session_id: &str,
+        account_key: &str,
+        library_server_id: Option<&str>,
+    ) {
         if account_key.is_empty() || session_id.is_empty() {
             return;
         }
@@ -893,6 +931,10 @@ impl AppState {
         if server_id.is_empty() {
             return;
         }
+        let _provenance = self
+            .provenance_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let bound_sessions: Vec<String> = {
             let mut sessions = self
                 .admitted_sessions

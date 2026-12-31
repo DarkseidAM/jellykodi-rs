@@ -2456,14 +2456,22 @@ pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Resul
         .flatten()
         .as_deref()
         == Some("1");
+    if pending_force_rebuild {
+        // Write the request into the staged map before the atomic rename so a
+        // crash or failed write can never drop it between rename steps.
+        MapDb::set_meta(staging, "force_rebuild", "1")?;
+        let conn = Connection::open(staging)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+        drop(conn);
+        remove_db_sidecars(staging);
+        std::fs::File::open(staging)?.sync_all()?;
+    }
     // Remove stale sidecars before the rename so old WAL frames can never be
     // associated with the newly installed map file.
     remove_db_sidecars(target);
     std::fs::rename(staging, target)?;
     remove_db_sidecars(target);
-    if pending_force_rebuild {
-        let _ = MapDb::set_meta(target, "force_rebuild", "1");
-    }
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = std::fs::File::open(parent)
     {
