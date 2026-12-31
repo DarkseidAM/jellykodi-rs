@@ -496,10 +496,21 @@ async fn handle_event_inner(
     }
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
-    let endpoint_unbound = !admitted_identity_bound
+    let endpoint_library_mismatch = if admitted_key.starts_with("endpoint:")
         && !account_key.is_empty()
-        && admitted_key.starts_with("endpoint:")
-        && admitted_library_server_id.is_some();
+    {
+        match current_library_server_id(state).await {
+            Some(current) => admitted_library_server_id.as_deref() != Some(current.as_str()),
+            None => false,
+        }
+    } else {
+        false
+    };
+    let endpoint_unbound = endpoint_library_mismatch
+        || (!admitted_identity_bound
+            && !account_key.is_empty()
+            && admitted_key.starts_with("endpoint:")
+            && admitted_library_server_id.is_some());
     let transition_pending = state.library_transition_pending();
     let fenced = transition_pending
         || stale_account

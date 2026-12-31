@@ -1078,6 +1078,11 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
 /// map publishing fails after the video DB was installed, restore the previous
 /// video DB from the snapshot created by this swap (or remove the freshly
 /// installed DB when the destination did not exist before).
+fn mark_publication_recovery_required(state: &Arc<AppState>) {
+    state.set_publication_recovery_pending(true);
+    state.set_library_transition_pending(true);
+}
+
 fn commit_library_pair(
     publication_id: &str,
     staging_swap: &Path,
@@ -1090,6 +1095,7 @@ fn commit_library_pair(
     let backup = swap_backup_path(target_swap, identity_switch);
     let journal_path = publication_journal_path(map_path);
     if journal_path.try_exists()? {
+        mark_publication_recovery_required(state);
         return Err(JellyError::RecoveryPending(format!(
             "unfinished library publication journal {} must be recovered first",
             journal_path.display()
@@ -1118,6 +1124,7 @@ fn commit_library_pair(
     };
     if let Err(journal_err) = write_publication_journal(&journal_path, &journal) {
         if !matches!(journal_path.try_exists(), Ok(false)) {
+            mark_publication_recovery_required(state);
             return Err(JellyError::RecoveryPending(format!(
                 "publication journal could not be confirmed durable ({journal_err}); recovery pending"
             )));
@@ -1140,7 +1147,14 @@ fn commit_library_pair(
             if !recovery_pending_error {
                 // The live target was not modified, so no rollback journal
                 // should remain to undo later delta writes.
-                abort_deferred_publication(&journal, &journal_path)?;
+                if let Err(abort_err) = abort_deferred_publication(&journal, &journal_path) {
+                    if matches!(abort_err, JellyError::RecoveryPending(_)) {
+                        mark_publication_recovery_required(state);
+                    }
+                    return Err(abort_err);
+                }
+            } else {
+                mark_publication_recovery_required(state);
             }
             return Err(e.into());
         }
@@ -1165,6 +1179,7 @@ fn commit_library_pair(
             warn!(
                 "map publish failed ({map_err}); rollback journal write failed ({rb_err}); recovery pending"
             );
+            mark_publication_recovery_required(state);
             return Err(JellyError::RecoveryPending(format!(
                 "map publish failed ({map_err}); rollback journal write failed ({rb_err})"
             )));
@@ -1180,6 +1195,7 @@ fn commit_library_pair(
                 warn!(
                     "map publish failed after video swap ({map_err}); rollback deferred/failed ({restore_err}); recovery journal retained"
                 );
+                mark_publication_recovery_required(state);
                 return Err(JellyError::RecoveryPending(format!(
                     "map publish failed after video swap ({map_err}); rollback deferred: {restore_err}"
                 )));
@@ -1190,6 +1206,7 @@ fn commit_library_pair(
             warn!(
                 "map publish failed after video swap ({map_err}); restored previous library but journal removal failed ({remove_err}); recovery pending"
             );
+            mark_publication_recovery_required(state);
             return Err(JellyError::RecoveryPending(format!(
                 "map publish failed after video swap ({map_err}); journal removal failed ({remove_err}); recovery pending"
             )));
@@ -1208,6 +1225,7 @@ fn commit_library_pair(
         warn!(
             "library publication completed but journal removal failed ({remove_err}); recovery pending"
         );
+        mark_publication_recovery_required(state);
         return Err(JellyError::RecoveryPending(format!(
             "library publication completed but journal removal failed ({remove_err}); recovery pending"
         )));
@@ -1224,6 +1242,7 @@ fn await_failed_rollback(
 ) -> Result<bool> {
     if let Err(rb_err) = begin_rollback(journal_path, journal) {
         warn!("{context}; rollback journal write failed ({rb_err}); recovery pending");
+        mark_publication_recovery_required(state);
         return Err(JellyError::RecoveryPending(format!(
             "{context}; rollback journal write failed ({rb_err}); recovery pending: {original_error}"
         )));
@@ -1237,6 +1256,7 @@ fn await_failed_rollback(
         }
         Err(restore_err) => {
             warn!("{context}; video rollback deferred/failed ({restore_err}); recovery pending");
+            mark_publication_recovery_required(state);
             return Err(JellyError::RecoveryPending(format!(
                 "{context}; video rollback deferred/failed ({restore_err}); recovery pending: {original_error}"
             )));
@@ -1247,6 +1267,7 @@ fn await_failed_rollback(
         warn!(
             "{context}; restored previous library but journal removal failed ({remove_err}); recovery pending"
         );
+        mark_publication_recovery_required(state);
         return Err(JellyError::RecoveryPending(format!(
             "{context}; restored previous library but journal removal failed ({remove_err}); recovery pending: {original_error}"
         )));
@@ -2078,6 +2099,7 @@ async fn full_sync_inner(
     info!("full sync starting (ordered passes + fetch/db pipeline)");
     let journal_path = publication_journal_path(&cfg.map_db_path);
     if journal_path.try_exists()? {
+        mark_publication_recovery_required(state);
         return Err(JellyError::RecoveryPending(format!(
             "unfinished library publication journal {} must be recovered first",
             journal_path.display()
@@ -6405,6 +6427,42 @@ mod tests {
         assert!(MapDb::lookup(&map_path, "old").unwrap().is_some());
         assert!(swap_backup_path(&target, true).exists());
         assert!(!publication_journal_path(&map_path).exists());
+    }
+
+    #[test]
+    fn commit_library_pair_marks_recovery_state_on_recovery_pending() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let staging = temp.path().join("staging.db");
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("missing-map-staging.db");
+        {
+            let mut stg_conn = schema::open_fresh_db(&staging).unwrap();
+            stg_conn
+                .execute(
+                    "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+                    [],
+                )
+                .unwrap();
+            schema::finalize_staging_db(&mut stg_conn).unwrap();
+        }
+        let state = AppState::new();
+        let err = {
+            let _guard = FailParentDirSync::arm(temp.path());
+            commit_library_pair(
+                "test-publication",
+                &staging,
+                &target,
+                &map_staging,
+                &map_path,
+                true,
+                &state,
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "{err}");
+        assert!(state.publication_recovery_pending());
+        assert!(state.library_transition_pending());
     }
 
     #[test]

@@ -1090,6 +1090,57 @@ async fn delayed_endpoint_stop_from_previous_library_is_rejected_after_restart()
 }
 
 #[tokio::test]
+async fn unverified_endpoint_session_is_rejected_after_replacement_publication() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let endpoint_key = client.account_key();
+    client.adopt_startup_server_identity("srv-b", true);
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let (_video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "srv-b".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    state.record_admitted_play_session("ps-unverified", &endpoint_key, None);
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-unverified\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "endpoint_unbound");
+    let progress = format!(
+        "EVENT {{\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-unverified\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let reply = ipc::dispatch(&progress, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "endpoint_unbound");
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing")),
+        "unverified endpoint session must not report: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn endpoint_session_bound_during_stop_is_reported() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
