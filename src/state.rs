@@ -873,7 +873,7 @@ impl AppState {
         session_id: &str,
         account_key: &str,
         resolve_library_server_id: impl FnOnce() -> Option<String>,
-    ) {
+    ) -> Option<String> {
         let _provenance = self
             .provenance_lock
             .lock()
@@ -884,6 +884,7 @@ impl AppState {
             account_key,
             library_server_id.as_deref(),
         );
+        library_server_id
     }
 
     fn push_admitted_play_session(
@@ -927,9 +928,9 @@ impl AppState {
 
     /// Bind playback sessions admitted under the endpoint fallback key (before
     /// any library identity existed) to the same server resolved by publication.
-    pub fn bind_unbound_playback_provenance(&self, server_id: &str) {
+    pub fn bind_unbound_playback_provenance(&self, server_id: &str) -> Vec<String> {
         if server_id.is_empty() {
-            return;
+            return Vec::new();
         }
         let _provenance = self
             .provenance_lock
@@ -952,7 +953,7 @@ impl AppState {
             bound
         };
         if bound_sessions.is_empty() {
-            return;
+            return bound_sessions;
         }
         let active_session = self
             .active_playback
@@ -969,6 +970,7 @@ impl AppState {
                 *active_server_id = Some(server_id.to_string());
             }
         }
+        bound_sessions
     }
 
     /// Atomically record a new playback session and mark playback active.

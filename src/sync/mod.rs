@@ -253,6 +253,81 @@ pub fn resolve_startup_server_id(
 /// Refresh the client's playback account key from the library identity that
 /// publication now matches. Returns false when the identity is unavailable
 /// (read error or absent), so callers keep the transition fence and retry.
+#[derive(Serialize, Deserialize, Default)]
+struct EndpointSessionBindings {
+    server_id: String,
+    sessions: Vec<String>,
+}
+
+fn load_endpoint_session_bindings(map_path: &Path) -> Option<EndpointSessionBindings> {
+    let raw = MapDb::get_meta_strict(map_path, "endpoint_session_bindings")
+        .ok()
+        .flatten()?;
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    serde_json::from_str(&raw).ok()
+}
+
+pub(crate) fn persist_endpoint_session_bindings(
+    map_path: &Path,
+    server_id: &str,
+    session_ids: &[String],
+) {
+    if server_id.is_empty() {
+        return;
+    }
+    let _swap_lock = schema::acquire_map_swap_lock(map_path).ok();
+    let mut bindings = match load_endpoint_session_bindings(map_path) {
+        Some(bindings) if bindings.server_id == server_id => bindings,
+        _ => EndpointSessionBindings {
+            server_id: server_id.to_string(),
+            sessions: Vec::new(),
+        },
+    };
+    for session_id in session_ids {
+        if !session_id.is_empty() && !bindings.sessions.iter().any(|s| s == session_id) {
+            bindings.sessions.push(session_id.clone());
+        }
+    }
+    if bindings.sessions.len() > 64 {
+        let excess = bindings.sessions.len() - 64;
+        bindings.sessions.drain(0..excess);
+    }
+    let value = if bindings.sessions.is_empty() {
+        "0".to_string()
+    } else {
+        match serde_json::to_string(&bindings) {
+            Ok(value) => value,
+            Err(e) => {
+                warn!("failed to serialize endpoint session bindings: {e}");
+                return;
+            }
+        }
+    };
+    if let Err(e) = MapDb::set_meta(map_path, "endpoint_session_bindings", &value) {
+        warn!("failed to persist endpoint session bindings: {e}");
+    }
+}
+
+pub(crate) fn clear_endpoint_session_bindings(map_path: &Path) {
+    let _swap_lock = schema::acquire_map_swap_lock(map_path).ok();
+    let _ = MapDb::set_meta(map_path, "endpoint_session_bindings", "0");
+}
+
+pub(crate) fn verify_endpoint_session_binding(
+    map_path: &Path,
+    server_id: &str,
+    session_id: &str,
+) -> bool {
+    if server_id.is_empty() || session_id.is_empty() {
+        return false;
+    }
+    load_endpoint_session_bindings(map_path).is_some_and(|bindings| {
+        bindings.server_id == server_id && bindings.sessions.iter().any(|s| s == session_id)
+    })
+}
+
 fn sync_client_identity_from_map(
     client: &JellyfinClient,
     cfg: &Config,
@@ -263,18 +338,10 @@ fn sync_client_identity_from_map(
             client.adopt_server_identity(&identity.server_id);
             let endpoint_key = client.endpoint_fallback_key();
             if client.account_key_matches(&endpoint_key) {
-                if let Err(e) = MapDb::set_meta(
-                    &cfg.map_db_path,
-                    "endpoint_verified_server_id",
-                    &identity.server_id,
-                ) {
-                    warn!("failed to persist endpoint server binding: {e}");
-                }
-                state.bind_unbound_playback_provenance(&identity.server_id);
-            } else if let Err(e) =
-                MapDb::set_meta(&cfg.map_db_path, "endpoint_verified_server_id", "0")
-            {
-                warn!("failed to clear endpoint server binding: {e}");
+                let bound = state.bind_unbound_playback_provenance(&identity.server_id);
+                persist_endpoint_session_bindings(&cfg.map_db_path, &identity.server_id, &bound);
+            } else {
+                clear_endpoint_session_bindings(&cfg.map_db_path);
             }
             true
         }
@@ -450,13 +517,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> bool {
+fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> Option<bool> {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
     let current_token = match force_rebuild_marker_token(cfg) {
         Ok(token) => token,
         Err(e) => {
             warn!("force_rebuild marker read failed; deferring marker clear: {e}");
-            return true;
+            return None;
         }
     };
     let requested_again = match (&current_token, active_token) {
@@ -479,7 +546,7 @@ fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> bool {
     } else {
         clear_rebuild_markers(cfg);
     }
-    requested_again
+    Some(requested_again)
 }
 
 fn clear_rebuild_markers(cfg: &Config) {
@@ -1042,10 +1109,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let rebuild_again =
-                        finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
                     active_rebuild_token = None;
-                    confirmed_rebuild = rebuild_again;
+                    let rebuild_again = match finish {
+                        Some(again) => {
+                            confirmed_rebuild = again;
+                            again
+                        }
+                        None => {
+                            confirmed_rebuild = false;
+                            true
+                        }
+                    };
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1124,10 +1199,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let rebuild_again =
-                        finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
                     active_rebuild_token = None;
-                    confirmed_rebuild = rebuild_again;
+                    let rebuild_again = match finish {
+                        Some(again) => {
+                            confirmed_rebuild = again;
+                            again
+                        }
+                        None => {
+                            confirmed_rebuild = false;
+                            true
+                        }
+                    };
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1414,12 +1497,21 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 .await
                             {
                                 Ok(()) => {
-                                    let rebuild_again = finish_rebuild_markers(
+                                    let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
                                     );
                                     active_rebuild_token = None;
-                                    confirmed_rebuild = rebuild_again;
+                                    let rebuild_again = match finish {
+                                        Some(again) => {
+                                            confirmed_rebuild = again;
+                                            again
+                                        }
+                                        None => {
+                                            confirmed_rebuild = false;
+                                            true
+                                        }
+                                    };
                                     force_identity_rebuild = rebuild_again;
                                     block_delta = false;
                                     pending_identity = None;
@@ -3626,11 +3718,44 @@ mod tests {
             state.active_playback_server_id("item-1", "ps-1"),
             Some(Some("srv-new".into()))
         );
-        assert_eq!(
-            MapDb::get_meta(&map_path, "endpoint_verified_server_id")
-                .unwrap()
-                .as_deref(),
-            Some("srv-new")
+        assert!(verify_endpoint_session_binding(&map_path, "srv-new", "ps-1"));
+    }
+
+    #[test]
+    fn new_library_does_not_inherit_previous_endpoint_session_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            user_id: "u1".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&Config {
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "srv-b".into(),
+                user_id: "u1".into(),
+                server_url: "https://jf.test".into(),
+            },
+        )
+        .unwrap();
+        MapDb::set_meta(
+            &map_path,
+            "endpoint_session_bindings",
+            r#"{"server_id":"srv-a","sessions":["ps-old"]}"#,
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new());
+        assert!(sync_client_identity_from_map(&client, &cfg, &state));
+        assert!(
+            !verify_endpoint_session_binding(&map_path, "srv-b", "ps-old"),
+            "a session bound to the previous library must not become valid for the replacement"
         );
     }
 
@@ -3667,7 +3792,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         release_tx.send(()).unwrap();
-        assert!(!finish.join().unwrap());
+        assert_eq!(finish.join().unwrap(), Some(false));
         mark.join().unwrap();
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
@@ -3687,7 +3812,7 @@ mod tests {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        assert!(finish_rebuild_markers(&cfg, Some("req-old")));
+        assert_eq!(finish_rebuild_markers(&cfg, Some("req-old")), Some(true));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()
@@ -3708,8 +3833,9 @@ mod tests {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        assert!(
+        assert_eq!(
             finish_rebuild_markers(&cfg, Some("req-a")),
+            None,
             "a marker read failure must not clear or acknowledge the request"
         );
         assert!(
@@ -3740,7 +3866,7 @@ mod tests {
         );
 
         MapDb::set_meta(&map_path, "force_rebuild", "req-b").unwrap();
-        assert!(finish_rebuild_markers(&cfg, Some("req-a")));
+        assert_eq!(finish_rebuild_markers(&cfg, Some("req-a")), Some(true));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()
@@ -3748,7 +3874,7 @@ mod tests {
             Some("req-b"),
             "a later request must be distinguished from the in-flight one"
         );
-        assert!(!finish_rebuild_markers(&cfg, Some("req-b")));
+        assert_eq!(finish_rebuild_markers(&cfg, Some("req-b")), Some(false));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()

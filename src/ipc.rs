@@ -145,21 +145,24 @@ async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
     .map(|identity| identity.server_id)
 }
 
-async fn verified_endpoint_library_server_id(state: &Arc<AppState>) -> Option<String> {
+async fn verified_endpoint_library_server_id(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Option<String> {
     let paths = state.library_paths.read().await.clone()?;
     let map_path = paths.map_db_path;
+    let session_id = session_id.to_string();
     tokio::task::spawn_blocking(move || {
         let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
         let identity = crate::sync::schema::MapDb::library_identity(&map_path)
             .ok()
             .flatten()?;
-        let verified = crate::sync::schema::MapDb::get_meta_strict(
+        crate::sync::verify_endpoint_session_binding(
             &map_path,
-            "endpoint_verified_server_id",
+            &identity.server_id,
+            &session_id,
         )
-        .ok()
-        .flatten()?;
-        (verified == identity.server_id).then_some(identity.server_id)
+        .then_some(identity.server_id)
     })
     .await
     .ok()
@@ -234,12 +237,13 @@ pub async fn dispatch(
         let state_for_record = Arc::clone(state);
         let session_id = play.play_session_id.clone();
         let key_for_record = admitted_key.clone();
+        let map_db_path_for_read = map_db_path.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            state_for_record.record_admitted_play_session_with_library(
+            let recorded_server = state_for_record.record_admitted_play_session_with_library(
                 &session_id,
                 &key_for_record,
                 || {
-                    let map_path = map_db_path?;
+                    let map_path = map_db_path_for_read?;
                     let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
                     crate::sync::schema::MapDb::library_identity(&map_path)
                         .ok()
@@ -247,6 +251,16 @@ pub async fn dispatch(
                         .map(|identity| identity.server_id)
                 },
             );
+            if key_for_record.starts_with("endpoint:")
+                && let (Some(server_id), Some(map_path)) =
+                    (recorded_server, map_db_path.as_ref())
+            {
+                crate::sync::persist_endpoint_session_bindings(
+                    map_path,
+                    &server_id,
+                    std::slice::from_ref(&session_id),
+                );
+            }
         })
         .await;
         return Ok(serde_json::to_value(play)?);
@@ -448,7 +462,7 @@ async fn handle_event_inner(
     };
     if admitted_key.starts_with("endpoint:")
         && (!admitted_identity_bound || admitted_library_server_id.is_none())
-        && let Some(server_id) = verified_endpoint_library_server_id(state).await
+        && let Some(server_id) = verified_endpoint_library_server_id(state, &play_session_id).await
         && admitted_library_server_id
             .as_deref()
             .is_none_or(|current| current == server_id)

@@ -833,8 +833,8 @@ async fn verified_endpoint_binding_survives_restart_for_stop_report() {
     .unwrap();
     jellykodi_rs::sync::schema::MapDb::set_meta(
         &map_path,
-        "endpoint_verified_server_id",
-        "srv-map",
+        "endpoint_session_bindings",
+        r#"{"server_id":"srv-map","sessions":["ps-1"]}"#,
     )
     .unwrap();
     *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
@@ -874,6 +874,62 @@ async fn verified_endpoint_binding_survives_restart_for_stop_report() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(bookmarks, 1);
+}
+
+#[tokio::test]
+async fn delayed_endpoint_stop_from_previous_library_is_rejected_after_restart() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let endpoint_key = client.account_key();
+    client.adopt_startup_server_identity("srv-b", true);
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "srv-b".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    jellykodi_rs::sync::schema::MapDb::set_meta(
+        &map_path,
+        "endpoint_session_bindings",
+        r#"{"server_id":"srv-a","sessions":["ps-old"]}"#,
+    )
+    .unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    ipc::dispatch(&line, &client, &state).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "old library endpoint stop must not report for the replacement: {:?}",
+        mock.paths()
+    );
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bookmarks, 0);
 }
 
 #[tokio::test]
