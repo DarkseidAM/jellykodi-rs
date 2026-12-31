@@ -253,6 +253,12 @@ pub async fn dispatch(
     Err(JellyError::Other(format!("unknown command: {line}")))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FENCE_RACE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Replay terminal playback events deferred while the library transition fence
 /// was set. Events whose account key no longer matches the verified account
 /// are dropped.
@@ -332,6 +338,12 @@ pub async fn handle_event(
         || stale_account
         || (account_key.is_empty() && state.reject_untagged_playback());
     if fenced {
+        #[cfg(test)]
+        FENCE_RACE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook();
+            }
+        });
         // Allow a terminal event for a session we previously accepted to clear
         // the local idle gate, without reporting or touching account-bound data.
         if terminal && state.active_playback_matches(&item_id, &play_session_id) {
@@ -371,7 +383,18 @@ pub async fn handle_event(
             );
             return Ok(json!({"ok": true, "ignored": "untagged_account"}));
         }
-        // The fence cleared concurrently and the event is otherwise accepted.
+        // The fence cleared concurrently; re-check the account identity before
+        // accepting the event under the possibly changed server key.
+        if !account_key.is_empty() && !client.account_key_matches(&account_key) {
+            info!(
+                event,
+                item_id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale playback event from superseded account"
+            );
+            return Ok(json!({"ok": true, "ignored": "stale_account"}));
+        }
     }
 
     match event {
@@ -610,6 +633,39 @@ pub async fn apply_stop_local_update(
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[tokio::test]
+    async fn fence_clear_race_rechecks_account_before_accepting_event() {
+        let mock = crate::testutil::spawn_mock();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("old-srv".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        let old_key = client.account_key();
+        state.begin_playback("list-movie", "ps-1");
+        state.set_playing(true);
+        state.set_library_transition_pending(true);
+        let hook_client = client.clone();
+        let hook_state = std::sync::Arc::clone(&state);
+        FENCE_RACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                hook_client.adopt_server_identity("new-srv");
+                hook_state.set_library_transition_pending(false);
+            }));
+        });
+        let line = format!(
+            "{{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+        );
+        let reply = handle_event(&line, &client, &state).await.unwrap();
+        assert_eq!(reply["ignored"], "stale_account");
+        assert!(state.take_deferred_terminals().is_empty());
+        assert!(mock.paths().is_empty());
+    }
 
     #[tokio::test]
     async fn status_reports_pid_and_monotonic_uptime() {
