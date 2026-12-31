@@ -350,15 +350,31 @@ def _map_library_snapshot(map_db_path: str) -> dict:
     except Exception:
         return empty
     try:
+        count = 0
+        count_error = False
         try:
             count = int(conn.execute("SELECT COUNT(*) FROM map").fetchone()[0] or 0)
-        except Exception:
-            count = 0
-        rows = dict(
-            conn.execute(
-                "SELECT k, v FROM meta WHERE k IN ('server_id', 'user_id')"
-            ).fetchall()
-        )
+        except Exception as exc:
+            if "no such table" not in str(exc).lower():
+                count_error = True
+        rows = {}
+        meta_error = False
+        try:
+            rows = dict(
+                conn.execute(
+                    "SELECT k, v FROM meta WHERE k IN ('server_id', 'user_id')"
+                ).fetchall()
+            )
+        except Exception as exc:
+            if "no such table" not in str(exc).lower():
+                meta_error = True
+        if count_error or meta_error:
+            return {
+                "present": True,
+                "count": max(count, 1),
+                "server_id": "",
+                "user_id": "",
+            }
         return {
             "present": True,
             "count": count,
@@ -366,7 +382,7 @@ def _map_library_snapshot(map_db_path: str) -> dict:
             "user_id": str(rows.get("user_id") or ""),
         }
     except Exception:
-        return {"present": True, "count": 0, "server_id": "", "user_id": ""}
+        return {"present": True, "count": 1, "server_id": "", "user_id": ""}
     finally:
         conn.close()
 

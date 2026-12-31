@@ -724,6 +724,53 @@ class SetupWizardTest(unittest.TestCase):
         )
         self.assertTrue(cfg.get("pending_library_rebuild"))
 
+    def test_apply_settings_map_without_meta_table_requires_confirmation(self):
+        import sqlite3
+
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+        )
+        map_path = os.path.join(self.profile, "jellykodi_map.db")
+        conn = sqlite3.connect(map_path)
+        conn.execute("CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO map (jellyfin_id) VALUES ('m1')")
+        conn.commit()
+        conn.close()
+        self.settings["user_id"] = "u2"
+        with self.assertRaises(self.config_store.RebuildConfirmationRequired):
+            self.config_store.build_addon_config(self.addon)
+        with self.assertRaises(self.config_store.RebuildConfirmationCancelled):
+            self.config_store.build_addon_config(
+                self.addon, confirm_rebuild=lambda: False
+            )
+        cfg = self.config_store.build_addon_config(
+            self.addon, confirm_rebuild=lambda: True
+        )
+        self.assertTrue(cfg.get("pending_library_rebuild"))
+
+    def test_apply_settings_corrupt_map_fails_safe_with_confirmation(self):
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+        )
+        Path(os.path.join(self.profile, "jellykodi_map.db")).write_bytes(
+            b"not a sqlite database"
+        )
+        self.settings["user_id"] = "u2"
+        with self.assertRaises(self.config_store.RebuildConfirmationRequired):
+            self.config_store.build_addon_config(self.addon)
+
     def test_apply_settings_url_change_same_server_skips_confirmation(self):
         import sqlite3
 
