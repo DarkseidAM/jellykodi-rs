@@ -239,6 +239,8 @@ pub struct AppState {
     transition_lock: StdMutex<()>,
     /// Serializes updates to the active playback session and `playing` flag.
     playback_lock: StdMutex<()>,
+    /// Library server ID captured when the active session started.
+    active_playback_server_id: StdMutex<Option<String>>,
     /// Play sessions issued by PLAY mapped to their admission provenance.
     admitted_sessions: StdMutex<Vec<AdmittedPlaySession>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
@@ -340,6 +342,7 @@ impl AppState {
             deferred_terminals: StdMutex::new(Vec::new()),
             transition_lock: StdMutex::new(()),
             playback_lock: StdMutex::new(()),
+            active_playback_server_id: StdMutex::new(None),
             admitted_sessions: StdMutex::new(Vec::new()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
@@ -885,7 +888,12 @@ impl AppState {
     }
 
     /// Atomically record a new playback session and mark playback active.
-    pub fn begin_playback_session(&self, item_id: &str, session_id: &str) {
+    pub fn begin_playback_session(
+        &self,
+        item_id: &str,
+        session_id: &str,
+        library_server_id: Option<&str>,
+    ) {
         let _guard = self
             .playback_lock
             .lock()
@@ -901,8 +909,38 @@ impl AppState {
                 .latest_playback
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = entry;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                library_server_id.map(str::to_string);
         }
         self.playing.store(true, Ordering::SeqCst);
+    }
+
+    /// Server ID captured when the matching active session started.
+    pub fn active_playback_server_id(
+        &self,
+        item_id: &str,
+        session_id: &str,
+    ) -> Option<Option<String>> {
+        let active = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match active.as_ref() {
+            Some((active_item, active_session))
+                if active_item == item_id && active_session == session_id =>
+            {
+                Some(
+                    self.active_playback_server_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                )
+            }
+            _ => None,
+        }
     }
 
     /// Atomically clear the matching active session and mark playback idle.
@@ -931,6 +969,10 @@ impl AppState {
         };
         if matches {
             *active = None;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.playing.store(false, Ordering::SeqCst);
             true
         } else {
@@ -956,6 +998,10 @@ impl AppState {
         );
         if matches {
             *active = None;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             self.playing.store(false, Ordering::SeqCst);
             true
         } else {
@@ -1660,13 +1706,13 @@ mod tests {
     #[test]
     fn playback_state_updates_are_atomic_across_sessions() {
         let state = AppState::new();
-        state.begin_playback_session("id1", "s1");
+        state.begin_playback_session("id1", "s1", Some("srv-a"));
         assert!(state.is_playing());
         assert!(state.end_playback_session("id1", "s1"));
         assert!(!state.is_playing());
 
-        state.begin_playback_session("id1", "s1");
-        state.begin_playback_session("id1", "s2");
+        state.begin_playback_session("id1", "s1", None);
+        state.begin_playback_session("id1", "s2", Some("srv-b"));
         assert!(!state.end_playback_session("id1", "s1"));
         assert!(
             state.is_playing(),

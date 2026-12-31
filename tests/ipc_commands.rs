@@ -544,6 +544,80 @@ async fn stop_local_write_skips_endpoint_key_for_changed_library_identity() {
 }
 
 #[tokio::test]
+async fn stop_without_provenance_skips_endpoint_write_after_publication() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "old-srv".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path.clone(),
+    });
+
+    let key = client.account_key();
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    // Hold the library paths while a publication replaces the library identity
+    // before the event can read the current server ID.
+    let paths_guard = state.library_paths.write().await;
+    let dispatch_task = tokio::spawn({
+        let client = client.clone();
+        let state = std::sync::Arc::clone(&state);
+        async move { ipc::dispatch(&line, &client, &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "new-srv".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    drop(paths_guard);
+    dispatch_task.await.unwrap().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        bookmarks, 0,
+        "unbound endpoint stop must not write into the replacement library"
+    );
+}
+
+#[tokio::test]
 async fn play_with_stale_account_key_is_rejected_before_resolving() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);

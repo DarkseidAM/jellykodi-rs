@@ -390,12 +390,17 @@ async fn handle_event_inner(
     );
 
     let terminal = matches!(event, "stopped" | "ended");
-    let (admitted_key, provenance_server_id) = match admitted_provenance {
-        Some((key, server_id)) => (key, Some(server_id)),
-        None => (client.account_key(), None),
-    };
+    let (admitted_key, provenance_server_id, admitted_identity_bound) =
+        match admitted_provenance {
+            Some((key, server_id)) => (key, Some(server_id), true),
+            None => match state.active_playback_server_id(&item_id, &play_session_id) {
+                Some(server_id) => (client.account_key(), Some(server_id), true),
+                None => (client.account_key(), None, false),
+            },
+        };
     let admitted_library_server_id = match provenance_server_id {
         Some(server_id) => server_id,
+        None if admitted_identity_bound => None,
         None => current_library_server_id(state).await,
     };
     let stale_account =
@@ -485,7 +490,11 @@ async fn handle_event_inner(
             }
             // Playback restarted: server reports become authoritative again
             // and a stop from the previous session is no longer current.
-            state.begin_playback_session(&item_id, &play_session_id);
+            state.begin_playback_session(
+                &item_id,
+                &play_session_id,
+                admitted_library_server_id.as_deref(),
+            );
             if !item_id.is_empty()
                 && let Err(e) = client
                     .reporting_started(
@@ -538,6 +547,9 @@ async fn handle_event_inner(
                 let psid = play_session_id.clone();
                 let pm = play_method.clone();
                 let nmt = next_media_type.clone();
+                let endpoint_unbound = !admitted_identity_bound
+                    && !account_key.is_empty()
+                    && admitted_key.starts_with("endpoint:");
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -630,7 +642,10 @@ async fn handle_event_inner(
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
-                        if s.library_transition_pending() || !c.account_key_matches(&admitted_key) {
+                        if endpoint_unbound
+                            || s.library_transition_pending()
+                            || !c.account_key_matches(&admitted_key)
+                        {
                             warn!(
                                 item = %iid,
                                 "skipping local stop write during transition or superseded account"
