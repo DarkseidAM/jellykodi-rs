@@ -791,6 +791,28 @@ class SetupWizardTest(unittest.TestCase):
             with self.assertRaises(self.config_store.RebuildConfirmationRequired):
                 self.config_store.build_addon_config(self.addon)
 
+    def test_apply_settings_map_stat_failure_requires_confirmation(self):
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+        )
+        self.settings["user_id"] = "u2"
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+            if str(path).endswith("jellykodi_map.db"):
+                raise PermissionError("denied")
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(self.config_store.os, "stat", side_effect=fake_stat):
+            with self.assertRaises(self.config_store.RebuildConfirmationRequired):
+                self.config_store.build_addon_config(self.addon)
+
     def test_apply_settings_url_change_same_server_skips_confirmation(self):
         import sqlite3
 

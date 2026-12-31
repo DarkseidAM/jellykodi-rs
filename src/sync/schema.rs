@@ -2459,6 +2459,24 @@ pub fn acquire_map_read_guard(map_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+pub fn try_acquire_map_read_guard(map_path: &Path) -> Result<Option<std::fs::File>> {
+    let lock_path = map_swap_lock_path(map_path);
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 pub(crate) fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
     let lock_path = map_swap_lock_path(map_path);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -4165,6 +4183,32 @@ impl MapDb {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn set_meta_durable(path: &Path, key: &str, value: &str) -> Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA synchronous=FULL;")?;
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        drop(conn);
+        std::fs::File::open(path)?.sync_all()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     pub fn set_meta(path: &Path, key: &str, value: &str) -> Result<()> {
@@ -7533,6 +7577,19 @@ mod tests {
         );
         assert!(journal_path.exists(), "journal must be kept for recovery");
         assert_eq!(journal.phase, super::super::PublicationPhase::Rollback);
+    }
+
+    #[test]
+    fn try_map_read_guard_returns_none_while_swap_lock_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("jellykodi_map.db");
+        let swap = acquire_map_swap_lock(&map_path).unwrap();
+        assert!(
+            try_acquire_map_read_guard(&map_path).unwrap().is_none(),
+            "optional search must not block on a held publication lock"
+        );
+        drop(swap);
+        assert!(try_acquire_map_read_guard(&map_path).unwrap().is_some());
     }
 
     #[test]

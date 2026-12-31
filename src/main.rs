@@ -97,6 +97,12 @@ async fn main() {
 
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
     state.set_online(initial_online);
+    if let (Some(stored), Some(probed)) =
+        (&stored_library_server_id, &probed_server_id)
+        && stored != probed
+    {
+        state.set_transition_identity_server_id(Some(probed.clone()));
+    }
     *state.library_paths.write().await = Some(state::LibraryPaths {
         kodi_db_dir: cfg.kodi_db_dir.clone(),
         map_db_path: cfg.map_db_path.clone(),

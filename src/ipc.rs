@@ -499,10 +499,18 @@ async fn handle_event_inner(
         });
         // A playback admitted before the fence may start while the fence is
         // pending; track and report it rather than discarding the session.
+        let started_identity_matches = match state.transition_identity_server_id() {
+            Some(pending) => {
+                let (server_part, _) = account_key.rsplit_once('|').unwrap_or(("", ""));
+                server_part == pending
+            }
+            None => true,
+        };
         let started_during_fence = event == "started"
             && !stale_account
             && !account_key.is_empty()
-            && client.account_key_matches(&account_key);
+            && client.account_key_matches(&account_key)
+            && started_identity_matches;
         if !started_during_fence {
             // Allow a terminal event for a session we previously accepted to
             // clear the local idle gate, without reporting account-bound data.

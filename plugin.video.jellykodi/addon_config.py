@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import uuid
 from contextlib import contextmanager
@@ -339,8 +340,17 @@ def _apply_settings_to_addon(addon, server_url: str, user_id: str, username: str
 
 def _map_library_snapshot(map_db_path: str) -> dict:
     empty = {"present": False, "count": 0, "server_id": "", "user_id": ""}
-    if not map_db_path or not os.path.isfile(map_db_path):
+    unknown = {"present": True, "count": 1, "server_id": "", "user_id": ""}
+    if not map_db_path:
         return empty
+    try:
+        st = os.stat(map_db_path)
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        return unknown
+    if not stat.S_ISREG(st.st_mode):
+        return unknown
     try:
         import sqlite3
         from pathlib import Path
@@ -348,12 +358,7 @@ def _map_library_snapshot(map_db_path: str) -> dict:
         uri = Path(os.path.abspath(map_db_path)).as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     except Exception:
-        return {
-            "present": True,
-            "count": 1,
-            "server_id": "",
-            "user_id": "",
-        }
+        return unknown
     try:
         count = 0
         count_error = False
@@ -380,6 +385,7 @@ def _map_library_snapshot(map_db_path: str) -> dict:
                 "server_id": "",
                 "user_id": "",
             }
+
         return {
             "present": True,
             "count": count,

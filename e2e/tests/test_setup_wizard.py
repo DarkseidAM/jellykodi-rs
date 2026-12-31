@@ -223,6 +223,15 @@ def test_setup_wizard_unreadable_library_stops_before_saving_config(
     run_plugin({"mode": "setup_wizard"})
 
     assert not (kodi_home.profile / "config.json").exists()
+    assert any(
+        "setup failed code=library_read_failed" in message
+        for _, message in recorder.logs
+    ), recorder.logs
+    assert not any(
+        dialog.get("type") == "select"
+        and dialog.get("heading") == "Sign in to Jellyfin"
+        for dialog in recorder.dialogs
+    ), recorder.dialogs
 
 
 def test_service_recovers_from_malformed_url_config(

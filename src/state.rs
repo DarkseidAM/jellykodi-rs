@@ -264,6 +264,9 @@ pub struct AppState {
     /// configured one, or a rebuild transition is pending. Account-bound IPC is
     /// gated and stale playback events are discarded until the pair is consistent.
     library_transition_pending: AtomicBool,
+    /// Server identity discovered by a verification check that differs from
+    /// the admitted account while the transition fence is pending.
+    transition_identity_server_id: StdMutex<Option<String>>,
     /// Set once this process has entered an account/library transition; untagged
     /// legacy playback events are then rejected for the rest of the process so
     /// pre-switch playback can never be attributed to the new account.
@@ -357,6 +360,7 @@ impl AppState {
             shutdown_notify: Notify::new(),
             swap_in_flight: AtomicBool::new(false),
             library_transition_pending: AtomicBool::new(false),
+            transition_identity_server_id: StdMutex::new(None),
             reject_untagged_playback: AtomicBool::new(false),
             swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
@@ -676,7 +680,23 @@ impl AppState {
         self.library_transition_pending.store(v, Ordering::SeqCst);
         if v {
             self.reject_untagged_playback.store(true, Ordering::SeqCst);
+        } else {
+            self.set_transition_identity_server_id(None);
         }
+    }
+
+    pub fn set_transition_identity_server_id(&self, server_id: Option<String>) {
+        *self
+            .transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = server_id;
+    }
+
+    pub fn transition_identity_server_id(&self) -> Option<String> {
+        self.transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn library_transition_pending(&self) -> bool {
@@ -1167,6 +1187,10 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         self.library_transition_pending
             .store(false, Ordering::SeqCst);
+        *self
+            .transition_identity_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         std::mem::take(
             &mut *self
                 .deferred_terminals

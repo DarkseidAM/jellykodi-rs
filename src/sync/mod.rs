@@ -408,6 +408,7 @@ async fn resolve_library_identity_check(
             let same_user =
                 normalize_user_id(&stored.user_id) == normalize_user_id(&current.user_id);
             if stored.server_id != current.server_id || !same_user {
+                state.set_transition_identity_server_id(Some(current.server_id.clone()));
                 IdentityCheck::Rebuild(current)
             } else if stored.server_url != current.server_url && !stored.server_url.is_empty() {
                 let updated = match find_existing_myvideos_path(&cfg.kodi_db_dir) {
@@ -787,7 +788,7 @@ fn undo_video_swap(journal: &PublicationJournal) -> Result<bool> {
         match remove_database_file(&journal.target_video) {
             Ok(()) => Ok(false),
             Err(JellyError::Deferred(_)) => {
-                MapDb::set_meta(&journal.target_map, "needs_full_sync", "1")?;
+                MapDb::set_meta_durable(&journal.target_map, "needs_full_sync", "1")?;
                 schema::clear_video_database_rows(&journal.target_video)?;
                 warn!(
                     target = %journal.target_video.display(),
@@ -976,9 +977,28 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         }
         if state.has_pending_resync() && !state.is_playing() {
             state.take_pending_resync();
-            match full_sync(&client, &cfg, &state).await {
+            let active_token = take_force_rebuild_marker(&cfg).await;
+            let rebuild = cfg.pending_library_rebuild || active_token.is_some();
+            match full_sync_with_options(
+                &client,
+                &cfg,
+                &state,
+                rebuild,
+                rebuild,
+                None,
+            )
+            .await
+            {
                 Ok(()) => {
                     recovery_resync_waiting = false;
+                    let followup = finish_rebuild_markers(&cfg, active_token.as_deref())
+                        .await
+                        .unwrap_or(true);
+                    if followup {
+                        state.set_library_transition_pending(true);
+                        state.request_resync();
+                        continue;
+                    }
                     if check_ipc_fence(&client, &cfg, &state).await {
                         info!(
                             "recovery full sync completed in ipc-only mode; transition fence cleared"
@@ -2036,6 +2056,17 @@ async fn full_sync_inner(
     if force_rebuild && library_identity.is_none() {
         return Err(JellyError::Offline);
     }
+    let mut identity_switch = force_rebuild;
+    if let Some(stored) = MapDb::library_identity(&cfg.map_db_path).ok().flatten()
+        && let Some(probed) = library_identity.as_ref()
+        && (stored.server_id != probed.server_id
+            || normalize_user_id(&stored.user_id) != normalize_user_id(&probed.user_id))
+    {
+        identity_switch = true;
+        mark_untagged_playback_blocked(cfg);
+        state.set_transition_identity_server_id(Some(probed.server_id.clone()));
+        state.set_library_transition_pending(true);
+    }
     // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
     std::fs::create_dir_all(&cfg.staging_dir)?;
@@ -2180,7 +2211,7 @@ async fn full_sync_inner(
             &target_swap,
             &map_staging_path,
             &map_path,
-            force_rebuild,
+            identity_switch,
             &state_swap,
         )
     })
@@ -4086,6 +4117,44 @@ mod tests {
         );
         state.request_shutdown();
         maintenance.abort();
+    }
+
+    #[tokio::test]
+    async fn ordinary_full_sync_fences_identity_change_discovered_by_probe() {
+        let mock = crate::testutil::spawn_mock();
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            0,
+            &[],
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &LibraryIdentity {
+                server_id: "old-srv".into(),
+                user_id: "u1".into(),
+                server_url: mock.base.clone(),
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().to_path_buf(),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        full_sync(&client, &cfg, &state).await.unwrap();
+        assert!(state.library_transition_pending());
+        assert_eq!(
+            state.transition_identity_server_id().as_deref(),
+            Some("mock-server")
+        );
     }
 
     #[tokio::test]

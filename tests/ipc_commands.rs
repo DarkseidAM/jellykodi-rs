@@ -461,6 +461,29 @@ async fn repeated_admissions_use_per_session_provenance() {
 }
 
 #[tokio::test]
+async fn started_during_fence_is_not_reported_for_different_server_identity() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    client.adopt_server_identity("srv-a");
+    let key = client.account_key();
+    state.set_library_transition_pending(true);
+    state.set_transition_identity_server_id(Some("srv-b".into()));
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    let reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_some(), "{reply}");
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing")),
+        "old-account start must not report to a different server: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn untagged_started_for_admitted_session_is_rejected_after_account_change() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
