@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.2...v0.9.0) (2026-12-31)
+
+
+### Features
+
+* add setup wizard, server discovery and Quick Connect ([#52](https://github.com/DarkseidAM/jellykodi-rs/issues/52)) ([7350bfb](https://github.com/DarkseidAM/jellykodi-rs/commit/7350bfb6a92077fbf2ff39a5f80deb1951075e64))
+
 ## [0.8.2](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.1...v0.8.2) (2026-12-29)
 
 
