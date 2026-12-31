@@ -870,6 +870,34 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<bool> {
     Ok(resync_required)
 }
 
+async fn try_clear_ipc_fence(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) -> bool {
+    match resolve_library_identity_check(client, cfg, state).await {
+        IdentityCheck::Ready => {
+            if sync_client_identity_from_map(client, cfg, state).await {
+                clear_transition_fence(client, state).await;
+                if untagged_playback_blocked(cfg) {
+                    state.set_reject_untagged_playback(true);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        IdentityCheck::Rebuild(_) => {
+            warn!("library identity changed; full sync required before clearing ipc-only fence");
+            false
+        }
+        IdentityCheck::Unresolved => {
+            warn!("library identity unresolved in ipc-only mode; keeping fence");
+            false
+        }
+    }
+}
+
 /// Maintenance loop for `--ipc-only`: recover unfinished publications and clear
 /// the identity fence only when the library identity verifies.
 pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
@@ -924,11 +952,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
             match full_sync(&client, &cfg, &state).await {
                 Ok(()) => {
                     recovery_resync_waiting = false;
-                    if sync_client_identity_from_map(&client, &cfg, &state).await {
-                        clear_transition_fence(&client, &state).await;
-                        if untagged_playback_blocked(&cfg) {
-                            state.set_reject_untagged_playback(true);
-                        }
+                    if try_clear_ipc_fence(&client, &cfg, &state).await {
                         info!(
                             "recovery full sync completed in ipc-only mode; transition fence cleared"
                         );
@@ -951,22 +975,8 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         if cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg) {
             continue;
         }
-        match resolve_library_identity_check(&client, &cfg, &state).await {
-            IdentityCheck::Ready => {
-                if sync_client_identity_from_map(&client, &cfg, &state).await {
-                    clear_transition_fence(&client, &state).await;
-                    if untagged_playback_blocked(&cfg) {
-                        state.set_reject_untagged_playback(true);
-                    }
-                    info!("library identity verified in ipc-only mode; transition fence cleared");
-                }
-            }
-            IdentityCheck::Rebuild(_) => {
-                warn!("library identity changed; full sync required before clearing ipc-only fence");
-            }
-            IdentityCheck::Unresolved => {
-                warn!("library identity unresolved in ipc-only mode; keeping fence");
-            }
+        if try_clear_ipc_fence(&client, &cfg, &state).await {
+            info!("library identity verified in ipc-only mode; transition fence cleared");
         }
     }
 }
@@ -1159,11 +1169,15 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         return;
     }
     let mut recovery_pending = false;
-    if let Err(e) = recover_unfinished_publication(&cfg) {
-        warn!("unfinished library publication recovery deferred: {e}");
-        recovery_pending = true;
-        mark_untagged_playback_blocked(&cfg);
-        state.set_library_transition_pending(true);
+    let mut recovery_resync_required = false;
+    match recover_unfinished_publication(&cfg) {
+        Ok(resync_required) => recovery_resync_required = resync_required,
+        Err(e) => {
+            warn!("unfinished library publication recovery deferred: {e}");
+            recovery_pending = true;
+            mark_untagged_playback_blocked(&cfg);
+            state.set_library_transition_pending(true);
+        }
     }
     if let Err(e) = widgets::refresh_widgets_now(&client, &state, WidgetScope::Full).await {
         warn!("initial widget refresh failed: {e}");
@@ -1218,9 +1232,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
 
     let mut force_rebuild_marker =
         cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg);
-    if recovery_pending {
+    if recovery_pending || recovery_resync_required {
         block_delta = true;
         skip_initial_delta = true;
+    }
+    if recovery_resync_required {
+        mark_untagged_playback_blocked(&cfg);
+        state.set_library_transition_pending(true);
+        state.request_resync();
     }
     if map_empty && force_rebuild_marker {
         force_identity_rebuild = true;
@@ -1243,6 +1262,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             // Keep the transition fence until the unfinished publication is
             // recovered; identity is re-verified after recovery completes.
             info!("library publication recovery pending; deferring identity check");
+        } else if recovery_resync_required {
+            info!("recovery full sync required; deferring identity check");
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
@@ -3939,6 +3960,60 @@ mod tests {
             Some(Some("srv-new".into()))
         );
         assert!(verify_endpoint_session_binding(&map_path, "srv-new", "ps-1"));
+    }
+
+    #[tokio::test]
+    async fn ipc_fence_stays_when_recovery_has_no_server_identity() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"Id":""}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "srv-old".into(),
+                user_id: "u1".into(),
+                server_url: "http://old.test".into(),
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        state.set_library_transition_pending(true);
+        assert!(!try_clear_ipc_fence(&client, &cfg, &state).await);
+        assert!(
+            state.library_transition_pending(),
+            "fence must stay when the current server identity is not verified"
+        );
+        assert_eq!(
+            MapDb::library_identity(&map_path)
+                .unwrap()
+                .unwrap()
+                .server_id,
+            "srv-old"
+        );
     }
 
     #[test]
