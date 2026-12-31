@@ -822,7 +822,9 @@ def main() -> int:
         local_home = KodiHome(local_root)
         make_myvideos150(local_root / "MyVideos150.db", repo_root)
         local_config = local_root / "config.json"
-        local_config.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        config_text = json.dumps(config, indent=2) + "\n"
+        local_config.write_text(config_text, encoding="utf-8")
+        (local_home.profile / "config.json").write_text(config_text, encoding="utf-8")
 
         ensure_lock_holder(lock_proc)
         box.scp_to(local_config, f"{run_host}/config.json")
