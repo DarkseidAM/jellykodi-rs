@@ -268,6 +268,11 @@ fn sync_client_identity_from_map(client: &JellyfinClient, cfg: &Config) -> bool 
     }
 }
 
+async fn clear_transition_fence(client: &JellyfinClient, state: &Arc<AppState>) {
+    let deferred = state.clear_transition_and_take_deferred();
+    crate::ipc::replay_deferred_terminals(deferred, client, state).await;
+}
+
 async fn resolve_library_identity_check(
     client: &JellyfinClient,
     cfg: &Config,
@@ -887,8 +892,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
                     if sync_client_identity_from_map(&client, &cfg) {
-                        state.set_library_transition_pending(false);
-                        crate::ipc::replay_deferred_terminals(&client, &state).await;
+                        clear_transition_fence(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
                         }
@@ -949,8 +953,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     force_rebuild_marker = false;
                     clear_rebuild_markers(&cfg);
                     if sync_client_identity_from_map(&client, &cfg) {
-                        state.set_library_transition_pending(false);
-                        crate::ipc::replay_deferred_terminals(&client, &state).await;
+                        clear_transition_fence(&client, &state).await;
                         if !state.is_shutting_down() && state.take_delta_pending() {
                             state.delta_notify.notify_one();
                         }
@@ -1021,8 +1024,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     transition_retry_failures = 0;
                     clear_rebuild_markers(&cfg);
                     if sync_client_identity_from_map(&client, &cfg) {
-                        state.set_library_transition_pending(false);
-                        crate::ipc::replay_deferred_terminals(&client, &state).await;
+                        clear_transition_fence(&client, &state).await;
                     } else {
                         warn!("published library identity unavailable after rebuild; deferring");
                         block_delta = true;
@@ -1185,8 +1187,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     block_delta = false;
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
-                                    state.set_library_transition_pending(false);
-                                    crate::ipc::replay_deferred_terminals(&client, &state).await;
+                                    clear_transition_fence(&client, &state).await;
                                     info!("library identity verified; resuming delta sync");
                                     state.delta_notify.notify_one();
                                 } else {
@@ -1268,8 +1269,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         .flatten()
                                         .unwrap_or_else(|| Utc::now().to_rfc3339());
                                     if sync_client_identity_from_map(&client, &cfg) {
-                                        state.set_library_transition_pending(false);
-                                        crate::ipc::replay_deferred_terminals(&client, &state).await;
+                                        clear_transition_fence(&client, &state).await;
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
                                         if state.take_delta_pending() {

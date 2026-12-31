@@ -228,6 +228,9 @@ pub struct AppState {
     /// Terminal playback events deferred while the library transition fence is
     /// set, kept with their original account key for replay after verification.
     deferred_terminals: StdMutex<Vec<(String, String)>>,
+    /// Serializes fence clearing with terminal-event deferral so a concurrent
+    /// stop cannot be queued after the queue has already been drained.
+    transition_lock: StdMutex<()>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -325,6 +328,7 @@ impl AppState {
             active_playback: StdMutex::new(None),
             latest_playback: StdMutex::new(None),
             deferred_terminals: StdMutex::new(Vec::new()),
+            transition_lock: StdMutex::new(()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -867,10 +871,19 @@ impl AppState {
         }
     }
 
-    /// Retain a terminal playback event while the identity fence is pending.
-    pub fn defer_terminal_event(&self, account_key: &str, raw: &str) {
+    /// Retain a terminal playback event if the identity fence is still set.
+    /// Returns false when the fence cleared concurrently, so the caller can
+    /// process the event normally instead of queuing it after the drain.
+    pub fn defer_terminal_if_fenced(&self, account_key: &str, raw: &str) -> bool {
         if account_key.is_empty() || raw.is_empty() {
-            return;
+            return false;
+        }
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self.library_transition_pending.load(Ordering::SeqCst) {
+            return false;
         }
         let mut deferred = self
             .deferred_terminals
@@ -880,8 +893,27 @@ impl AppState {
             deferred.remove(0);
         }
         deferred.push((account_key.to_string(), raw.to_string()));
+        true
     }
 
+    /// Clear the transition fence and atomically take any deferred terminal
+    /// events for replay after identity verification.
+    pub fn clear_transition_and_take_deferred(&self) -> Vec<(String, String)> {
+        let _guard = self
+            .transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.library_transition_pending
+            .store(false, Ordering::SeqCst);
+        std::mem::take(
+            &mut *self
+                .deferred_terminals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    #[cfg(test)]
     pub fn take_deferred_terminals(&self) -> Vec<(String, String)> {
         std::mem::take(
             &mut *self
@@ -1493,6 +1525,17 @@ mod tests {
 
         state.begin_playback("id1", "session-2");
         assert!(!state.stop_is_current("id1", "session-1"));
+    }
+
+    #[test]
+    fn defer_terminal_if_fenced_is_atomic_with_fence_clear() {
+        let state = AppState::new();
+        state.set_library_transition_pending(true);
+        assert!(state.defer_terminal_if_fenced("srv|u1", "raw"));
+        let events = state.clear_transition_and_take_deferred();
+        assert_eq!(events, vec![("srv|u1".into(), "raw".into())]);
+        assert!(!state.defer_terminal_if_fenced("srv|u1", "late"));
+        assert!(state.take_deferred_terminals().is_empty());
     }
 
     #[test]

@@ -189,8 +189,8 @@ async fn deferred_terminal_event_replays_after_verification() {
     assert_eq!(reply["ignored"], "transition_pending");
     assert!(mock.paths().is_empty());
 
-    state.set_library_transition_pending(false);
-    ipc::replay_deferred_terminals(&client, &state).await;
+    let deferred = state.clear_transition_and_take_deferred();
+    ipc::replay_deferred_terminals(deferred, &client, &state).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline
         && !mock
@@ -226,8 +226,8 @@ async fn deferred_terminal_event_is_discarded_after_account_change() {
     assert_eq!(reply["ignored"], "transition_pending");
 
     client.adopt_server_identity("srv-b");
-    state.set_library_transition_pending(false);
-    ipc::replay_deferred_terminals(&client, &state).await;
+    let deferred = state.clear_transition_and_take_deferred();
+    ipc::replay_deferred_terminals(deferred, &client, &state).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
         mock.paths().is_empty(),

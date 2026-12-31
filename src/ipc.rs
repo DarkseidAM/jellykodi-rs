@@ -256,8 +256,12 @@ pub async fn dispatch(
 /// Replay terminal playback events deferred while the library transition fence
 /// was set. Events whose account key no longer matches the verified account
 /// are dropped.
-pub async fn replay_deferred_terminals(client: &JellyfinClient, state: &Arc<AppState>) {
-    for (account_key, raw) in state.take_deferred_terminals() {
+pub async fn replay_deferred_terminals(
+    events: Vec<(String, String)>,
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+) {
+    for (account_key, raw) in events {
         if !client.account_key_matches(&account_key) {
             info!(
                 %account_key,
@@ -323,7 +327,8 @@ pub async fn handle_event(
     let terminal = matches!(event, "stopped" | "ended");
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
-    let fenced = state.library_transition_pending()
+    let transition_pending = state.library_transition_pending();
+    let fenced = transition_pending
         || stale_account
         || (account_key.is_empty() && state.reject_untagged_playback());
     if fenced {
@@ -333,12 +338,18 @@ pub async fn handle_event(
             state.set_playing(false);
             state.end_playback(&item_id, &play_session_id);
         }
+        if transition_pending
+            && terminal
+            && !stale_account
+            && !account_key.is_empty()
+            && state.defer_terminal_if_fenced(&account_key, raw)
+        {
+            // A temporary identity fence may clear with the same account;
+            // keep the terminal event for replay after verification.
+            info!(event, item_id, "ignoring account-bound playback event during library transition");
+            return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+        }
         if state.library_transition_pending() {
-            if terminal && !stale_account && !account_key.is_empty() {
-                // A temporary identity fence may clear with the same account;
-                // keep the terminal event for replay after verification.
-                state.defer_terminal_event(&account_key, raw);
-            }
             info!(event, item_id, "ignoring account-bound playback event during library transition");
             return Ok(json!({"ok": true, "ignored": "transition_pending"}));
         }
@@ -352,12 +363,15 @@ pub async fn handle_event(
             );
             return Ok(json!({"ok": true, "ignored": "stale_account"}));
         }
-        info!(
-            event,
-            item_id,
-            "ignoring untagged playback event after an account/library transition"
-        );
-        return Ok(json!({"ok": true, "ignored": "untagged_account"}));
+        if account_key.is_empty() && state.reject_untagged_playback() {
+            info!(
+                event,
+                item_id,
+                "ignoring untagged playback event after an account/library transition"
+            );
+            return Ok(json!({"ok": true, "ignored": "untagged_account"}));
+        }
+        // The fence cleared concurrently and the event is otherwise accepted.
     }
 
     match event {
