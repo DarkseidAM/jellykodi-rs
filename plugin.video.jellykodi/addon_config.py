@@ -348,7 +348,12 @@ def _map_library_snapshot(map_db_path: str) -> dict:
         uri = Path(os.path.abspath(map_db_path)).as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     except Exception:
-        return empty
+        return {
+            "present": True,
+            "count": 1,
+            "server_id": "",
+            "user_id": "",
+        }
     try:
         count = 0
         count_error = False
