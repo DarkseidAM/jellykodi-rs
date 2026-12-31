@@ -1184,6 +1184,7 @@ class SetupWizardTest(unittest.TestCase):
         lock_path = self.config_path + ".lock"
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        original = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         reached_lock = threading.Event()
         done = threading.Event()
         errors = []
@@ -1214,6 +1215,7 @@ class SetupWizardTest(unittest.TestCase):
                 before = json.loads(
                     Path(self.config_path).read_text(encoding="utf-8")
                 )
+                self.assertEqual(before, original)
                 self.assertTrue(before.get("pending_library_rebuild"))
                 acked = {
                     "server_url": "https://jf.test",
