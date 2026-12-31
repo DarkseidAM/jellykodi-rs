@@ -787,8 +787,8 @@ fn undo_video_swap(journal: &PublicationJournal) -> Result<bool> {
         match remove_database_file(&journal.target_video) {
             Ok(()) => Ok(false),
             Err(JellyError::Deferred(_)) => {
-                schema::clear_video_database_rows(&journal.target_video)?;
                 MapDb::set_meta(&journal.target_map, "needs_full_sync", "1")?;
+                schema::clear_video_database_rows(&journal.target_video)?;
                 warn!(
                     target = %journal.target_video.display(),
                     "first-time database cannot be unlinked while Kodi runs; cleared media rows in place"
@@ -832,7 +832,9 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<bool> {
     let map_live = MapDb::get_meta_strict(&cfg.map_db_path, "publication_id")?
         .as_deref()
         == Some(journal.publication_id.as_str());
-    let mut resync_required = false;
+    let mut resync_required = MapDb::get_meta_strict(&cfg.map_db_path, "needs_full_sync")?
+        .as_deref()
+        == Some("1");
     match journal.phase {
         PublicationPhase::Prepared | PublicationPhase::Rollback => {
             warn!("recovering interrupted/rolled-back library publication");
@@ -3976,8 +3978,11 @@ mod tests {
     #[tokio::test]
     async fn ipc_recovery_full_sync_keeps_fence_without_server_identity() {
         use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let public_requests = Arc::new(AtomicUsize::new(0));
+        let server_public_requests = Arc::clone(&public_requests);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -3990,6 +3995,7 @@ mod tests {
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("");
                 let body = if path.contains("/System/Info/Public") {
+                    server_public_requests.fetch_add(1, Ordering::SeqCst);
                     r#"{"Id":""}"#.to_string()
                 } else {
                     r#"{"Items":[]}"#.to_string()
@@ -4039,7 +4045,8 @@ mod tests {
         ));
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline
-            && state.last_full_sync.read().await.is_none()
+            && (state.last_full_sync.read().await.is_none()
+                || public_requests.load(Ordering::SeqCst) < 3)
         {
             tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
         }
@@ -4047,6 +4054,11 @@ mod tests {
             state.last_full_sync.read().await.is_some(),
             "recovery full sync must complete"
         );
+        assert!(
+            public_requests.load(Ordering::SeqCst) >= 3,
+            "post-sync identity check must have run"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         assert!(
             state.library_transition_pending(),
             "fence must stay without a verified server identity"
@@ -4062,24 +4074,35 @@ mod tests {
         maintenance.abort();
     }
 
-    #[test]
-    fn recovery_preserves_full_sync_requirement_when_journal_sync_fails() {
+    #[tokio::test]
+    async fn recovery_preserves_full_sync_requirement_when_journal_sync_fails() {
+        let mock = crate::testutil::spawn_mock();
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("MyVideos150.db");
         let map_path = temp.path().join("map.db");
         let journal_path = publication_journal_path(&map_path);
         {
-            let conn = rusqlite::Connection::open(&target).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE version (idVersion INTEGER PRIMARY KEY, iMajorVersion INTEGER);
-                 INSERT INTO version VALUES (150, 12);
-                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
-                 INSERT INTO movie VALUES (1);
-                 CREATE TABLE files (idFile INTEGER PRIMARY KEY);
-                 INSERT INTO files VALUES (1);",
+            let conn = schema::open_fresh_db(&target).unwrap();
+            conn.execute(
+                "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Old')",
+                [],
             )
             .unwrap();
         }
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            0,
+            &[],
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &LibraryIdentity {
+                server_id: "mock-server".into(),
+                user_id: "u1".into(),
+                server_url: mock.base.clone(),
+            },
+        )
+        .unwrap();
         let open_conn = rusqlite::Connection::open(&target).unwrap();
         let journal = PublicationJournal {
             publication_id: "first".into(),
@@ -4094,6 +4117,11 @@ mod tests {
         };
         write_publication_journal(&journal_path, &journal).unwrap();
         let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().to_path_buf(),
+            staging_dir: temp.path().join("staging"),
             map_db_path: map_path.clone(),
             ..Config::default()
         };
@@ -4117,11 +4145,18 @@ mod tests {
         let movies: i64 = conn
             .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
             .unwrap();
-        let versions: i64 = conn
-            .query_row("SELECT COUNT(*) FROM version", [], |row| row.get(0))
-            .unwrap();
         assert_eq!(movies, 0);
-        assert_eq!(versions, 1);
+        drop(conn);
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        full_sync(&client, &cfg, &state).await.unwrap();
+        assert_eq!(
+            MapDb::get_meta(&map_path, "needs_full_sync")
+                .unwrap()
+                .as_deref(),
+            Some("0"),
+            "a successful recovery full sync clears the requirement"
+        );
     }
 
     #[tokio::test]
