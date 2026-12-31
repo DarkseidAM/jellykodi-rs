@@ -173,7 +173,6 @@ pub async fn dispatch(
         };
         let account_key = parts.next().unwrap_or("");
         let admitted_key = client.account_key();
-        let admitted_library_server_id = current_library_server_id(state).await;
         if !playback_account_allowed(client, account_key) {
             info!(
                 item_id = id,
@@ -205,6 +204,7 @@ pub async fn dispatch(
                 "playback cancelled: library transition in progress".into(),
             ));
         }
+        let admitted_library_server_id = current_library_server_id(state).await;
         state.record_admitted_play_session(
             &play.play_session_id,
             &admitted_key,
@@ -931,6 +931,7 @@ mod tests {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
     );
 
     async fn spawn_gated_playback_server(include_session: bool) -> GatedPlaybackServer {
@@ -943,6 +944,8 @@ mod tests {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let seen = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
         let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_paths = Arc::clone(&paths);
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -950,6 +953,7 @@ mod tests {
                 };
                 let seen = Arc::clone(&seen);
                 let release = Arc::clone(&release);
+                let server_paths = Arc::clone(&server_paths);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -994,6 +998,10 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf);
                     let line = req.lines().next().unwrap_or("");
                     let path = line.split_whitespace().nth(1).unwrap_or("");
+                    server_paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.to_string());
                     let body = if path.contains("/PlaybackInfo") {
                         if let Some(tx) = seen.lock().await.take() {
                             let _ = tx.send(());
@@ -1019,7 +1027,7 @@ mod tests {
                 });
             }
         });
-        (format!("http://{addr}"), seen_rx, release_tx, server)
+        (format!("http://{addr}"), seen_rx, release_tx, server, paths)
     }
 
     fn playback_client(base: &str) -> JellyfinClient {
@@ -1034,7 +1042,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_identity_change_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         let old_key = client.account_key();
         assert!(old_key.starts_with("endpoint:"));
@@ -1059,7 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_untagged_identity_change_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         client.adopt_server_identity("srv-a");
         let state = AppState::new();
@@ -1081,7 +1089,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_when_transition_fence_set_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         let state = AppState::new();
         let dispatch_task = tokio::spawn({
@@ -1102,7 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_records_admission_without_play_session_id() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(false).await;
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(false).await;
         let client = playback_client(&base);
         let state = AppState::new();
         let dispatch_task = tokio::spawn({
@@ -1173,6 +1181,70 @@ mod tests {
             !playback_account_allowed(&client, &old_key),
             "alias cleared during the request must be rejected after resolution"
         );
+    }
+
+    #[tokio::test]
+    async fn play_records_identity_resolved_during_session_binding() {
+        let (base, seen_rx, release_tx, server, paths) = spawn_gated_playback_server(true).await;
+        let client = playback_client(&base);
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        let state = Arc::new(AppState::new());
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        crate::sync::schema::MapDb::set_meta(&map_path, "server_url", "http://jf.test").unwrap();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: temp.path().to_path_buf(),
+            map_db_path: map_path.clone(),
+        });
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            let line = format!("PLAY play-item - {old_key}");
+            async move { dispatch(&line, &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        crate::sync::schema::MapDb::set_library_identity(
+            &map_path,
+            &crate::sync::schema::LibraryIdentity {
+                server_id: "srv-map".into(),
+                user_id: "u1".into(),
+                server_url: "http://jf.test".into(),
+            },
+        )
+        .unwrap();
+        client.adopt_server_identity("srv-map");
+        state.bind_unbound_playback_provenance("srv-map");
+        let _ = release_tx.send(());
+        dispatch_task.await.unwrap().unwrap();
+        assert_eq!(
+            state.admitted_session_provenance("ps-1"),
+            Some((old_key.clone(), Some("srv-map".into())))
+        );
+        let stop = format!(
+            "EVENT {{\"event\":\"stopped\",\"item_id\":\"play-item\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+        );
+        dispatch(&stop, &client, &state).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && !paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/Sessions/Playing/Stopped"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/Sessions/Playing/Stopped")),
+            "bound stop must report: {:?}",
+            paths.lock().unwrap()
+        );
+        server.abort();
     }
 
     #[tokio::test]

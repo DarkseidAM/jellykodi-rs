@@ -473,7 +473,6 @@ def save_setup_result(
         both_ids_present = bool(old_server_id and new_server_id)
         same_pending_target = bool(
             old.get("pending_library_rebuild")
-            and (not old_server_id or old_server_id == new_server_id)
             and normalize_user_id(old.get("user_id") or "")
             == normalize_user_id(user_id)
             and (

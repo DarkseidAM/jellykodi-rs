@@ -805,7 +805,15 @@ async fn run_command(command: &str, flags: &BTreeMap<String, String>) -> SetupRe
         }
         "mark-rebuild" => {
             let map_db = require_flag(flags, "map-db")?;
-            MapDb::set_meta(Path::new(map_db), "force_rebuild", "1").map_err(|e| {
+            let map_path = Path::new(map_db);
+            let _swap_lock =
+                crate::sync::schema::acquire_map_swap_lock(map_path).map_err(|e| {
+                    SetupError::new(
+                        "library_write_failed",
+                        format!("Library write failed: {e}"),
+                    )
+                })?;
+            MapDb::set_meta(map_path, "force_rebuild", "1").map_err(|e| {
                 SetupError::new("library_write_failed", format!("Library write failed: {e}"))
             })?;
             print_json(&json!({"ok": true}));

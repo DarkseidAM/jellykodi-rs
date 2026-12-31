@@ -420,6 +420,7 @@ fn force_rebuild_marker_requested(cfg: &Config) -> bool {
 }
 
 fn take_force_rebuild_marker(cfg: &Config) -> bool {
+    let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
     if !force_rebuild_marker_requested(cfg) {
         return false;
     }
@@ -427,8 +428,21 @@ fn take_force_rebuild_marker(cfg: &Config) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    static FINISH_MARKER_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn finish_rebuild_markers(cfg: &Config) -> bool {
-    let requested_again = take_force_rebuild_marker(cfg);
+    let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
+    let requested_again = force_rebuild_marker_requested(cfg);
+    #[cfg(test)]
+    FINISH_MARKER_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
     clear_rebuild_markers(cfg);
     requested_again
 }
@@ -3529,6 +3543,50 @@ mod tests {
         assert_eq!(
             state.active_playback_server_id("item-1", "ps-1"),
             Some(Some("srv-new".into()))
+        );
+    }
+
+    #[test]
+    fn rebuild_request_after_finish_check_is_not_erased() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_meta(&map_path, "server_url", "https://jf.test").unwrap();
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cfg_for_finish = cfg.clone();
+        let finish = std::thread::spawn(move || {
+            FINISH_MARKER_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let _ = checked_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                }));
+            });
+            let result = finish_rebuild_markers(&cfg_for_finish);
+            FINISH_MARKER_HOOK.with(|slot| *slot.borrow_mut() = None);
+            result
+        });
+        checked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let map_for_mark = map_path.clone();
+        let mark = std::thread::spawn(move || {
+            let _lock = schema::acquire_map_swap_lock(&map_for_mark).unwrap();
+            MapDb::set_meta(&map_for_mark, "force_rebuild", "1").unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        assert!(!finish.join().unwrap());
+        mark.join().unwrap();
+        assert_eq!(
+            MapDb::get_meta(&map_path, "force_rebuild")
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "a request blocked on the swap lock must land after the finish clear"
         );
     }
 

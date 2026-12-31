@@ -2412,7 +2412,7 @@ pub fn acquire_map_read_guard(map_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
+pub(crate) fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
     let lock_path = map_swap_lock_path(map_path);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -2451,11 +2451,19 @@ pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Resul
     // Flush committed WAL frames into the live map before deleting sidecars so
     // a failed rename cannot discard them.
     checkpoint_map_for_publication(target)?;
+    let pending_force_rebuild = MapDb::get_meta(target, "force_rebuild")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
     // Remove stale sidecars before the rename so old WAL frames can never be
     // associated with the newly installed map file.
     remove_db_sidecars(target);
     std::fs::rename(staging, target)?;
     remove_db_sidecars(target);
+    if pending_force_rebuild {
+        let _ = MapDb::set_meta(target, "force_rebuild", "1");
+    }
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = std::fs::File::open(parent)
     {
@@ -6507,6 +6515,7 @@ mod tests {
         assert!(publish_staged_file(&missing, &live).is_err());
         assert!(MapDb::lookup(&live, "old").unwrap().is_some());
 
+        MapDb::set_meta(&live, "force_rebuild", "1").unwrap();
         publish_staged_file(&staging, &live).unwrap();
         assert!(MapDb::lookup(&live, "old").unwrap().is_none());
         assert!(MapDb::lookup(&live, "new").unwrap().is_some());
@@ -6517,6 +6526,11 @@ mod tests {
         assert_eq!(
             MapDb::get_meta(&live, "publication_id").unwrap().as_deref(),
             Some("pub-test")
+        );
+        assert_eq!(
+            MapDb::get_meta(&live, "force_rebuild").unwrap().as_deref(),
+            Some("1"),
+            "a rebuild request made before publication must survive the map swap"
         );
     }
 
