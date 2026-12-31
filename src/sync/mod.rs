@@ -2015,25 +2015,24 @@ async fn full_sync_inner(
             warn!("jellyfin preflight ping failed: {e}");
         }
     }
-    let library_identity = match identity {
-        Some(identity) => Some(identity),
-        None => match client.public_server_info().await {
-            Ok(info) if !info.id.is_empty() => Some(LibraryIdentity {
-                server_id: info.id,
+    let probed_identity = match client.public_server_info().await {
+        Ok(info) if !info.id.is_empty() => Some(LibraryIdentity {
+            server_id: info.id,
+            user_id: cfg.user_id.clone(),
+            server_url: cfg.server_url.clone(),
+        }),
+        Ok(_) | Err(_) => None,
+    };
+    let library_identity = probed_identity.or(identity).or_else(|| {
+        cfg.server_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|server_id| LibraryIdentity {
+                server_id: server_id.to_string(),
                 user_id: cfg.user_id.clone(),
                 server_url: cfg.server_url.clone(),
-            }),
-            Ok(_) | Err(_) => cfg
-                .server_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|server_id| LibraryIdentity {
-                    server_id: server_id.to_string(),
-                    user_id: cfg.user_id.clone(),
-                    server_url: cfg.server_url.clone(),
-                }),
-        },
-    };
+            })
+    });
     if force_rebuild && library_identity.is_none() {
         return Err(JellyError::Offline);
     }

@@ -212,6 +212,39 @@ async fn deferred_terminal_event_replays_after_verification() {
 }
 
 #[tokio::test]
+async fn deferred_untagged_terminal_event_keeps_admitted_account_key() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let key = client.account_key();
+    state.record_admitted_play_session("ps-1", &key, None);
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    state.set_reject_untagged_playback(true);
+    state.set_library_transition_pending(true);
+    let line = "EVENT {\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0}";
+    let reply = ipc::dispatch(line, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+    let deferred = state.clear_transition_and_take_deferred();
+    ipc::replay_deferred_terminals(deferred, &client, &state).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "deferred untagged stop must report after replay: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
 async fn deferred_terminal_replay_preserves_newer_playing_state() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);

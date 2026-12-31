@@ -761,11 +761,32 @@ def _notify_action(command: str, ok_text: str) -> None:
 
 def _apply_server_settings() -> None:
     try:
-        addon_config.apply_addon_settings(addon=ADDON, invalidate_token_cache=True)
+        def _confirm_rebuild() -> bool:
+            return bool(
+                xbmcgui.Dialog().yesno(
+                    "JellyKodi",
+                    "Existing library belongs to another server or user. "
+                    "The current Kodi library and map are left in place until a "
+                    "full resync from the new server succeeds.\n\nContinue?",
+                )
+            )
+
+        addon_config.apply_addon_settings(
+            addon=ADDON,
+            invalidate_token_cache=True,
+            confirm_rebuild=_confirm_rebuild,
+        )
         addon_config.request_restart(ADDON)
         xbmcgui.Dialog().notification(
             "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
         )
+    except addon_config.RebuildConfirmationCancelled:
+        try:
+            xbmcgui.Dialog().notification(
+                "JellyKodi", "Server settings not changed", xbmcgui.NOTIFICATION_INFO, 3000
+            )
+        except Exception:
+            pass
     except Exception as exc:
         try:
             xbmcgui.Dialog().notification(

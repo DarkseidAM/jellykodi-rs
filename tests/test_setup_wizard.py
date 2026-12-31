@@ -672,6 +672,8 @@ class SetupWizardTest(unittest.TestCase):
         self.assertNotIn("pending_library_rebuild", cfg)
 
         conn = sqlite3.connect(map_path)
+        conn.execute("CREATE TABLE IF NOT EXISTS map (jellyfin_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT OR REPLACE INTO map (jellyfin_id) VALUES ('m1')")
         conn.executemany(
             "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
             [("server_id", "srv-1"), ("user_id", "u1")],
@@ -679,8 +681,53 @@ class SetupWizardTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.settings["user_id"] = "u2"
-        cfg = self.config_store.build_addon_config(self.addon)
+        with self.assertRaises(self.config_store.RebuildConfirmationRequired):
+            self.config_store.build_addon_config(self.addon)
+        with self.assertRaises(self.config_store.RebuildConfirmationCancelled):
+            self.config_store.build_addon_config(
+                self.addon, confirm_rebuild=lambda: False
+            )
+        cfg = self.config_store.build_addon_config(
+            self.addon, confirm_rebuild=lambda: True
+        )
+        self.assertTrue(cfg.get("pending_library_rebuild"))
+        self.assertTrue(cfg.get("pending_library_rebuild_generation"))
+
+    def test_apply_settings_url_change_same_server_skips_confirmation(self):
+        import sqlite3
+
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "device_id": "dev",
+            }
+        )
+        map_path = os.path.join(self.profile, "jellykodi_map.db")
+        conn = sqlite3.connect(map_path)
+        conn.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+        conn.execute("CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO map (jellyfin_id) VALUES ('m1')")
+        conn.executemany(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+            [("server_id", "srv-1"), ("user_id", "u1")],
+        )
+        conn.commit()
+        conn.close()
+        self.settings["server_url"] = "https://jf-new.test"
+        self.settings["user_id"] = "u1"
+        with patch.object(self.config_store, "_probe_server_id", return_value="srv-1"):
+            cfg = self.config_store.build_addon_config(self.addon)
         self.assertNotIn("pending_library_rebuild", cfg)
+        with patch.object(self.config_store, "_probe_server_id", return_value="srv-2"):
+            with self.assertRaises(self.config_store.RebuildConfirmationRequired):
+                self.config_store.build_addon_config(self.addon)
+            cfg = self.config_store.build_addon_config(
+                self.addon, confirm_rebuild=lambda: True
+            )
+        self.assertTrue(cfg.get("pending_library_rebuild"))
 
     def test_wizard_confirms_account_change_when_map_missing(self):
         self.config_store.write_config(

@@ -131,6 +131,20 @@ fn playback_account_allowed(client: &JellyfinClient, account_key: &str) -> bool 
     account_key.is_empty() || client.account_key_matches(account_key)
 }
 
+fn event_with_account_key(raw: &str, account_key: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return raw.to_string();
+    };
+    object.insert(
+        "account_key".to_string(),
+        serde_json::Value::String(account_key.to_string()),
+    );
+    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
+}
+
 async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
     let paths = state.library_paths.read().await.clone()?;
     let map_path = paths.map_db_path;
@@ -499,7 +513,10 @@ async fn handle_event_inner(
                 && terminal
                 && !stale_account
                 && !account_key.is_empty()
-                && state.defer_terminal_if_fenced(&account_key, raw)
+                && state.defer_terminal_if_fenced(
+                    &account_key,
+                    &event_with_account_key(raw, &account_key),
+                )
             {
                 // A temporary identity fence may clear with the same account;
                 // keep the terminal event for replay after verification.
@@ -615,7 +632,7 @@ async fn handle_event_inner(
                 let pm = play_method.clone();
                 let nmt = next_media_type.clone();
                 let account_key_for_task = account_key.clone();
-                let raw_event = raw.to_string();
+                let raw_event = event_with_account_key(raw, &admitted_key);
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -829,6 +846,7 @@ async fn handle_event_inner(
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
+                    drop(_map_guard);
                     drop(_stop);
                     s.release_stop_gate(&iid, &gate).await;
                     if needs_delta_retry {

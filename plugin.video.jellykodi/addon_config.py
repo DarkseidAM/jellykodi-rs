@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import uuid
 from contextlib import contextmanager
 from urllib.parse import urlparse
@@ -55,6 +56,14 @@ def daemon_log_path(addon=None) -> str:
 
 class ConfigError(Exception):
     """Raised when an existing config.json cannot be read or parsed."""
+
+
+class RebuildConfirmationRequired(Exception):
+    """Raised when a manual identity change needs rebuild confirmation."""
+
+
+class RebuildConfirmationCancelled(Exception):
+    """Raised when the user declines the rebuild confirmation."""
 
 
 def load_config(path: str | None = None, addon=None) -> dict:
@@ -328,9 +337,10 @@ def _apply_settings_to_addon(addon, server_url: str, user_id: str, username: str
             pass
 
 
-def _map_has_library_identity(map_db_path: str) -> bool:
+def _map_library_snapshot(map_db_path: str) -> dict:
+    empty = {"present": False, "count": 0, "server_id": "", "user_id": ""}
     if not map_db_path or not os.path.isfile(map_db_path):
-        return False
+        return empty
     try:
         import sqlite3
         from pathlib import Path
@@ -338,21 +348,61 @@ def _map_has_library_identity(map_db_path: str) -> bool:
         uri = Path(os.path.abspath(map_db_path)).as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     except Exception:
-        return False
+        return empty
     try:
+        try:
+            count = int(conn.execute("SELECT COUNT(*) FROM map").fetchone()[0] or 0)
+        except Exception:
+            count = 0
         rows = dict(
             conn.execute(
                 "SELECT k, v FROM meta WHERE k IN ('server_id', 'user_id')"
             ).fetchall()
         )
+        return {
+            "present": True,
+            "count": count,
+            "server_id": str(rows.get("server_id") or ""),
+            "user_id": str(rows.get("user_id") or ""),
+        }
     except Exception:
-        return False
+        return {"present": True, "count": 0, "server_id": "", "user_id": ""}
     finally:
         conn.close()
-    return bool(rows.get("server_id") and rows.get("user_id"))
 
 
-def build_addon_config(addon=None) -> dict:
+def _map_has_library_identity(map_db_path: str) -> bool:
+    snapshot = _map_library_snapshot(map_db_path)
+    return bool(snapshot.get("server_id") and snapshot.get("user_id"))
+
+
+def _probe_server_id(url: str, timeout: float = 8.0) -> str:
+    try:
+        proc = subprocess.run(
+            [binary_path(), "setup", "probe", "--url", url],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:
+        return ""
+    lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+    if proc.returncode != 0 or not lines:
+        return ""
+    try:
+        payload = json.loads(lines[-1])
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    server = payload.get("server")
+    if not isinstance(server, dict):
+        return ""
+    return str(server.get("id") or "")
+
+
+def build_addon_config(addon=None, confirm_rebuild=None) -> dict:
     addon = _addon(addon)
     path = config_path(addon)
     cfg = load_config(path, addon)
@@ -373,24 +423,43 @@ def build_addon_config(addon=None) -> dict:
     cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
     for key, value in _infra_defaults(addon).items():
         cfg.setdefault(key, value)
-    if (
-        previous_complete
-        and (
-            previous_url != server
-            or normalize_user_id(previous_user) != normalize_user_id(user_id)
-        )
-        and not _map_has_library_identity(cfg.get("map_db_path") or "")
-    ):
+    changed_url = previous_complete and previous_url != server
+    changed_user = previous_complete and (
+        normalize_user_id(previous_user) != normalize_user_id(user_id)
+    )
+    snapshot = _map_library_snapshot(cfg.get("map_db_path") or "")
+    has_identity = bool(snapshot.get("server_id") and snapshot.get("user_id"))
+    populated = bool(snapshot.get("present") and int(snapshot.get("count") or 0) > 0)
+    if (changed_url or changed_user) and not has_identity:
         cfg["pending_library_rebuild"] = True
         cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
+    elif (changed_url or changed_user) and has_identity:
+        stored_server = str(snapshot.get("server_id") or "")
+        stored_user = str(snapshot.get("user_id") or "")
+        identity_changed = normalize_user_id(stored_user) != normalize_user_id(
+            user_id
+        )
+        if changed_url:
+            probed = _probe_server_id(server)
+            if not probed or probed != stored_server:
+                identity_changed = True
+        if identity_changed and populated:
+            if confirm_rebuild is None:
+                raise RebuildConfirmationRequired()
+            if not confirm_rebuild():
+                raise RebuildConfirmationCancelled()
+            cfg["pending_library_rebuild"] = True
+            cfg["pending_library_rebuild_generation"] = uuid.uuid4().hex
     return cfg
 
 
-def apply_addon_settings(addon=None, invalidate_token_cache: bool = True) -> dict:
+def apply_addon_settings(
+    addon=None, invalidate_token_cache: bool = True, confirm_rebuild=None
+) -> dict:
     addon = _addon(addon)
     path = config_path(addon)
     with _config_lock(path):
-        cfg = build_addon_config(addon)
+        cfg = build_addon_config(addon, confirm_rebuild=confirm_rebuild)
         _write_config_unlocked(cfg, path)
         if invalidate_token_cache:
             remove_token_cache(addon, cfg)
