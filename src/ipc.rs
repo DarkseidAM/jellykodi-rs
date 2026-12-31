@@ -131,6 +131,20 @@ fn playback_account_allowed(client: &JellyfinClient, account_key: &str) -> bool 
     account_key.is_empty() || client.account_key_matches(account_key)
 }
 
+async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
+    let paths = state.library_paths.read().await.clone()?;
+    let map_path = paths.map_db_path;
+    tokio::task::spawn_blocking(move || {
+        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
+        crate::sync::schema::MapDb::library_identity(&map_path)
+    })
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .flatten()
+    .map(|identity| identity.server_id)
+}
+
 pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
@@ -159,6 +173,7 @@ pub async fn dispatch(
         };
         let account_key = parts.next().unwrap_or("");
         let admitted_key = client.account_key();
+        let admitted_library_server_id = current_library_server_id(state).await;
         if !playback_account_allowed(client, account_key) {
             info!(
                 item_id = id,
@@ -190,7 +205,11 @@ pub async fn dispatch(
                 "playback cancelled: library transition in progress".into(),
             ));
         }
-        state.record_admitted_play_session(id, &play.play_session_id, &admitted_key);
+        state.record_admitted_play_session(
+            &play.play_session_id,
+            &admitted_key,
+            admitted_library_server_id.as_deref(),
+        );
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -359,10 +378,11 @@ async fn handle_event_inner(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let admitted_provenance = state.admitted_session_provenance(&play_session_id);
     if account_key.is_empty()
-        && let Some(admitted) = state.admitted_session_account_key(&item_id, &play_session_id)
+        && let Some((admitted, _)) = &admitted_provenance
     {
-        account_key = admitted;
+        account_key = admitted.clone();
     }
 
     info!(
@@ -370,7 +390,14 @@ async fn handle_event_inner(
     );
 
     let terminal = matches!(event, "stopped" | "ended");
-    let admitted_key = client.account_key();
+    let (admitted_key, provenance_server_id) = match admitted_provenance {
+        Some((key, server_id)) => (key, Some(server_id)),
+        None => (client.account_key(), None),
+    };
+    let admitted_library_server_id = match provenance_server_id {
+        Some(server_id) => server_id,
+        None => current_library_server_id(state).await,
+    };
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
     let transition_pending = state.library_transition_pending();
@@ -492,20 +519,6 @@ async fn handle_event_inner(
             }
         }
         "stopped" | "ended" => {
-            let admitted_library_server_id = match state.library_paths.read().await.clone() {
-                Some(paths) => {
-                    let map_path = paths.map_db_path;
-                    tokio::task::spawn_blocking(move || {
-                        crate::sync::schema::MapDb::library_identity(&map_path)
-                    })
-                    .await
-                    .ok()
-                    .and_then(|result| result.ok())
-                    .flatten()
-                    .map(|identity| identity.server_id)
-                }
-                None => None,
-            };
             if !replay {
                 state.end_playback_session(&item_id, &play_session_id);
             }
@@ -992,11 +1005,16 @@ mod tests {
         seen_rx.await.unwrap();
         let _ = release_tx.send(());
         let play = dispatch_task.await.unwrap().unwrap();
-        assert_eq!(play["play_session_id"], "");
-        assert_eq!(
-            state.admitted_session_account_key("play-item", ""),
-            Some(client.account_key())
+        let session_id = play["play_session_id"].as_str().unwrap();
+        assert!(
+            session_id.starts_with("local-"),
+            "missing PlaySessionId must get a local session id: {play}"
         );
+        let (key, server_id) = state
+            .admitted_session_provenance(session_id)
+            .expect("admission recorded under generated session id");
+        assert_eq!(key, client.account_key());
+        assert_eq!(server_id, None);
         server.abort();
     }
 

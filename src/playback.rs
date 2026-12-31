@@ -177,7 +177,10 @@ pub async fn resolve_play(
     let info = info_res?;
     let (intro_start_secs, intro_end_secs) = intro_lookup.unwrap_or((0, 0));
 
-    let play_session_id = info.play_session_id.unwrap_or_default();
+    let play_session_id = info
+        .play_session_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("local-{}", uuid::Uuid::new_v4().simple()));
 
     let source = pick_source(&info.media_sources, source_id)
         .ok_or_else(|| JellyError::Api("PlaybackInfo returned no MediaSources".into()))?;

@@ -203,6 +203,12 @@ pub struct StatusSnapshot {
     pub needs_restart: bool,
 }
 
+struct AdmittedPlaySession {
+    session_id: String,
+    account_key: String,
+    library_server_id: Option<String>,
+}
+
 pub struct AppState {
     pub online: AtomicBool,
     pub playing: AtomicBool,
@@ -233,9 +239,8 @@ pub struct AppState {
     transition_lock: StdMutex<()>,
     /// Serializes updates to the active playback session and `playing` flag.
     playback_lock: StdMutex<()>,
-    /// Play sessions issued by PLAY mapped to the account key at admission, so
-    /// untagged events from an admitted session can be attributed safely.
-    admitted_sessions: StdMutex<Vec<(String, String, String)>>,
+    /// Play sessions issued by PLAY mapped to their admission provenance.
+    admitted_sessions: StdMutex<Vec<AdmittedPlaySession>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -842,36 +847,32 @@ impl AppState {
 
     pub fn record_admitted_play_session(
         &self,
-        item_id: &str,
         session_id: &str,
         account_key: &str,
+        library_server_id: Option<&str>,
     ) {
-        if account_key.is_empty() || (item_id.is_empty() && session_id.is_empty()) {
+        if account_key.is_empty() || session_id.is_empty() {
             return;
         }
         let mut sessions = self
             .admitted_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if session_id.is_empty() {
-            sessions.retain(|(item, session, _)| !(session.is_empty() && item == item_id));
-        }
         if sessions.len() >= 32 {
             sessions.remove(0);
         }
-        sessions.push((
-            item_id.to_string(),
-            session_id.to_string(),
-            account_key.to_string(),
-        ));
+        sessions.push(AdmittedPlaySession {
+            session_id: session_id.to_string(),
+            account_key: account_key.to_string(),
+            library_server_id: library_server_id.map(str::to_string),
+        });
     }
 
-    pub fn admitted_session_account_key(
+    pub fn admitted_session_provenance(
         &self,
-        item_id: &str,
         session_id: &str,
-    ) -> Option<String> {
-        if item_id.is_empty() && session_id.is_empty() {
+    ) -> Option<(String, Option<String>)> {
+        if session_id.is_empty() {
             return None;
         }
         self.admitted_sessions
@@ -879,14 +880,8 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .rev()
-            .find(|(admitted_item, admitted_session, _)| {
-                if session_id.is_empty() {
-                    admitted_session.is_empty() && admitted_item == item_id
-                } else {
-                    admitted_session == session_id
-                }
-            })
-            .map(|(_, _, key)| key.clone())
+            .find(|session| session.session_id == session_id)
+            .map(|session| (session.account_key.clone(), session.library_server_id.clone()))
     }
 
     /// Atomically record a new playback session and mark playback active.

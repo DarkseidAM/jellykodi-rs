@@ -333,7 +333,7 @@ fn seed_library_fixture(
 async fn untagged_started_for_admitted_session_is_tracked_during_fence() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
-    state.record_admitted_play_session("list-movie", "ps-admitted", &client.account_key());
+    state.record_admitted_play_session("ps-admitted", &client.account_key(), None);
     state.set_library_transition_pending(true);
     let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-admitted\",\"pos\":0.0,\"duration\":10.0}";
     let reply = ipc::dispatch(started, &client, &state).await.unwrap();
@@ -347,45 +347,38 @@ async fn untagged_started_for_admitted_session_is_tracked_during_fence() {
 }
 
 #[tokio::test]
-async fn untagged_started_with_empty_session_for_admitted_item_is_tracked() {
+async fn untagged_started_without_session_id_is_rejected_as_ambiguous() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
-    state.record_admitted_play_session("list-movie", "", &client.account_key());
     state.set_library_transition_pending(true);
     let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"\",\"pos\":0.0,\"duration\":10.0}";
     let reply = ipc::dispatch(started, &client, &state).await.unwrap();
-    assert!(reply.get("ignored").is_none(), "{reply}");
-    assert!(state.is_playing());
-    assert!(
-        mock.paths().iter().any(|p| p.contains("/Sessions/Playing")),
-        "admitted untagged started must be reported: {:?}",
-        mock.paths()
-    );
+    assert!(reply.get("ignored").is_some(), "{reply}");
+    assert!(!state.is_playing());
+    assert!(mock.paths().is_empty());
 }
 
 #[tokio::test]
-async fn repeated_empty_session_admissions_use_latest_account() {
+async fn repeated_admissions_use_per_session_provenance() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
     client.adopt_server_identity("srv-a");
     let old_key = client.account_key();
-    state.record_admitted_play_session("list-movie", "", &old_key);
+    state.record_admitted_play_session("local-a", &old_key, Some("srv-a"));
     client.adopt_server_identity("srv-b");
     let new_key = client.account_key();
-    state.record_admitted_play_session("list-movie", "", &new_key);
+    state.record_admitted_play_session("local-b", &new_key, Some("srv-b"));
     state.set_library_transition_pending(true);
 
-    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"\",\"pos\":0.0,\"duration\":10.0}";
+    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"local-b\",\"pos\":0.0,\"duration\":10.0}";
     let reply = ipc::dispatch(started, &client, &state).await.unwrap();
     assert!(reply.get("ignored").is_none(), "{reply}");
     assert!(state.is_playing());
 
-    // A delayed tagged event from the superseded admission is still rejected.
+    // A delayed untagged event from the superseded admission is rejected.
     state.set_library_transition_pending(false);
-    let delayed = format!(
-        "EVENT {{\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
-    );
-    let delayed_reply = ipc::dispatch(&delayed, &client, &state).await.unwrap();
+    let delayed = "EVENT {\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"local-a\",\"pos\":1.0,\"duration\":10.0}";
+    let delayed_reply = ipc::dispatch(delayed, &client, &state).await.unwrap();
     assert_eq!(delayed_reply["ignored"], "stale_account");
 }
 
@@ -394,7 +387,7 @@ async fn untagged_started_for_admitted_session_is_rejected_after_account_change(
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
     client.adopt_server_identity("srv-old");
-    state.record_admitted_play_session("list-movie", "ps-old", &client.account_key());
+    state.record_admitted_play_session("ps-old", &client.account_key(), Some("srv-old"));
     client.adopt_server_identity("srv-new");
     state.set_library_transition_pending(true);
     let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":0.0,\"duration\":10.0}";
