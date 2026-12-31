@@ -211,6 +211,50 @@ async fn deferred_terminal_event_replays_after_verification() {
 }
 
 #[tokio::test]
+async fn deferred_terminal_replay_preserves_newer_playing_state() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    let key = client.account_key();
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    state.set_library_transition_pending(true);
+    let stopped = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    let reply = ipc::dispatch(&stopped, &client, &state).await.unwrap();
+    assert_eq!(reply["ignored"], "transition_pending");
+    let deferred = state.clear_transition_and_take_deferred();
+
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-2\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert!(state.is_playing());
+
+    ipc::replay_deferred_terminals(deferred, &client, &state).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "deferred terminal must still report: {:?}",
+        mock.paths()
+    );
+    assert!(
+        state.is_playing(),
+        "replaying an old terminal must not clear newer playback state"
+    );
+}
+
+#[tokio::test]
 async fn deferred_terminal_event_is_discarded_after_account_change() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);

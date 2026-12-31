@@ -215,6 +215,23 @@ class ResolvePlaybackTest(KodiTest):
         )
         self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
 
+    def test_resolve_play_accepts_endpoint_alias_for_canonical_key(self):
+        self.play["account_key"] = "srv|u1"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = (
+            "?account_key=endpoint%3Ahttp%3A%2F%2Fjf.test%7Cu1"
+            "&auto_version=true&resume=false"
+        )
+        self.default.resolve_play("current")
+        self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
+
+    def test_resolve_play_rejects_different_canonical_server(self):
+        self.play["account_key"] = "srv-new|u1"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = "?account_key=srv-old%7Cu1&auto_version=true&resume=false"
+        self.default.resolve_play("current")
+        self.plugin.setResolvedUrl.assert_called_once_with(42, False, self.list_item)
+
     def test_upnext_payload_carries_account_key(self):
         self.play["account_key"] = "srv|u1"
         self.play["next_episode"] = {"id": "next", "series_name": "Show"}

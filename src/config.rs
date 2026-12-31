@@ -309,18 +309,18 @@ impl Config {
             let mut file = options.open(&tmp)?;
             std::io::Write::write_all(&mut file, &data)?;
             file.sync_all()?;
+            // Keep the original config mtime so a refreshed token_cache written
+            // after the config was loaded remains "fresh" on the next restart.
+            // Set it while the temp file is still writable, before read-only
+            // permissions are applied and it is renamed into place.
+            if let Some(modified) = original_modified {
+                let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
+            }
             drop(file);
             if let Some(meta) = original_metadata.as_ref() {
                 let _ = std::fs::set_permissions(&tmp, meta.permissions());
             }
             std::fs::rename(&tmp, path)?;
-            // Keep the original config mtime so a refreshed token_cache written
-            // after the config was loaded remains "fresh" on the next restart.
-            if let Some(modified) = original_modified
-                && let Ok(file) = std::fs::OpenOptions::new().write(true).open(path)
-            {
-                let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
-            }
             if let Ok(dir) = std::fs::File::open(parent) {
                 let _ = dir.sync_all();
             }
@@ -603,6 +603,11 @@ mod tests {
             .unwrap();
         drop(file);
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.pending_library_rebuild);
         loaded.clear_pending_library_rebuild().unwrap();

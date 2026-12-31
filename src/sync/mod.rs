@@ -749,6 +749,10 @@ fn commit_library_pair(
                 "map publish failed after video swap ({map_err}); journal removal failed ({remove_err}); recovery pending"
             )));
         }
+        if matches!(map_err, JellyError::Deferred(_)) {
+            warn!("map publish deferred after video swap ({map_err}); restored previous library");
+            return Err(map_err);
+        }
         warn!("map publish failed after video swap ({map_err}); restored previous library");
         return Err(JellyError::Other(format!(
             "map publish failed after video swap: {map_err}"

@@ -2432,10 +2432,33 @@ fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+fn checkpoint_map_for_publication(target: &Path) -> Result<()> {
+    if !target.try_exists()? {
+        return Ok(());
+    }
+    let conn = Connection::open(target)?;
+    conn.busy_timeout(std::time::Duration::from_secs(1))?;
+    let (busy, _log, _checkpointed): (i64, i64, i64) = conn.query_row(
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if busy != 0 {
+        return Err(JellyError::Deferred(format!(
+            "map database {} WAL checkpoint is busy; deferring publication",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Publish a staged replacement file over `target` with one atomic rename.
 /// The previous file remains at `target` if the rename fails.
 pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
     let _map_swap = acquire_map_swap_lock(target)?;
+    // Flush committed WAL frames into the live map before deleting sidecars so
+    // a failed rename cannot discard them.
+    checkpoint_map_for_publication(target)?;
     // Remove stale sidecars before the rename so old WAL frames can never be
     // associated with the newly installed map file.
     remove_db_sidecars(target);
@@ -7324,14 +7347,53 @@ mod tests {
     }
 
     #[test]
+    fn publish_staged_file_defers_when_map_wal_checkpoint_is_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("jellykodi_map.db");
+        let staging = temp.path().join("map-staging.db");
+        let writer = Connection::open(&map_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO meta VALUES ('k', 'v');",
+            )
+            .unwrap();
+        let reader = Connection::open(&map_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM meta;")
+            .unwrap();
+        std::fs::write(&staging, b"new-map").unwrap();
+
+        let err = publish_staged_file(&staging, &map_path).unwrap_err();
+        assert!(matches!(err, JellyError::Deferred(_)), "{err}");
+        assert!(staging.exists());
+        let wal_path = temp.path().join("jellykodi_map.db-wal");
+        assert!(wal_path.exists(), "sidecars must not be removed on deferral");
+
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        drop(writer);
+        publish_staged_file(&staging, &map_path).unwrap();
+        assert_eq!(std::fs::read(&map_path).unwrap(), b"new-map");
+    }
+
+    #[test]
     fn publish_staged_file_waits_for_map_readers_and_removes_stale_wal() {
         let temp = tempfile::tempdir().unwrap();
         let map_path = temp.path().join("jellykodi_map.db");
         let staging = temp.path().join("map-staging.db");
         let wal_path = temp.path().join("jellykodi_map.db-wal");
-        std::fs::write(&map_path, b"old-map").unwrap();
+        let writer = Connection::open(&map_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO meta VALUES ('k', 'v');",
+            )
+            .unwrap();
+        assert!(wal_path.exists());
         std::fs::write(&staging, b"new-map").unwrap();
-        std::fs::write(&wal_path, b"stale-wal").unwrap();
 
         let reader = acquire_map_read_guard(&map_path).unwrap();
         let map_for_thread = map_path.clone();
@@ -7352,6 +7414,7 @@ mod tests {
                 .unwrap()
         );
         handle.join().unwrap();
+        drop(writer);
         assert_eq!(std::fs::read(&map_path).unwrap(), b"new-map");
         assert!(!wal_path.exists());
     }

@@ -276,7 +276,7 @@ pub async fn replay_deferred_terminals(
             );
             continue;
         }
-        if let Err(e) = handle_event(&raw, client, state).await {
+        if let Err(e) = handle_event_inner(&raw, client, state, true).await {
             warn!("deferred playback event replay failed: {e}");
         }
     }
@@ -286,6 +286,15 @@ pub async fn handle_event(
     raw: &str,
     client: &JellyfinClient,
     state: &Arc<AppState>,
+) -> Result<serde_json::Value> {
+    handle_event_inner(raw, client, state, false).await
+}
+
+async fn handle_event_inner(
+    raw: &str,
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+    replay: bool,
 ) -> Result<serde_json::Value> {
     let v: serde_json::Value = serde_json::from_str(raw)?;
     let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
@@ -437,9 +446,13 @@ pub async fn handle_event(
             }
         }
         "stopped" | "ended" => {
-            state.set_playing(false);
+            if !replay {
+                state.set_playing(false);
+            }
             if !item_id.is_empty() {
-                state.end_playback(&item_id, &play_session_id);
+                if !replay {
+                    state.end_playback(&item_id, &play_session_id);
+                }
                 // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
                 // A stop from a session that a newer `started` superseded must not
                 // take over the widget cache.

@@ -396,6 +396,22 @@ def _sticky_play_url(
     )
 
 
+def _account_keys_match(source: str, current: str) -> bool:
+    if source == current:
+        return True
+    if not source or not current:
+        return False
+    source_identity, _, source_user = source.rpartition("|")
+    current_identity, _, current_user = current.rpartition("|")
+    if not source_identity or not current_identity:
+        return False
+    if not source_user or source_user != current_user:
+        return False
+    return source_identity.startswith("endpoint:") or current_identity.startswith(
+        "endpoint:"
+    )
+
+
 def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: str) -> str:
     nxt = play.get("next_episode") or {}
     if not isinstance(nxt, dict) or not nxt.get("id"):
@@ -480,7 +496,7 @@ def resolve_play(item_id: str) -> None:
     if (
         source_account_key
         and current_account_key
-        and source_account_key != current_account_key
+        and not _account_keys_match(source_account_key, current_account_key)
     ):
         xbmc.log(
             f"[jellykodi] resolve_play rejected stale account source={source_account_key} current={current_account_key}",
