@@ -311,6 +311,16 @@ impl JellyfinClient {
     /// endpoint fallback keeps the previous fallback key valid for accepted
     /// playback sessions; a real server identity change clears aliases.
     pub fn adopt_server_identity(&self, server_id: &str) {
+        self.adopt_server_identity_with_alias(server_id, true);
+    }
+
+    /// Startup adoption retains the endpoint fallback alias only when the
+    /// stored library identity confirms the same server.
+    pub fn adopt_startup_server_identity(&self, server_id: &str, same_stored_library: bool) {
+        self.adopt_server_identity_with_alias(server_id, same_stored_library);
+    }
+
+    fn adopt_server_identity_with_alias(&self, server_id: &str, retain_endpoint_alias: bool) {
         if server_id.is_empty() {
             return;
         }
@@ -326,7 +336,10 @@ impl JellyfinClient {
                 .account_key_aliases
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if previous.is_none() && self.configured_server_id.is_none() {
+            if retain_endpoint_alias
+                && previous.is_none()
+                && self.configured_server_id.is_none()
+            {
                 if aliases.len() >= 4 {
                     aliases.remove(0);
                 }
@@ -1299,6 +1312,26 @@ mod tests {
         assert!(formats.contains(&("pgssub".into(), "Embed".into())));
         assert!(formats.contains(&("subrip".into(), "Embed".into())));
         assert!(formats.contains(&("dvdsub".into(), "Embed".into())));
+    }
+
+    #[test]
+    fn startup_adoption_retains_endpoint_alias_only_for_same_stored_library() {
+        let base = Config {
+            access_token: "tok".into(),
+            user_id: "u1".into(),
+            ..Config::default()
+        };
+        let fresh = JellyfinClient::new(&base).unwrap();
+        let endpoint_key = fresh.account_key();
+        fresh.adopt_startup_server_identity("srv-b", false);
+        assert_eq!(fresh.account_key(), "srv-b|u1");
+        assert!(!fresh.account_key_matches(&endpoint_key));
+
+        let same = JellyfinClient::new(&base).unwrap();
+        let endpoint_key = same.account_key();
+        same.adopt_startup_server_identity("srv-a", true);
+        assert_eq!(same.account_key(), "srv-a|u1");
+        assert!(same.account_key_matches(&endpoint_key));
     }
 
     #[test]

@@ -82,10 +82,16 @@ async fn main() {
         }
     };
 
+    let stored_library_server_id = sync::schema::MapDb::library_identity(&cfg.map_db_path)
+        .ok()
+        .flatten()
+        .map(|identity| identity.server_id);
     if let Some(server_id) =
         sync::resolve_startup_server_id(&cfg, probed_server_id.as_deref())
     {
-        client.adopt_server_identity(&server_id);
+        let same_stored_library =
+            stored_library_server_id.as_deref() == Some(server_id.as_str());
+        client.adopt_startup_server_identity(&server_id, same_stored_library);
     }
 
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
