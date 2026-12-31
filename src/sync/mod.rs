@@ -876,6 +876,21 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<bool> {
     Ok(resync_required)
 }
 
+#[cfg(test)]
+static IPC_FENCE_CHECKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+async fn check_ipc_fence(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) -> bool {
+    let cleared = try_clear_ipc_fence(client, cfg, state).await;
+    #[cfg(test)]
+    IPC_FENCE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cleared
+}
+
 async fn try_clear_ipc_fence(
     client: &JellyfinClient,
     cfg: &Config,
@@ -964,7 +979,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
             match full_sync(&client, &cfg, &state).await {
                 Ok(()) => {
                     recovery_resync_waiting = false;
-                    if try_clear_ipc_fence(&client, &cfg, &state).await {
+                    if check_ipc_fence(&client, &cfg, &state).await {
                         info!(
                             "recovery full sync completed in ipc-only mode; transition fence cleared"
                         );
@@ -987,7 +1002,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         if cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg) {
             continue;
         }
-        if try_clear_ipc_fence(&client, &cfg, &state).await {
+        if check_ipc_fence(&client, &cfg, &state).await {
             info!("library identity verified in ipc-only mode; transition fence cleared");
         }
     }
@@ -4043,10 +4058,11 @@ mod tests {
             cfg.clone(),
             Arc::clone(&state),
         ));
+        let start_checks = IPC_FENCE_CHECKS.load(Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline
             && (state.last_full_sync.read().await.is_none()
-                || public_requests.load(Ordering::SeqCst) < 3)
+                || IPC_FENCE_CHECKS.load(Ordering::SeqCst) == start_checks)
         {
             tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
         }
@@ -4055,10 +4071,9 @@ mod tests {
             "recovery full sync must complete"
         );
         assert!(
-            public_requests.load(Ordering::SeqCst) >= 3,
-            "post-sync identity check must have run"
+            IPC_FENCE_CHECKS.load(Ordering::SeqCst) > start_checks,
+            "post-sync identity check must complete"
         );
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
         assert!(
             state.library_transition_pending(),
             "fence must stay without a verified server identity"
