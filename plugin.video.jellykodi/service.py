@@ -145,11 +145,21 @@ def daemon_pid_path() -> str:
     return os.path.join(profile(), "jellykodi.pid")
 
 
+def _cmdline_is_daemon(raw: bytes, bin_path: str) -> bool:
+    cmdline = raw.decode("utf-8", errors="ignore")
+    parts = [part for part in cmdline.split("\x00") if part]
+    if not parts or bin_path not in cmdline:
+        return False
+    if len(parts) >= 2 and parts[1] == "setup":
+        return False
+    return True
+
+
 def _pid_matches_binary(pid: int, bin_path: str) -> bool:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
-            cmdline = fh.read().decode("utf-8", errors="ignore")
-        return bin_path in cmdline
+            raw = fh.read()
+        return _cmdline_is_daemon(raw, bin_path)
     except OSError:
         return False
 

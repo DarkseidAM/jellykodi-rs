@@ -307,6 +307,30 @@ class UpNextServiceTest(KodiTest):
         )
         self.assert_play_media("next-b64", "1080p", "1080", "")
 
+    def test_daemon_cmdline_classifier_excludes_setup_helpers(self):
+        bin_path = "/usr/bin/jellykodi-rs"
+        self.assertTrue(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00", bin_path
+            )
+        )
+        self.assertTrue(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00--config\x00x\x00", bin_path
+            )
+        )
+        self.assertFalse(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00setup\x00quick-connect\x00--url\x00http://x\x00",
+                bin_path,
+            )
+        )
+        self.assertFalse(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00setup\x00discover\x00", bin_path
+            )
+        )
+
     def test_on_av_started_sends_upnext_jsonrpc_and_consumes_payload(self):
         blob = json.dumps({"next_episode": {"episodeid": "ep2"}}).encode("utf-8").hex()
         self.properties.update({

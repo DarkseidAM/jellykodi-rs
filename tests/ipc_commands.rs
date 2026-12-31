@@ -806,6 +806,77 @@ async fn endpoint_session_without_library_id_reports_after_same_server_binding()
 }
 
 #[tokio::test]
+async fn verified_endpoint_binding_survives_restart_for_stop_report() {
+    let mock = spawn_mock();
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let endpoint_key = client.account_key();
+    client.adopt_startup_server_identity("srv-map", true);
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    jellykodi_rs::sync::schema::MapDb::set_library_identity(
+        &map_path,
+        &jellykodi_rs::sync::schema::LibraryIdentity {
+            server_id: "srv-map".into(),
+            user_id: "u1".into(),
+            server_url: "http://jf.test".into(),
+        },
+    )
+    .unwrap();
+    jellykodi_rs::sync::schema::MapDb::set_meta(
+        &map_path,
+        "endpoint_verified_server_id",
+        "srv-map",
+    )
+    .unwrap();
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    ipc::dispatch(&line, &client, &state).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped")),
+        "verified endpoint session must report after restart: {:?}",
+        mock.paths()
+    );
+    let mut bookmarks = 0i64;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let conn = rusqlite::Connection::open(&video_db).unwrap();
+        bookmarks = conn
+            .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+            .unwrap();
+        if bookmarks == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(bookmarks, 1);
+}
+
+#[tokio::test]
 async fn stop_report_is_skipped_when_map_identity_cannot_be_read() {
     let mock = spawn_mock();
     let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {

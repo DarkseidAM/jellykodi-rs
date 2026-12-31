@@ -145,6 +145,27 @@ async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
     .map(|identity| identity.server_id)
 }
 
+async fn verified_endpoint_library_server_id(state: &Arc<AppState>) -> Option<String> {
+    let paths = state.library_paths.read().await.clone()?;
+    let map_path = paths.map_db_path;
+    tokio::task::spawn_blocking(move || {
+        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
+        let identity = crate::sync::schema::MapDb::library_identity(&map_path)
+            .ok()
+            .flatten()?;
+        let verified = crate::sync::schema::MapDb::get_meta_strict(
+            &map_path,
+            "endpoint_verified_server_id",
+        )
+        .ok()
+        .flatten()?;
+        (verified == identity.server_id).then_some(identity.server_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
@@ -413,18 +434,28 @@ async fn handle_event_inner(
     } else {
         account_key.clone()
     };
-    let (provenance_server_id, admitted_identity_bound) = match admitted_provenance {
+    let (provenance_server_id, mut admitted_identity_bound) = match admitted_provenance {
         Some((_, server_id)) => (Some(server_id), true),
         None => match state.active_playback_server_id(&item_id, &play_session_id) {
             Some(server_id) => (Some(server_id), true),
             None => (None, false),
         },
     };
-    let admitted_library_server_id = match provenance_server_id {
+    let mut admitted_library_server_id = match provenance_server_id {
         Some(server_id) => server_id,
         None if admitted_identity_bound => None,
         None => current_library_server_id(state).await,
     };
+    if admitted_key.starts_with("endpoint:")
+        && (!admitted_identity_bound || admitted_library_server_id.is_none())
+        && let Some(server_id) = verified_endpoint_library_server_id(state).await
+        && admitted_library_server_id
+            .as_deref()
+            .is_none_or(|current| current == server_id)
+    {
+        admitted_library_server_id = Some(server_id);
+        admitted_identity_bound = true;
+    }
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
     let transition_pending = state.library_transition_pending();

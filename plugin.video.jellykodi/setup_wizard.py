@@ -309,7 +309,7 @@ def _keep_account_available(
         return False
     cached = addon_config.resolve_keep_token(
         existing_cfg,
-        url,
+        existing_cfg.get("server_url") or url,
         str(server.get("id") or ""),
         user_id,
     )
@@ -571,7 +571,7 @@ def _choose_auth(
         user_id = existing_cfg.get("user_id") or ""
         token = addon_config.resolve_keep_token(
             existing_cfg,
-            url,
+            existing_cfg.get("server_url") or url,
             str(server.get("id") or existing_cfg.get("server_id") or ""),
             user_id,
         ) or existing_cfg.get("access_token") or ""

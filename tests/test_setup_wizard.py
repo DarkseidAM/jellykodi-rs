@@ -810,6 +810,37 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["access_token"], "rotated-token")
         self.assertFalse(os.path.exists(cache_path))
 
+    def test_keep_account_retains_fresh_cache_across_same_origin_base_path_change(self):
+        self._write_config_with_age(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "device_id": "dev",
+                "access_token": "stale-token",
+            }
+        )
+        cache_path = self._write_token_cache(
+            {
+                "token": "fresh-token",
+                "server_url": "https://jf.test",
+                "user_id": "u1",
+                "device_id": "dev",
+            }
+        )
+        self.config_store.save_setup_result(
+            "https://jf.test/emby",
+            "srv-1",
+            {},
+            keep_account=True,
+            store_password=True,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(stored["server_url"], "https://jf.test/emby")
+        self.assertEqual(stored["access_token"], "fresh-token")
+        self.assertFalse(os.path.exists(cache_path))
+
     def test_keep_account_rejects_stale_and_foreign_cached_tokens(self):
         base_cfg = {
             "server_url": "https://jf.test",

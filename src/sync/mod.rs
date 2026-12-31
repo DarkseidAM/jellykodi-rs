@@ -59,9 +59,9 @@ fn should_abort_swap(previous_count: u64, current_count: u64) -> bool {
 fn should_abort_swap_for_rebuild(
     previous_count: u64,
     current_count: u64,
-    force_rebuild: bool,
+    confirmed_rebuild: bool,
 ) -> bool {
-    !force_rebuild && should_abort_swap(previous_count, current_count)
+    !confirmed_rebuild && should_abort_swap(previous_count, current_count)
 }
 
 /// Distinct item ids in the rebuilt map. Compared against the live map row count so both
@@ -263,7 +263,18 @@ fn sync_client_identity_from_map(
             client.adopt_server_identity(&identity.server_id);
             let endpoint_key = client.endpoint_fallback_key();
             if client.account_key_matches(&endpoint_key) {
+                if let Err(e) = MapDb::set_meta(
+                    &cfg.map_db_path,
+                    "endpoint_verified_server_id",
+                    &identity.server_id,
+                ) {
+                    warn!("failed to persist endpoint server binding: {e}");
+                }
                 state.bind_unbound_playback_provenance(&identity.server_id);
+            } else if let Err(e) =
+                MapDb::set_meta(&cfg.map_db_path, "endpoint_verified_server_id", "0")
+            {
+                warn!("failed to clear endpoint server binding: {e}");
             }
             true
         }
@@ -932,6 +943,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_at: Option<Instant> = None;
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
+    let mut confirmed_rebuild = cfg.pending_library_rebuild
+        || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
     let mut force_rebuild_marker =
         cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg);
@@ -982,6 +995,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 IdentityCheck::Rebuild(identity) => {
                     info!("library identity changed; scheduling staged rebuild");
                     force_identity_rebuild = true;
+                    confirmed_rebuild = false;
                     block_delta = true;
                     skip_initial_delta = true;
                     pending_identity = Some(identity);
@@ -1010,6 +1024,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             if let Some(token) = take_force_rebuild_marker(&cfg) {
                 active_rebuild_token = Some(token);
+                confirmed_rebuild = true;
                 force_identity_rebuild = true;
                 block_delta = true;
                 skip_initial_delta = true;
@@ -1021,6 +1036,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 &cfg,
                 &state,
                 force,
+                confirmed_rebuild,
                 pending_identity.clone(),
             )
             .await
@@ -1029,6 +1045,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     let rebuild_again =
                         finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
                     active_rebuild_token = None;
+                    confirmed_rebuild = rebuild_again;
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1094,12 +1111,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             if let Some(token) = take_force_rebuild_marker(&cfg) {
                 active_rebuild_token = Some(token);
+                confirmed_rebuild = true;
             }
             match full_sync_with_options(
                 &client,
                 &cfg,
                 &state,
                 true,
+                confirmed_rebuild,
                 pending_identity.clone(),
             )
             .await
@@ -1108,6 +1127,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     let rebuild_again =
                         finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
                     active_rebuild_token = None;
+                    confirmed_rebuild = rebuild_again;
                     force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
@@ -1254,12 +1274,29 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 let retry_ready =
                     transition_retry_at.is_none_or(|at| Instant::now() >= at);
                 if !state.syncing.load(Ordering::Relaxed) {
-                    if !force_identity_rebuild && force_rebuild_marker_requested(&cfg) {
+                    let marker_token = force_rebuild_marker_token(&cfg);
+                    if let Ok(Some(_)) = &marker_token {
+                        confirmed_rebuild = true;
+                    }
+                    let marker_requested = match &marker_token {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(e) => {
+                            warn!(
+                                "force_rebuild marker read failed; keeping rebuild scheduled: {e}"
+                            );
+                            true
+                        }
+                    };
+                    if !force_identity_rebuild && marker_requested {
                         info!("library rebuild request observed; scheduling staged rebuild");
                         force_identity_rebuild = true;
                         block_delta = true;
                         state.set_library_transition_pending(true);
                         state.request_resync();
+                    }
+                    if force_identity_rebuild {
+                        identity_unresolved = false;
                     }
                     if recovery_pending {
                         if retry_ready && !state.is_playing() {
@@ -1306,6 +1343,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 info!("library identity changed; scheduling staged rebuild");
                                 identity_unresolved = false;
                                 force_identity_rebuild = true;
+                                confirmed_rebuild = false;
                                 pending_identity = Some(identity);
                                 block_delta = true;
                                 transition_retry_at = None;
@@ -1358,13 +1396,21 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             state.take_pending_resync();
                             if let Some(token) = take_force_rebuild_marker(&cfg) {
                                 active_rebuild_token = Some(token);
+                                confirmed_rebuild = true;
                                 force_identity_rebuild = true;
                                 block_delta = true;
                                 state.set_library_transition_pending(true);
                             }
                             let force = force_identity_rebuild;
                             let identity = pending_identity.clone();
-                            match full_sync_with_options(&client, &cfg, &state, force, identity)
+                            match full_sync_with_options(
+                                &client,
+                                &cfg,
+                                &state,
+                                force,
+                                confirmed_rebuild,
+                                identity,
+                            )
                                 .await
                             {
                                 Ok(()) => {
@@ -1373,6 +1419,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         active_rebuild_token.as_deref(),
                                     );
                                     active_rebuild_token = None;
+                                    confirmed_rebuild = rebuild_again;
                                     force_identity_rebuild = rebuild_again;
                                     block_delta = false;
                                     pending_identity = None;
@@ -1560,7 +1607,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
 }
 
 pub async fn full_sync(client: &JellyfinClient, cfg: &Config, state: &Arc<AppState>) -> Result<()> {
-    full_sync_with_options(client, cfg, state, false, None).await
+    full_sync_with_options(client, cfg, state, false, false, None).await
 }
 
 async fn full_sync_with_options(
@@ -1568,6 +1615,7 @@ async fn full_sync_with_options(
     cfg: &Config,
     state: &Arc<AppState>,
     force_rebuild: bool,
+    confirmed_rebuild: bool,
     identity: Option<LibraryIdentity>,
 ) -> Result<()> {
     if state.is_shutting_down() {
@@ -1575,7 +1623,7 @@ async fn full_sync_with_options(
     }
     state.clear_cancel();
     let _guard = state.begin_sync();
-    let result = full_sync_inner(client, cfg, state, force_rebuild, identity).await;
+    let result = full_sync_inner(client, cfg, state, force_rebuild, confirmed_rebuild, identity).await;
     state.clear_sync_progress();
     result
 }
@@ -1585,6 +1633,7 @@ async fn full_sync_inner(
     cfg: &Config,
     state: &Arc<AppState>,
     force_rebuild: bool,
+    confirmed_rebuild: bool,
     identity: Option<LibraryIdentity>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
@@ -1717,7 +1766,7 @@ async fn full_sync_inner(
         }
     };
     let new_map_count = distinct_map_item_count(&map_rows);
-    if should_abort_swap_for_rebuild(previous_count, new_map_count, force_rebuild) {
+    if should_abort_swap_for_rebuild(previous_count, new_map_count, confirmed_rebuild) {
         drop(conn);
         let _ = std::fs::remove_file(&staging);
         return Err(JellyError::Other(format!(
@@ -3577,6 +3626,12 @@ mod tests {
             state.active_playback_server_id("item-1", "ps-1"),
             Some(Some("srv-new".into()))
         );
+        assert_eq!(
+            MapDb::get_meta(&map_path, "endpoint_verified_server_id")
+                .unwrap()
+                .as_deref(),
+            Some("srv-new")
+        );
     }
 
     #[test]
@@ -3969,9 +4024,12 @@ mod tests {
         assert!(!should_abort_swap(1000, 1500), "growth is fine");
         assert!(
             !should_abort_swap_for_rebuild(1000, 10, true),
-            "identity rebuild must not be blocked by shrink protection"
+            "a confirmed rebuild must not be blocked by shrink protection"
         );
-        assert!(should_abort_swap_for_rebuild(1000, 10, false));
+        assert!(
+            should_abort_swap_for_rebuild(1000, 10, false),
+            "an unconfirmed identity change must still pass the shrink check"
+        );
     }
 
     #[tokio::test]

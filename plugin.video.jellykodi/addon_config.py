@@ -439,12 +439,12 @@ def save_setup_result(
             user_id = old.get("user_id") or result.get("user_id") or ""
             cached = resolve_keep_token(
                 old,
-                server_url,
+                old.get("server_url") or server_url,
                 resolved_server_id or old.get("server_id"),
                 user_id,
                 addon=addon,
             )
-            token = cached or old.get("access_token") or result.get("access_token") or ""
+            token = cached or result.get("access_token") or old.get("access_token") or ""
             if store_password:
                 saved_user = old.get("username") or username or ""
                 saved_pass = old.get("app_password") or password or ""
