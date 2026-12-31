@@ -2451,10 +2451,9 @@ pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Resul
     // Flush committed WAL frames into the live map before deleting sidecars so
     // a failed rename cannot discard them.
     checkpoint_map_for_publication(target)?;
-    let pending_force_rebuild = MapDb::get_meta(target, "force_rebuild")
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty() && value != "0");
+    let pending_force_rebuild =
+        MapDb::get_meta_strict(target, "force_rebuild")?
+            .filter(|value| !value.is_empty() && value != "0");
     if let Some(token) = pending_force_rebuild {
         // Write the request into the staged map before the atomic rename so a
         // crash or failed write can never drop it between rename steps.
@@ -6539,6 +6538,43 @@ mod tests {
             Some("1"),
             "a rebuild request made before publication must survive the map swap"
         );
+    }
+
+    #[test]
+    fn publish_defers_when_force_rebuild_marker_read_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("jellykodi_map.db");
+        let staging = temp.path().join("map-staging.db");
+        let writer = Connection::open(&live).unwrap();
+        writer
+            .execute_batch("CREATE TABLE meta (k TEXT);")
+            .unwrap();
+        drop(writer);
+        std::fs::write(&staging, b"replacement-map").unwrap();
+
+        let err = publish_staged_file(&staging, &live).unwrap_err();
+        assert!(
+            err.to_string().contains("no such column"),
+            "expected strict marker read error, got: {err}"
+        );
+        assert!(staging.exists(), "staging must stay intact on deferral");
+        let conn = Connection::open(&live).unwrap();
+        let meta_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(meta_tables, 1);
+        let map_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='map'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(map_tables, 0, "the live map must not be replaced");
     }
 
     #[test]

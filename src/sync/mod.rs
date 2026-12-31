@@ -406,20 +406,31 @@ pub fn mark_untagged_playback_blocked(cfg: &Config) {
     }
 }
 
-fn force_rebuild_marker_token(cfg: &Config) -> Option<String> {
-    MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty() && value != "0")
+fn force_rebuild_marker_token(cfg: &Config) -> Result<Option<String>> {
+    Ok(MapDb::get_meta_strict(&cfg.map_db_path, "force_rebuild")?
+        .filter(|value| !value.is_empty() && value != "0"))
 }
 
 fn force_rebuild_marker_requested(cfg: &Config) -> bool {
-    force_rebuild_marker_token(cfg).is_some()
+    match force_rebuild_marker_token(cfg) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(e) => {
+            warn!("force_rebuild marker read failed; keeping rebuild scheduled: {e}");
+            true
+        }
+    }
 }
 
 fn take_force_rebuild_marker(cfg: &Config) -> Option<String> {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
-    force_rebuild_marker_token(cfg)
+    match force_rebuild_marker_token(cfg) {
+        Ok(token) => token,
+        Err(e) => {
+            warn!("force_rebuild marker read failed before rebuild: {e}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,7 +441,13 @@ thread_local! {
 
 fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> bool {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
-    let current_token = force_rebuild_marker_token(cfg);
+    let current_token = match force_rebuild_marker_token(cfg) {
+        Ok(token) => token,
+        Err(e) => {
+            warn!("force_rebuild marker read failed; deferring marker clear: {e}");
+            return true;
+        }
+    };
     let requested_again = match (&current_token, active_token) {
         (Some(current), Some(active)) => current != active,
         (Some(_), None) => true,
@@ -3622,6 +3639,27 @@ mod tests {
                 .as_deref(),
             Some("req-new"),
             "a follow-up request must survive a restart before its rebuild"
+        );
+    }
+
+    #[test]
+    fn finish_rebuild_markers_defers_clear_on_marker_read_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let conn = rusqlite::Connection::open(&map_path).unwrap();
+        conn.execute_batch("CREATE TABLE meta (k TEXT);").unwrap();
+        drop(conn);
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        assert!(
+            finish_rebuild_markers(&cfg, Some("req-a")),
+            "a marker read failure must not clear or acknowledge the request"
+        );
+        assert!(
+            force_rebuild_marker_token(&cfg).is_err(),
+            "the map must remain untouched after a deferred clear"
         );
     }
 
