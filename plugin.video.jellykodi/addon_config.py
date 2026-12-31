@@ -171,8 +171,10 @@ def config_complete(cfg: dict | None) -> bool:
     raw_url = cfg.get("server_url")
     if not isinstance(raw_url, str):
         return False
-    server_url = raw_url.rstrip("/")
+    server_url = raw_url.strip().rstrip("/")
     if not server_url or server_url == DEFAULT_SERVER_URL:
+        return False
+    if any(ch.isspace() for ch in server_url):
         return False
     try:
         parsed = urlparse(server_url)

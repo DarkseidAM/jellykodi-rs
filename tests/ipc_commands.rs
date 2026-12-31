@@ -940,6 +940,18 @@ async fn verified_endpoint_binding_survives_restart_for_stop_report() {
         kodi_db_dir: temp.path().to_path_buf(),
         map_db_path: map_path,
     });
+    let progress = format!(
+        "EVENT {{\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let reply = ipc::dispatch(&progress, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_none(), "{reply}");
+    assert!(
+        mock.paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Progress")),
+        "verified endpoint session must report progress after restart: {:?}",
+        mock.paths()
+    );
     let line = format!(
         "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
     );
@@ -1011,6 +1023,24 @@ async fn delayed_endpoint_stop_from_previous_library_is_rejected_after_restart()
         kodi_db_dir: temp.path().to_path_buf(),
         map_db_path: map_path,
     });
+    let started = format!(
+        "EVENT {{\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":0.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let started_reply = ipc::dispatch(&started, &client, &state).await.unwrap();
+    assert!(started_reply.get("ignored").is_some(), "{started_reply}");
+    let progress = format!(
+        "EVENT {{\"event\":\"progress\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":1.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
+    );
+    let progress_reply = ipc::dispatch(&progress, &client, &state).await.unwrap();
+    assert!(progress_reply.get("ignored").is_some(), "{progress_reply}");
+    assert!(
+        !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing")),
+        "unbound endpoint start/progress must not report: {:?}",
+        mock.paths()
+    );
     let line = format!(
         "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{endpoint_key}\"}}"
     );

@@ -1106,31 +1106,52 @@ class SetupWizardTest(unittest.TestCase):
         import fcntl
         import threading
 
+        self.config_store.write_config(
+            {"server_url": "https://before.test"}, self.config_path, self.addon
+        )
         lock_path = self.config_path + ".lock"
         os.makedirs(os.path.dirname(lock_path), exist_ok=True)
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        started = threading.Event()
+        reached_lock = threading.Event()
         done = threading.Event()
+        errors = []
+        real_lock = self.config_store._config_lock
+
+        def signaling_lock(path):
+            reached_lock.set()
+            return real_lock(path)
 
         def writer():
-            started.set()
-            self.config_store.write_config(
-                {"server_url": "https://locked.test"}, self.config_path, self.addon
-            )
-            done.set()
+            try:
+                self.config_store.write_config(
+                    {"server_url": "https://locked.test"}, self.config_path, self.addon
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done.set()
 
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(started.wait(2))
-            time.sleep(0.05)
-            self.assertFalse(done.is_set(), "write must wait for the config lock")
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            lock_file.close()
-        thread.join(5)
+        with patch.object(self.config_store, "_config_lock", signaling_lock):
+            thread = threading.Thread(target=writer, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(
+                    reached_lock.wait(2), "writer must reach the config lock"
+                )
+                self.assertFalse(done.is_set(), "write must wait for the config lock")
+                before = json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8")
+                )
+                self.assertEqual(before, {"server_url": "https://before.test"})
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                lock_file.close()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
         self.assertTrue(done.is_set())
+        if errors:
+            raise errors[0]
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
         self.assertEqual(stored["server_url"], "https://locked.test")
 
@@ -1163,38 +1184,53 @@ class SetupWizardTest(unittest.TestCase):
         lock_path = self.config_path + ".lock"
         lock_file = open(lock_path, "a+", encoding="utf-8")
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        started = threading.Event()
+        reached_lock = threading.Event()
+        done = threading.Event()
         errors = []
+        real_lock = self.config_store._config_lock
+
+        def signaling_lock(path):
+            reached_lock.set()
+            return real_lock(path)
 
         def worker():
-            started.set()
             try:
                 self.config_store.apply_addon_settings(
                     addon=self.addon, invalidate_token_cache=False
                 )
             except Exception as exc:
                 errors.append(exc)
+            finally:
+                done.set()
 
-        thread = threading.Thread(target=worker, daemon=True)
-        thread.start()
-        try:
-            self.assertTrue(started.wait(2))
-            time.sleep(0.05)
-            acked = {
-                "server_url": "https://jf.test",
-                "server_id": "srv-1",
-                "user_id": "u1",
-                "access_token": "tok",
-                "device_id": "dev",
-            }
-            Path(self.config_path).write_text(
-                json.dumps(acked), encoding="utf-8"
-            )
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            lock_file.close()
-        thread.join(5)
+        with patch.object(self.config_store, "_config_lock", signaling_lock):
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(
+                    reached_lock.wait(2), "worker must reach the config lock"
+                )
+                self.assertFalse(done.is_set())
+                before = json.loads(
+                    Path(self.config_path).read_text(encoding="utf-8")
+                )
+                self.assertTrue(before.get("pending_library_rebuild"))
+                acked = {
+                    "server_url": "https://jf.test",
+                    "server_id": "srv-1",
+                    "user_id": "u1",
+                    "access_token": "tok",
+                    "device_id": "dev",
+                }
+                Path(self.config_path).write_text(
+                    json.dumps(acked), encoding="utf-8"
+                )
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                lock_file.close()
+            thread.join(5)
         self.assertFalse(thread.is_alive())
+        self.assertTrue(done.is_set())
         if errors:
             raise errors[0]
         stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))

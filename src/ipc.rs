@@ -486,6 +486,10 @@ async fn handle_event_inner(
     }
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
+    let endpoint_unbound = !admitted_identity_bound
+        && !account_key.is_empty()
+        && admitted_key.starts_with("endpoint:")
+        && admitted_library_server_id.is_some();
     let transition_pending = state.library_transition_pending();
     let fenced = transition_pending
         || stale_account
@@ -508,6 +512,7 @@ async fn handle_event_inner(
         };
         let started_during_fence = event == "started"
             && !stale_account
+            && !endpoint_unbound
             && !account_key.is_empty()
             && client.account_key_matches(&account_key)
             && started_identity_matches;
@@ -570,6 +575,15 @@ async fn handle_event_inner(
 
     match event {
         "started" => {
+            if endpoint_unbound {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    "ignoring unbound endpoint playback start after transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "endpoint_unbound"}));
+            }
             if !account_key.is_empty() && !client.account_key_matches(&account_key) {
                 info!(
                     event,
@@ -602,6 +616,15 @@ async fn handle_event_inner(
             }
         }
         "paused" | "progress" => {
+            if endpoint_unbound {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    "ignoring unbound endpoint playback event after transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "endpoint_unbound"}));
+            }
             let paused = event == "paused";
             if !item_id.is_empty()
                 && let Err(e) = client

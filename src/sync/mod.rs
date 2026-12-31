@@ -920,12 +920,20 @@ async fn try_clear_ipc_fence(
     }
 }
 
+async fn recover_unfinished_publication_async(cfg: &Config) -> Result<bool> {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || recover_unfinished_publication(&cfg))
+        .await
+        .map_err(|e| JellyError::Other(format!("publication recovery join: {e}")))?
+}
+
 /// Maintenance loop for `--ipc-only`: recover unfinished publications and clear
 /// the identity fence only when the library identity verifies.
 pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
     let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(3));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut recovery_resync_waiting = false;
+    let mut config_rebuild_pending = cfg.pending_library_rebuild;
     loop {
         let shutdown = state.shutdown_notify.notified();
         tokio::pin!(shutdown);
@@ -978,7 +986,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         if state.has_pending_resync() && !state.is_playing() {
             state.take_pending_resync();
             let active_token = take_force_rebuild_marker(&cfg).await;
-            let rebuild = cfg.pending_library_rebuild || active_token.is_some();
+            let rebuild = config_rebuild_pending || active_token.is_some();
             match full_sync_with_options(
                 &client,
                 &cfg,
@@ -991,9 +999,14 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
             {
                 Ok(()) => {
                     recovery_resync_waiting = false;
-                    let followup = finish_rebuild_markers(&cfg, active_token.as_deref())
-                        .await
-                        .unwrap_or(true);
+                    let finish = finish_rebuild_markers(&cfg, active_token.as_deref()).await;
+                    let followup = match finish {
+                        Some(again) => {
+                            config_rebuild_pending = false;
+                            again
+                        }
+                        None => true,
+                    };
                     if followup {
                         state.set_library_transition_pending(true);
                         state.request_resync();
@@ -1019,7 +1032,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
         if recovery_resync_waiting || !state.library_transition_pending() {
             continue;
         }
-        if cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg) {
+        if config_rebuild_pending || force_rebuild_marker_requested(&cfg) {
             continue;
         }
         if check_ipc_fence(&client, &cfg, &state).await {
@@ -1217,7 +1230,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     }
     let mut recovery_pending = false;
     let mut recovery_resync_required = false;
-    match recover_unfinished_publication(&cfg) {
+    match recover_unfinished_publication_async(&cfg).await {
         Ok(resync_required) => recovery_resync_required = resync_required,
         Err(e) => {
             warn!("unfinished library publication recovery deferred: {e}");
@@ -1662,7 +1675,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     }
                     if recovery_pending {
                         if retry_ready && !state.is_playing() {
-                            match recover_unfinished_publication(&cfg) {
+                            match recover_unfinished_publication_async(&cfg).await {
                                 Ok(resync_needed) => {
                                     recovery_pending = false;
                                     transition_retry_at = None;
@@ -1725,7 +1738,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     {
                         let mut proceed = true;
                         if busy_retry_pending {
-                            if let Err(e) = recover_unfinished_publication(&cfg) {
+                            if let Err(e) = recover_unfinished_publication_async(&cfg).await {
                                 warn!("unfinished library publication recovery deferred: {e}");
                                 recovery_pending = true;
                                 block_delta = true;
@@ -1765,7 +1778,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                             let force = force_identity_rebuild;
                             let identity = pending_identity.clone();
-                            match full_sync_with_options(
+                            let sync_result = full_sync_with_options(
                                 &client,
                                 &cfg,
                                 &state,
@@ -1773,8 +1786,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 confirmed_rebuild,
                                 identity,
                             )
-                                .await
+                            .await;
+                            if state.transition_identity_server_id().is_some()
+                                && state.library_transition_pending()
                             {
+                                block_delta = true;
+                                force_identity_rebuild = true;
+                            }
+                            match sync_result {
                                 Ok(()) => {
                                     let finish = finish_rebuild_markers(
                                         &cfg,

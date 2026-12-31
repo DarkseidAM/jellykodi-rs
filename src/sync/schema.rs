@@ -2375,6 +2375,22 @@ pub fn swap_backup_path(target: &Path, identity_switch: bool) -> PathBuf {
     }
 }
 
+fn validate_sqlite_snapshot(path: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if check != "ok" {
+        return Err(JellyError::Other(format!(
+            "recovery snapshot {} failed integrity check: {check}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Restore `target` from a pre-swap recovery snapshot. Prefers the online backup
 /// API so an open Kodi reader sees the old data in place; the atomic file-copy
 /// fallback only runs once all open connections have closed.
@@ -2383,6 +2399,7 @@ pub fn restore_from_backup(backup: &Path, target: &Path) -> Result<()> {
         let _ = checkpoint_target(target);
         return Ok(());
     }
+    validate_sqlite_snapshot(backup)?;
     ensure_database_quiesced(target)?;
     copy_replace_atomic(backup, target)?;
     remove_db_sidecars(target);
@@ -7577,6 +7594,25 @@ mod tests {
         );
         assert!(journal_path.exists(), "journal must be kept for recovery");
         assert_eq!(journal.phase, super::super::PublicationPhase::Rollback);
+    }
+
+    #[test]
+    fn restore_from_backup_rejects_corrupt_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let backup = temp.path().join("backup.db");
+        {
+            let conn = Connection::open(&target).unwrap();
+            conn.execute_batch("CREATE TABLE movie (idMovie INTEGER PRIMARY KEY); INSERT INTO movie VALUES (1);")
+                .unwrap();
+        }
+        std::fs::write(&backup, b"not-a-sqlite-db").unwrap();
+        assert!(restore_from_backup(&backup, &target).is_err());
+        let conn = Connection::open(&target).unwrap();
+        let movies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(movies, 1, "corrupt snapshot must not overwrite the live database");
     }
 
     #[test]
