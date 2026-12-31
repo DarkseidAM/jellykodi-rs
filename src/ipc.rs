@@ -390,14 +390,18 @@ async fn handle_event_inner(
     );
 
     let terminal = matches!(event, "stopped" | "ended");
-    let (admitted_key, provenance_server_id, admitted_identity_bound) =
-        match admitted_provenance {
-            Some((key, server_id)) => (key, Some(server_id), true),
-            None => match state.active_playback_server_id(&item_id, &play_session_id) {
-                Some(server_id) => (client.account_key(), Some(server_id), true),
-                None => (client.account_key(), None, false),
-            },
-        };
+    let admitted_key = if account_key.is_empty() {
+        client.account_key()
+    } else {
+        account_key.clone()
+    };
+    let (provenance_server_id, admitted_identity_bound) = match admitted_provenance {
+        Some((_, server_id)) => (Some(server_id), true),
+        None => match state.active_playback_server_id(&item_id, &play_session_id) {
+            Some(server_id) => (Some(server_id), true),
+            None => (None, false),
+        },
+    };
     let admitted_library_server_id = match provenance_server_id {
         Some(server_id) => server_id,
         None if admitted_identity_bound => None,
