@@ -235,7 +235,7 @@ pub struct AppState {
     playback_lock: StdMutex<()>,
     /// Play sessions issued by PLAY mapped to the account key at admission, so
     /// untagged events from an admitted session can be attributed safely.
-    admitted_sessions: StdMutex<Vec<(String, String)>>,
+    admitted_sessions: StdMutex<Vec<(String, String, String)>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -840,8 +840,13 @@ impl AppState {
             .remove(item_id);
     }
 
-    pub fn record_admitted_play_session(&self, session_id: &str, account_key: &str) {
-        if session_id.is_empty() || account_key.is_empty() {
+    pub fn record_admitted_play_session(
+        &self,
+        item_id: &str,
+        session_id: &str,
+        account_key: &str,
+    ) {
+        if account_key.is_empty() || (item_id.is_empty() && session_id.is_empty()) {
             return;
         }
         let mut sessions = self
@@ -851,19 +856,33 @@ impl AppState {
         if sessions.len() >= 32 {
             sessions.remove(0);
         }
-        sessions.push((session_id.to_string(), account_key.to_string()));
+        sessions.push((
+            item_id.to_string(),
+            session_id.to_string(),
+            account_key.to_string(),
+        ));
     }
 
-    pub fn admitted_session_account_key(&self, session_id: &str) -> Option<String> {
-        if session_id.is_empty() {
+    pub fn admitted_session_account_key(
+        &self,
+        item_id: &str,
+        session_id: &str,
+    ) -> Option<String> {
+        if item_id.is_empty() && session_id.is_empty() {
             return None;
         }
         self.admitted_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|(sid, _)| sid == session_id)
-            .map(|(_, key)| key.clone())
+            .find(|(admitted_item, admitted_session, _)| {
+                if session_id.is_empty() {
+                    admitted_session.is_empty() && admitted_item == item_id
+                } else {
+                    admitted_session == session_id
+                }
+            })
+            .map(|(_, _, key)| key.clone())
     }
 
     /// Atomically record a new playback session and mark playback active.

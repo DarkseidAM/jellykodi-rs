@@ -190,7 +190,7 @@ pub async fn dispatch(
                 "playback cancelled: library transition in progress".into(),
             ));
         }
-        state.record_admitted_play_session(&play.play_session_id, &client.account_key());
+        state.record_admitted_play_session(id, &play.play_session_id, &admitted_key);
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -360,7 +360,7 @@ async fn handle_event_inner(
         .unwrap_or("")
         .to_string();
     if account_key.is_empty()
-        && let Some(admitted) = state.admitted_session_account_key(&play_session_id)
+        && let Some(admitted) = state.admitted_session_account_key(&item_id, &play_session_id)
     {
         account_key = admitted;
     }
@@ -370,6 +370,7 @@ async fn handle_event_inner(
     );
 
     let terminal = matches!(event, "stopped" | "ended");
+    let admitted_key = client.account_key();
     let stale_account =
         !account_key.is_empty() && !client.account_key_matches(&account_key);
     let transition_pending = state.library_transition_pending();
@@ -491,7 +492,6 @@ async fn handle_event_inner(
             }
         }
         "stopped" | "ended" => {
-            let admitted_key = client.account_key();
             if !replay {
                 state.end_playback_session(&item_id, &play_session_id);
             }
@@ -675,6 +675,17 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                 return;
             }
         };
+        let journal_path = crate::sync::publication_journal_path(&map_path);
+        match journal_path.try_exists() {
+            Ok(true) | Err(_) => {
+                warn!(
+                    item = %iid_db,
+                    "skipping local stop write while publication recovery is pending"
+                );
+                return;
+            }
+            Ok(false) => {}
+        }
         if !admitted_account_key.is_empty() {
             match crate::sync::schema::MapDb::library_identity(&map_path) {
                 Ok(Some(identity)) => {
@@ -751,7 +762,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
     );
 
-    async fn spawn_gated_playback_server() -> GatedPlaybackServer {
+    async fn spawn_gated_playback_server(include_session: bool) -> GatedPlaybackServer {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -819,7 +830,11 @@ mod tests {
                         if let Some(rx) = release.lock().await.take() {
                             let _ = rx.await;
                         }
-                        r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}],"PlaySessionId":"ps-1"}"#.to_string()
+                        if include_session {
+                            r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}],"PlaySessionId":"ps-1"}"#.to_string()
+                        } else {
+                            r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}]}"#.to_string()
+                        }
                     } else if path.contains("/Users/u1/Items/play-item") {
                         r#"{"Id":"play-item","Name":"Movie","Type":"Movie","RunTimeTicks":100000000}"#.to_string()
                     } else {
@@ -848,7 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_identity_change_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         let old_key = client.account_key();
         assert!(old_key.starts_with("endpoint:"));
@@ -873,7 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_untagged_identity_change_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         client.adopt_server_identity("srv-a");
         let state = AppState::new();
@@ -895,7 +910,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_rejects_when_transition_fence_set_during_resolution() {
-        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server().await;
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(true).await;
         let client = playback_client(&base);
         let state = AppState::new();
         let dispatch_task = tokio::spawn({
@@ -911,6 +926,27 @@ mod tests {
             .unwrap()
             .expect_err("playback must fail when the fence is set during resolution");
         assert!(err.to_string().contains("library transition"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_records_admission_without_play_session_id() {
+        let (base, seen_rx, release_tx, server) = spawn_gated_playback_server(false).await;
+        let client = playback_client(&base);
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        let _ = release_tx.send(());
+        let play = dispatch_task.await.unwrap().unwrap();
+        assert_eq!(play["play_session_id"], "");
+        assert_eq!(
+            state.admitted_session_account_key("play-item", ""),
+            Some(client.account_key())
+        );
         server.abort();
     }
 

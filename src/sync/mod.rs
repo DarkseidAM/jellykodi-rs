@@ -442,7 +442,7 @@ struct PublicationJournal {
     backup_created: bool,
 }
 
-fn publication_journal_path(map_path: &Path) -> PathBuf {
+pub fn publication_journal_path(map_path: &Path) -> PathBuf {
     let file_name = map_path
         .file_name()
         .and_then(|n| n.to_str())

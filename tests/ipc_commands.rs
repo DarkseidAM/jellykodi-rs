@@ -299,13 +299,60 @@ async fn started_during_transition_fence_is_tracked_and_reported() {
     );
 }
 
+fn seed_library_fixture(
+    temp: &tempfile::TempDir,
+    client: &jellykodi_rs::jellyfin::JellyfinClient,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let video_db = temp.path().join("MyVideos150.db");
+    let map_path = temp.path().join("map.db");
+    let mut conn = jellykodi_rs::sync::schema::open_fresh_db(&video_db).unwrap();
+    let mut cache = jellykodi_rs::sync::schema::FkCache::init(&conn).unwrap();
+    let movie = jellykodi_rs::jellyfin::types::JellyfinItem {
+        id: "list-movie".into(),
+        name: "Movie".into(),
+        item_type: "Movie".into(),
+        ..Default::default()
+    };
+    jellykodi_rs::sync::schema::bulk_insert_items(&mut conn, &mut cache, client, &[movie], 0)
+        .unwrap();
+    jellykodi_rs::sync::schema::finalize_staging_db(&mut conn).unwrap();
+    jellykodi_rs::sync::schema::MapDb::rebuild_and_finalize(
+        &map_path,
+        1,
+        &cache.take_map(),
+        &[],
+        false,
+        "2026-01-01T00:00:00Z",
+    )
+    .unwrap();
+    drop(conn);
+    (video_db, map_path)
+}
+
 #[tokio::test]
 async fn untagged_started_for_admitted_session_is_tracked_during_fence() {
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
-    state.record_admitted_play_session("ps-admitted", &client.account_key());
+    state.record_admitted_play_session("list-movie", "ps-admitted", &client.account_key());
     state.set_library_transition_pending(true);
     let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-admitted\",\"pos\":0.0,\"duration\":10.0}";
+    let reply = ipc::dispatch(started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_none(), "{reply}");
+    assert!(state.is_playing());
+    assert!(
+        mock.paths().iter().any(|p| p.contains("/Sessions/Playing")),
+        "admitted untagged started must be reported: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
+async fn untagged_started_with_empty_session_for_admitted_item_is_tracked() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    state.record_admitted_play_session("list-movie", "", &client.account_key());
+    state.set_library_transition_pending(true);
+    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"\",\"pos\":0.0,\"duration\":10.0}";
     let reply = ipc::dispatch(started, &client, &state).await.unwrap();
     assert!(reply.get("ignored").is_none(), "{reply}");
     assert!(state.is_playing());
@@ -321,7 +368,7 @@ async fn untagged_started_for_admitted_session_is_rejected_after_account_change(
     let mock = spawn_mock();
     let (client, state) = client_and_state(&mock);
     client.adopt_server_identity("srv-old");
-    state.record_admitted_play_session("ps-old", &client.account_key());
+    state.record_admitted_play_session("list-movie", "ps-old", &client.account_key());
     client.adopt_server_identity("srv-new");
     state.set_library_transition_pending(true);
     let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":0.0,\"duration\":10.0}";
@@ -346,35 +393,7 @@ async fn stop_local_write_uses_identity_admitted_before_awaits() {
         jellykodi_rs::state::Tuning::default(),
     ));
     let temp = tempfile::tempdir().unwrap();
-    let video_db = temp.path().join("MyVideos150.db");
-    let map_path = temp.path().join("map.db");
-    let mut conn = jellykodi_rs::sync::schema::open_fresh_db(&video_db).unwrap();
-    let mut cache = jellykodi_rs::sync::schema::FkCache::init(&conn).unwrap();
-    let movie = jellykodi_rs::jellyfin::types::JellyfinItem {
-        id: "list-movie".into(),
-        name: "Movie".into(),
-        item_type: "Movie".into(),
-        ..Default::default()
-    };
-    jellykodi_rs::sync::schema::bulk_insert_items(
-        &mut conn,
-        &mut cache,
-        &client,
-        &[movie],
-        0,
-    )
-    .unwrap();
-    jellykodi_rs::sync::schema::finalize_staging_db(&mut conn).unwrap();
-    jellykodi_rs::sync::schema::MapDb::rebuild_and_finalize(
-        &map_path,
-        1,
-        &cache.take_map(),
-        &[],
-        false,
-        "2026-01-01T00:00:00Z",
-    )
-    .unwrap();
-    drop(conn);
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
     *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
         kodi_db_dir: temp.path().to_path_buf(),
         map_db_path: map_path,
@@ -414,6 +433,38 @@ async fn stop_local_write_uses_identity_admitted_before_awaits() {
     assert_eq!(
         bookmarks, 0,
         "local stop write must be skipped after an identity change"
+    );
+}
+
+#[tokio::test]
+async fn stop_local_write_is_skipped_while_recovery_journal_exists() {
+    let mock = spawn_mock();
+    let (client, _state) = client_and_state(&mock);
+    let temp = tempfile::tempdir().unwrap();
+    let (video_db, map_path) = seed_library_fixture(&temp, &client);
+    std::fs::write(
+        jellykodi_rs::sync::publication_journal_path(&map_path),
+        b"{}",
+    )
+    .unwrap();
+    ipc::apply_stop_local_update(jellykodi_rs::ipc::StopLocalUpdate {
+        kodi_db_dir: temp.path(),
+        map_db_path: &map_path,
+        item_id: "list-movie",
+        pos: 5.0,
+        duration: 10.0,
+        stopped_ok: true,
+        fetched_item: None,
+        admitted_account_key: "",
+    })
+    .await;
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        bookmarks, 0,
+        "local stop write must be skipped while recovery is pending"
     );
 }
 
