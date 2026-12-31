@@ -320,6 +320,10 @@ impl JellyfinClient {
         self.adopt_server_identity_with_alias(server_id, same_stored_library);
     }
 
+    pub fn endpoint_fallback_key(&self) -> String {
+        self.account_key_for(None)
+    }
+
     fn adopt_server_identity_with_alias(&self, server_id: &str, retain_endpoint_alias: bool) {
         if server_id.is_empty() {
             return;

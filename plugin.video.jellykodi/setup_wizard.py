@@ -360,7 +360,8 @@ def _quick_connect(
         finally:
             events.put(None)
 
-    threading.Thread(target=_reader, daemon=True).start()
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
     progress = xbmcgui.DialogProgress()
     try:
         progress.create("JellyKodi Quick Connect", "Starting Quick Connect...")
@@ -379,13 +380,19 @@ def _quick_connect(
             try:
                 line = events.get(timeout=0.2)
             except queue.Empty:
-                if proc.poll() is not None and events.empty():
-                    error = WizardError(
-                        "helper_failed",
-                        "Quick Connect helper ended unexpectedly.",
-                    )
-                    break
-                continue
+                if proc.poll() is not None:
+                    reader_thread.join(timeout=0.5)
+                    try:
+                        line = events.get_nowait()
+                    except queue.Empty:
+                        if done is None and error is None:
+                            error = WizardError(
+                                "helper_failed",
+                                "Quick Connect helper ended unexpectedly.",
+                            )
+                        break
+                else:
+                    continue
             if line is None:
                 if done is None and error is None:
                     error = WizardError(

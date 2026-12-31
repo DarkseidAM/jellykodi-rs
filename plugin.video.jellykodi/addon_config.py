@@ -470,12 +470,19 @@ def save_setup_result(
             cfg.pop("server_id", None)
         old_server_id = old.get("server_id") or ""
         new_server_id = str(cfg.get("server_id") or "")
+        both_ids_present = bool(old_server_id and new_server_id)
         same_pending_target = bool(
             old.get("pending_library_rebuild")
-            and (old.get("server_url") or "").rstrip("/") == server_url
             and (not old_server_id or old_server_id == new_server_id)
             and normalize_user_id(old.get("user_id") or "")
             == normalize_user_id(user_id)
+            and (
+                (both_ids_present and old_server_id == new_server_id)
+                or (
+                    not both_ids_present
+                    and (old.get("server_url") or "").rstrip("/") == server_url
+                )
+            )
         )
         if rebuild_library:
             cfg["pending_library_rebuild"] = True

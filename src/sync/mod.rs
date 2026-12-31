@@ -258,10 +258,18 @@ pub fn resolve_startup_server_id(
 /// Refresh the client's playback account key from the library identity that
 /// publication now matches. Returns false when the identity is unavailable
 /// (read error or absent), so callers keep the transition fence and retry.
-fn sync_client_identity_from_map(client: &JellyfinClient, cfg: &Config) -> bool {
+fn sync_client_identity_from_map(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) -> bool {
     match MapDb::library_identity(&cfg.map_db_path) {
         Ok(Some(identity)) if !identity.server_id.is_empty() => {
             client.adopt_server_identity(&identity.server_id);
+            let endpoint_key = client.endpoint_fallback_key();
+            if client.account_key_matches(&endpoint_key) {
+                state.bind_unbound_playback_provenance(&identity.server_id);
+            }
             true
         }
         _ => false,
@@ -401,6 +409,28 @@ pub fn mark_untagged_playback_blocked(cfg: &Config) {
     {
         let _ = MapDb::set_meta(&cfg.map_db_path, "untagged_playback_blocked", "1");
     }
+}
+
+fn force_rebuild_marker_requested(cfg: &Config) -> bool {
+    MapDb::get_meta(&cfg.map_db_path, "force_rebuild")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+}
+
+fn take_force_rebuild_marker(cfg: &Config) -> bool {
+    if !force_rebuild_marker_requested(cfg) {
+        return false;
+    }
+    let _ = MapDb::set_meta(&cfg.map_db_path, "force_rebuild", "0");
+    true
+}
+
+fn finish_rebuild_markers(cfg: &Config) -> bool {
+    let requested_again = take_force_rebuild_marker(cfg);
+    clear_rebuild_markers(cfg);
+    requested_again
 }
 
 fn clear_rebuild_markers(cfg: &Config) {
@@ -898,7 +928,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
-                    if sync_client_identity_from_map(&client, &cfg) {
+                    if sync_client_identity_from_map(&client, &cfg, &state) {
                         clear_transition_fence(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
@@ -943,23 +973,35 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
             state.request_resync();
         } else {
+            if take_force_rebuild_marker(&cfg) {
+                force_identity_rebuild = true;
+                block_delta = true;
+                skip_initial_delta = true;
+                state.set_library_transition_pending(true);
+            }
+            let force = force_identity_rebuild;
             match full_sync_with_options(
                 &client,
                 &cfg,
                 &state,
-                force_identity_rebuild,
+                force,
                 pending_identity.clone(),
             )
             .await
             {
                 Ok(()) => {
-                    force_identity_rebuild = false;
+                    let rebuild_again = finish_rebuild_markers(&cfg);
+                    force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
                     busy_retry_pending = false;
-                    force_rebuild_marker = false;
-                    clear_rebuild_markers(&cfg);
-                    if sync_client_identity_from_map(&client, &cfg) {
+                    force_rebuild_marker = rebuild_again;
+                    if rebuild_again {
+                        block_delta = true;
+                        skip_initial_delta = true;
+                        state.set_library_transition_pending(true);
+                        state.request_resync();
+                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
                         clear_transition_fence(&client, &state).await;
                         if !state.is_shutting_down() && state.take_delta_pending() {
                             state.delta_notify.notify_one();
@@ -1012,6 +1054,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         if state.is_playing() {
             state.request_resync();
         } else {
+            let _ = take_force_rebuild_marker(&cfg);
             match full_sync_with_options(
                 &client,
                 &cfg,
@@ -1022,15 +1065,20 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    force_identity_rebuild = false;
+                    let rebuild_again = finish_rebuild_markers(&cfg);
+                    force_identity_rebuild = rebuild_again;
                     block_delta = false;
                     pending_identity = None;
                     busy_retry_pending = false;
-                    force_rebuild_marker = false;
+                    force_rebuild_marker = rebuild_again;
                     transition_retry_at = None;
                     transition_retry_failures = 0;
-                    clear_rebuild_markers(&cfg);
-                    if sync_client_identity_from_map(&client, &cfg) {
+                    if rebuild_again {
+                        block_delta = true;
+                        skip_initial_delta = true;
+                        state.set_library_transition_pending(true);
+                        state.request_resync();
+                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
                         clear_transition_fence(&client, &state).await;
                     } else {
                         warn!("published library identity unavailable after rebuild; deferring");
@@ -1164,6 +1212,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                 let retry_ready =
                     transition_retry_at.is_none_or(|at| Instant::now() >= at);
                 if !state.syncing.load(Ordering::Relaxed) {
+                    if !force_identity_rebuild && force_rebuild_marker_requested(&cfg) {
+                        info!("library rebuild request observed; scheduling staged rebuild");
+                        force_identity_rebuild = true;
+                        block_delta = true;
+                        state.set_library_transition_pending(true);
+                        state.request_resync();
+                    }
                     if recovery_pending {
                         if retry_ready && !state.is_playing() {
                             match recover_unfinished_publication(&cfg) {
@@ -1189,7 +1244,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     } else if identity_unresolved && retry_ready {
                         match resolve_library_identity_check(&client, &cfg, &state).await {
                             IdentityCheck::Ready => {
-                                if sync_client_identity_from_map(&client, &cfg) {
+                                if sync_client_identity_from_map(&client, &cfg, &state) {
                                     identity_unresolved = false;
                                     block_delta = false;
                                     transition_retry_at = None;
@@ -1259,23 +1314,32 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                         if proceed {
                             state.take_pending_resync();
+                            if take_force_rebuild_marker(&cfg) {
+                                force_identity_rebuild = true;
+                                block_delta = true;
+                                state.set_library_transition_pending(true);
+                            }
                             let force = force_identity_rebuild;
                             let identity = pending_identity.clone();
                             match full_sync_with_options(&client, &cfg, &state, force, identity)
                                 .await
                             {
                                 Ok(()) => {
-                                    force_identity_rebuild = false;
+                                    let rebuild_again = finish_rebuild_markers(&cfg);
+                                    force_identity_rebuild = rebuild_again;
                                     block_delta = false;
                                     pending_identity = None;
                                     busy_retry_pending = false;
-                                    force_rebuild_marker = false;
-                                    clear_rebuild_markers(&cfg);
+                                    force_rebuild_marker = rebuild_again;
                                     last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
                                         .ok()
                                         .flatten()
                                         .unwrap_or_else(|| Utc::now().to_rfc3339());
-                                    if sync_client_identity_from_map(&client, &cfg) {
+                                    if rebuild_again {
+                                        block_delta = true;
+                                        state.set_library_transition_pending(true);
+                                        state.request_resync();
+                                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
                                         clear_transition_fence(&client, &state).await;
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
@@ -3411,8 +3475,9 @@ mod tests {
             ..Config::default()
         })
         .unwrap();
+        let state = Arc::new(AppState::new());
         client.adopt_server_identity("old-srv");
-        assert!(!sync_client_identity_from_map(&client, &cfg));
+        assert!(!sync_client_identity_from_map(&client, &cfg, &state));
         assert_eq!(client.account_key(), "old-srv|u1");
 
         MapDb::set_library_identity(
@@ -3424,8 +3489,47 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(sync_client_identity_from_map(&client, &cfg));
+        assert!(sync_client_identity_from_map(&client, &cfg, &state));
         assert_eq!(client.account_key(), "new-srv|u1");
+    }
+
+    #[test]
+    fn same_server_resolution_binds_unbound_endpoint_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            user_id: "u1".into(),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&Config {
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        let endpoint_key = client.account_key();
+        let state = Arc::new(AppState::new());
+        state.record_admitted_play_session("ps-1", &endpoint_key, None);
+        state.begin_playback_session("item-1", "ps-1", None);
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "srv-new".into(),
+                user_id: "u1".into(),
+                server_url: "https://jf.test".into(),
+            },
+        )
+        .unwrap();
+        assert!(sync_client_identity_from_map(&client, &cfg, &state));
+        assert_eq!(
+            state.admitted_session_provenance("ps-1"),
+            Some((endpoint_key, Some("srv-new".into())))
+        );
+        assert_eq!(
+            state.active_playback_server_id("item-1", "ps-1"),
+            Some(Some("srv-new".into()))
+        );
     }
 
     #[test]

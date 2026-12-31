@@ -375,6 +375,76 @@ class SetupWizardTest(unittest.TestCase):
         self.assertEqual(stored["pending_library_rebuild_generation"], "gen-1")
         self.assertEqual(stored["server_id"], "srv-discovered")
 
+    def test_save_setup_result_keeps_pending_rebuild_when_server_ids_match_across_url_change(self):
+        self.config_store.write_config(
+            {
+                "server_url": "https://jf.test",
+                "server_id": "srv-1",
+                "user_id": "u1",
+                "access_token": "tok",
+                "pending_library_rebuild": True,
+                "pending_library_rebuild_generation": "gen-1",
+                "device_id": "dev",
+            },
+            self.config_path,
+            self.addon,
+        )
+        self.config_store.save_setup_result(
+            "https://jf-new.test",
+            "srv-1",
+            {"access_token": "tok", "user_id": "u1"},
+            keep_account=False,
+            store_password=False,
+            rebuild_library=False,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertTrue(stored["pending_library_rebuild"])
+        self.assertEqual(stored["pending_library_rebuild_generation"], "gen-1")
+
+        self.config_store.save_setup_result(
+            "https://jf-new.test",
+            "srv-2",
+            {"access_token": "tok", "user_id": "u1"},
+            keep_account=False,
+            store_password=False,
+            rebuild_library=False,
+            addon=self.addon,
+        )
+        stored = json.loads(Path(self.config_path).read_text(encoding="utf-8"))
+        self.assertNotIn("pending_library_rebuild", stored)
+        self.assertNotIn("pending_library_rebuild_generation", stored)
+
+    def test_quick_connect_drains_delayed_reader_output(self):
+        class _DelayedStdout:
+            def __iter__(self):
+                time.sleep(0.4)
+                yield json.dumps(
+                    {"event": "done", "access_token": "tok", "user_id": "u1"}
+                ) + "\n"
+
+        class _Proc:
+            stdout = _DelayedStdout()
+            stderr = None
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        with patch.object(
+            self.wizard.subprocess, "Popen", return_value=_Proc()
+        ), patch.object(self.wizard, "_progress_canceled", return_value=False):
+            result = self.wizard._quick_connect("https://jf.test", False)
+        self.assertEqual(result["access_token"], "tok")
+
     def test_token_cache_path_falls_back_only_for_empty_setting(self):
         default = os.path.join(self.profile, "token_cache.json")
         path = self.config_store.token_cache_path

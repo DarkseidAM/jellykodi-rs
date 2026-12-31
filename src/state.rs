@@ -887,6 +887,48 @@ impl AppState {
             .map(|session| (session.account_key.clone(), session.library_server_id.clone()))
     }
 
+    /// Bind playback sessions admitted under the endpoint fallback key (before
+    /// any library identity existed) to the same server resolved by publication.
+    pub fn bind_unbound_playback_provenance(&self, server_id: &str) {
+        if server_id.is_empty() {
+            return;
+        }
+        let bound_sessions: Vec<String> = {
+            let mut sessions = self
+                .admitted_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut bound = Vec::new();
+            for session in sessions.iter_mut() {
+                if session.library_server_id.is_none()
+                    && session.account_key.starts_with("endpoint:")
+                {
+                    session.library_server_id = Some(server_id.to_string());
+                    bound.push(session.session_id.clone());
+                }
+            }
+            bound
+        };
+        if bound_sessions.is_empty() {
+            return;
+        }
+        let active_session = self
+            .active_playback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, sid)| sid.clone());
+        if active_session.is_some_and(|sid| bound_sessions.contains(&sid)) {
+            let mut active_server_id = self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active_server_id.is_none() {
+                *active_server_id = Some(server_id.to_string());
+            }
+        }
+    }
+
     /// Atomically record a new playback session and mark playback active.
     pub fn begin_playback_session(
         &self,

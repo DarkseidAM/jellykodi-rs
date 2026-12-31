@@ -331,14 +331,20 @@ def test_same_server_address_edit_rewrites_art_without_full_resync(
             or 0,
             what="rewritten art URLs",
         )
-        after_count = scalar(map_db, "SELECT COUNT(*) FROM map") or 0
-        after_full = scalar(
-            map_db, "SELECT v FROM meta WHERE k='last_full_sync'"
-        )
         _poll(
             lambda: scalar(map_db, "SELECT v FROM meta WHERE k='server_url'")
             == new_url,
             what="map identity updated after artwork rewrite",
+        )
+        _poll(
+            lambda: (
+                (lambda st: bool(st) and not st.get("syncing"))(_status_if_online(sc2))
+            ),
+            what="sync idle after address edit",
+        )
+        after_count = scalar(map_db, "SELECT COUNT(*) FROM map") or 0
+        after_full = scalar(
+            map_db, "SELECT v FROM meta WHERE k='last_full_sync'"
         )
         assert after_count == before_count
         assert after_full == before_full
