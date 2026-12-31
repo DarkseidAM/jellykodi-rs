@@ -14,7 +14,7 @@
 //! `e2e/tests/test_context.py` against the live daemon + fake.
 
 use jellykodi_rs::ipc;
-use jellykodi_rs::testutil::{client_and_state, spawn_mock};
+use jellykodi_rs::testutil::{client_and_state, spawn_mock, spawn_mock_with};
 
 #[tokio::test]
 async fn unknown_command_returns_error() {
@@ -296,6 +296,124 @@ async fn started_during_transition_fence_is_tracked_and_reported() {
         mock.paths().iter().any(|p| p.contains("/Sessions/Playing")),
         "started during fence must be reported: {:?}",
         mock.paths()
+    );
+}
+
+#[tokio::test]
+async fn untagged_started_for_admitted_session_is_tracked_during_fence() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    state.record_admitted_play_session("ps-admitted", &client.account_key());
+    state.set_library_transition_pending(true);
+    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-admitted\",\"pos\":0.0,\"duration\":10.0}";
+    let reply = ipc::dispatch(started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_none(), "{reply}");
+    assert!(state.is_playing());
+    assert!(
+        mock.paths().iter().any(|p| p.contains("/Sessions/Playing")),
+        "admitted untagged started must be reported: {:?}",
+        mock.paths()
+    );
+}
+
+#[tokio::test]
+async fn untagged_started_for_admitted_session_is_rejected_after_account_change() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+    client.adopt_server_identity("srv-old");
+    state.record_admitted_play_session("ps-old", &client.account_key());
+    client.adopt_server_identity("srv-new");
+    state.set_library_transition_pending(true);
+    let started = "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-old\",\"pos\":0.0,\"duration\":10.0}";
+    let reply = ipc::dispatch(started, &client, &state).await.unwrap();
+    assert!(reply.get("ignored").is_some(), "{reply}");
+    assert!(!state.is_playing());
+    assert!(mock.paths().is_empty());
+}
+
+#[tokio::test]
+async fn stop_local_write_uses_identity_admitted_before_awaits() {
+    let mock = spawn_mock_with(Some("/Users/u1/Items/list-movie"), None);
+    let client = jellykodi_rs::jellyfin::JellyfinClient::new(&jellykodi_rs::config::Config {
+        server_url: mock.base.clone(),
+        server_id: Some("old-srv".into()),
+        user_id: "u1".into(),
+        access_token: "tok".into(),
+        ..jellykodi_rs::config::Config::default()
+    })
+    .unwrap();
+    let state = std::sync::Arc::new(jellykodi_rs::state::AppState::with_tuning(
+        jellykodi_rs::state::Tuning::default(),
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let video_db = temp.path().join("MyVideos150.db");
+    let map_path = temp.path().join("map.db");
+    let mut conn = jellykodi_rs::sync::schema::open_fresh_db(&video_db).unwrap();
+    let mut cache = jellykodi_rs::sync::schema::FkCache::init(&conn).unwrap();
+    let movie = jellykodi_rs::jellyfin::types::JellyfinItem {
+        id: "list-movie".into(),
+        name: "Movie".into(),
+        item_type: "Movie".into(),
+        ..Default::default()
+    };
+    jellykodi_rs::sync::schema::bulk_insert_items(
+        &mut conn,
+        &mut cache,
+        &client,
+        &[movie],
+        0,
+    )
+    .unwrap();
+    jellykodi_rs::sync::schema::finalize_staging_db(&mut conn).unwrap();
+    jellykodi_rs::sync::schema::MapDb::rebuild_and_finalize(
+        &map_path,
+        1,
+        &cache.take_map(),
+        &[],
+        false,
+        "2026-01-01T00:00:00Z",
+    )
+    .unwrap();
+    drop(conn);
+    *state.library_paths.write().await = Some(jellykodi_rs::state::LibraryPaths {
+        kodi_db_dir: temp.path().to_path_buf(),
+        map_db_path: map_path,
+    });
+
+    let key = client.account_key();
+    state.begin_playback("list-movie", "ps-1");
+    state.set_playing(true);
+    let line = format!(
+        "EVENT {{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{key}\"}}"
+    );
+    let widgets_guard = state.widgets.write().await;
+    let dispatch_task = tokio::spawn({
+        let client = client.clone();
+        let state = std::sync::Arc::clone(&state);
+        async move { ipc::dispatch(&line, &client, &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    client.adopt_server_identity("new-srv");
+    drop(widgets_guard);
+    dispatch_task.await.unwrap().unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline
+        && !mock
+            .paths()
+            .iter()
+            .any(|p| p.contains("/Sessions/Playing/Stopped"))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let conn = rusqlite::Connection::open(&video_db).unwrap();
+    let bookmarks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        bookmarks, 0,
+        "local stop write must be skipped after an identity change"
     );
 }
 

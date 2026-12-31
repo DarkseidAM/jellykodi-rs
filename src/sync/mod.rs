@@ -662,6 +662,9 @@ fn commit_library_pair(
             journal_path.display()
         )));
     }
+    // Hold the map swap lock across the video snapshot/swap and map publication
+    // so admitted stop writes cannot land in the replacement databases.
+    let _map_swap_lock = schema::acquire_map_swap_lock(map_path)?;
     let target_existed = target_swap.try_exists()?;
     let backup_created = prepare_swap_backup(target_swap, &backup)?;
     if target_existed && !backup_created {
@@ -723,7 +726,7 @@ fn commit_library_pair(
             journal_err,
         );
     }
-    if let Err(map_err) = publish_staged_file(map_staging, map_path) {
+    if let Err(map_err) = schema::publish_staged_file_locked(map_staging, map_path) {
         if let Err(rb_err) = begin_rollback(&journal_path, &mut journal) {
             warn!(
                 "map publish failed ({map_err}); rollback journal write failed ({rb_err}); recovery pending"
@@ -3321,6 +3324,76 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(resolve_startup_server_id(&no_cfg, None), None);
+    }
+
+    #[test]
+    fn commit_library_pair_waits_for_map_reader_before_video_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_dir = temp.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let target = db_dir.join("MyVideos150.db");
+        let mut conn = schema::open_fresh_db(&target).unwrap();
+        conn.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Original')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut conn).unwrap();
+        drop(conn);
+
+        let staging = temp.path().join("staging.db");
+        let mut stg = schema::open_fresh_db(&staging).unwrap();
+        stg.execute(
+            "INSERT INTO movie (idMovie, idFile, c00) VALUES (1, 1, 'Replacement')",
+            [],
+        )
+        .unwrap();
+        schema::finalize_staging_db(&mut stg).unwrap();
+        drop(stg);
+
+        let map_path = temp.path().join("map.db");
+        let map_staging = temp.path().join("map-staging.db");
+        std::fs::write(&map_staging, b"staged-map").unwrap();
+        let reader = schema::acquire_map_read_guard(&map_path).unwrap();
+        let state = Arc::new(AppState::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target_t = target.clone();
+        let staging_t = staging.clone();
+        let map_t = map_path.clone();
+        let map_staging_t = map_staging.clone();
+        let state_t = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let result = commit_library_pair(
+                "waiting-publication",
+                &staging_t,
+                &target_t,
+                &map_staging_t,
+                &map_t,
+                false,
+                &state_t,
+            );
+            let _ = tx.send(result.is_ok());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "publication must wait for stop writes holding the map read guard"
+        );
+        let conn = rusqlite::Connection::open(&target).unwrap();
+        let title: String = conn
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Original", "video swap must wait for the map guard");
+        drop(conn);
+        drop(reader);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        handle.join().unwrap();
+        let conn = rusqlite::Connection::open(&target).unwrap();
+        let title: String = conn
+            .query_row("SELECT c00 FROM movie LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Replacement");
+        assert_eq!(std::fs::read(&map_path).unwrap(), b"staged-map");
     }
 
     #[test]

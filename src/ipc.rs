@@ -190,6 +190,7 @@ pub async fn dispatch(
                 "playback cancelled: library transition in progress".into(),
             ));
         }
+        state.record_admitted_play_session(&play.play_session_id, &client.account_key());
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -353,11 +354,16 @@ async fn handle_event_inner(
         .to_string();
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
-    let account_key = v
+    let mut account_key = v
         .get("account_key")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    if account_key.is_empty()
+        && let Some(admitted) = state.admitted_session_account_key(&play_session_id)
+    {
+        account_key = admitted;
+    }
 
     info!(
         "ipc event={event} item={item_id} psid={play_session_id} method={play_method} pos={pos:.1}s dur={duration:.1}s"
@@ -485,6 +491,7 @@ async fn handle_event_inner(
             }
         }
         "stopped" | "ended" => {
+            let admitted_key = client.account_key();
             if !replay {
                 state.end_playback_session(&item_id, &play_session_id);
             }
@@ -499,7 +506,6 @@ async fn handle_event_inner(
                 // 2. Background authoritative reporting and widget refresh
                 let c = client.clone();
                 let s = Arc::clone(state);
-                let admitted_key = client.account_key();
                 let iid = item_id.clone();
                 let msid = media_source_id.clone();
                 let psid = play_session_id.clone();

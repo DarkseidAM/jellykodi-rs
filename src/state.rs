@@ -233,6 +233,9 @@ pub struct AppState {
     transition_lock: StdMutex<()>,
     /// Serializes updates to the active playback session and `playing` flag.
     playback_lock: StdMutex<()>,
+    /// Play sessions issued by PLAY mapped to the account key at admission, so
+    /// untagged events from an admitted session can be attributed safely.
+    admitted_sessions: StdMutex<Vec<(String, String)>>,
     /// PlaySessionIds issued by `resolve_play` with a Transcode source.
     /// `handle_event` only invokes `stop_transcode` for sessions tracked here.
     transcode_sessions: StdMutex<std::collections::VecDeque<String>>,
@@ -332,6 +335,7 @@ impl AppState {
             deferred_terminals: StdMutex::new(Vec::new()),
             transition_lock: StdMutex::new(()),
             playback_lock: StdMutex::new(()),
+            admitted_sessions: StdMutex::new(Vec::new()),
             transcode_sessions: StdMutex::new(std::collections::VecDeque::new()),
             delta_notify: Notify::new(),
             delta_pending: AtomicBool::new(false),
@@ -834,6 +838,32 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(item_id);
+    }
+
+    pub fn record_admitted_play_session(&self, session_id: &str, account_key: &str) {
+        if session_id.is_empty() || account_key.is_empty() {
+            return;
+        }
+        let mut sessions = self
+            .admitted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if sessions.len() >= 32 {
+            sessions.remove(0);
+        }
+        sessions.push((session_id.to_string(), account_key.to_string()));
+    }
+
+    pub fn admitted_session_account_key(&self, session_id: &str) -> Option<String> {
+        if session_id.is_empty() {
+            return None;
+        }
+        self.admitted_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(sid, _)| sid == session_id)
+            .map(|(_, key)| key.clone())
     }
 
     /// Atomically record a new playback session and mark playback active.

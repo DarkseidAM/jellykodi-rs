@@ -2412,7 +2412,7 @@ pub fn acquire_map_read_guard(map_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
+pub(super) fn acquire_map_swap_lock(map_path: &Path) -> Result<std::fs::File> {
     let lock_path = map_swap_lock_path(map_path);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -2447,10 +2447,7 @@ fn checkpoint_map_for_publication(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Publish a staged replacement file over `target` with one atomic rename.
-/// The previous file remains at `target` if the rename fails.
-pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
-    let _map_swap = acquire_map_swap_lock(target)?;
+pub(super) fn publish_staged_file_locked(staging: &Path, target: &Path) -> Result<()> {
     // Flush committed WAL frames into the live map before deleting sidecars so
     // a failed rename cannot discard them.
     checkpoint_map_for_publication(target)?;
@@ -2465,6 +2462,13 @@ pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Publish a staged replacement file over `target` with one atomic rename.
+/// The previous file remains at `target` if the rename fails.
+pub fn publish_staged_file(staging: &Path, target: &Path) -> Result<()> {
+    let _map_swap = acquire_map_swap_lock(target)?;
+    publish_staged_file_locked(staging, target)
 }
 
 /// Flush the target's write-ahead log so an in-place backup is not blocked by stale frames.
