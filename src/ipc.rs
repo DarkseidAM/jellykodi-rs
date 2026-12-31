@@ -614,9 +614,7 @@ async fn handle_event_inner(
                 let psid = play_session_id.clone();
                 let pm = play_method.clone();
                 let nmt = next_media_type.clone();
-                let endpoint_unbound = !admitted_identity_bound
-                    && !account_key.is_empty()
-                    && admitted_key.starts_with("endpoint:");
+                let account_key_for_task = account_key.clone();
                 let raw_event = raw.to_string();
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
@@ -655,7 +653,7 @@ async fn handle_event_inner(
                     let guarded_identity = if guard_error {
                         None
                     } else {
-                        match guarded_map_path {
+                        match guarded_map_path.clone() {
                             Some(path) => match tokio::task::spawn_blocking(move || {
                                 crate::sync::schema::MapDb::library_identity(&path)
                             })
@@ -676,12 +674,42 @@ async fn handle_event_inner(
                             None => None,
                         }
                     };
+                    let (mut task_server_id, mut task_bound) =
+                        match s.admitted_session_provenance(&psid) {
+                            Some((_, server_id)) => (server_id, true),
+                            None => match s.active_playback_server_id(&iid, &psid) {
+                                Some(server_id) => (server_id, true),
+                                None => (
+                                    admitted_library_server_id.clone(),
+                                    admitted_identity_bound,
+                                ),
+                            },
+                        };
+                    if admitted_key.starts_with("endpoint:")
+                        && (!task_bound || task_server_id.is_none())
+                        && let Some(identity) = guarded_identity.as_ref()
+                        && let Some(path) = guarded_map_path.as_ref()
+                        && crate::sync::verify_endpoint_session_binding(
+                            path,
+                            &identity.server_id,
+                            &psid,
+                        )
+                        && task_server_id
+                            .as_deref()
+                            .is_none_or(|current| current == identity.server_id)
+                    {
+                        task_server_id = Some(identity.server_id.clone());
+                        task_bound = true;
+                    }
+                    let endpoint_unbound = !task_bound
+                        && !account_key_for_task.is_empty()
+                        && admitted_key.starts_with("endpoint:");
                     let identity_ok = !guard_error
                         && !endpoint_unbound
                         && stop_identity_matches_opt(
                             guarded_identity.as_ref(),
                             &admitted_key,
-                            admitted_library_server_id.as_deref(),
+                            task_server_id.as_deref(),
                         );
                     let defer_for_retry = identity_ok
                         && s.library_transition_pending()
@@ -795,8 +823,7 @@ async fn handle_event_inner(
                                 stopped_ok,
                                 fetched_item,
                                 admitted_account_key: &admitted_key,
-                                admitted_library_server_id: admitted_library_server_id
-                                    .as_deref(),
+                                admitted_library_server_id: task_server_id.as_deref(),
                             })
                             .await;
                         }

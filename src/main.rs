@@ -47,13 +47,14 @@ async fn main() {
         cfg.server_url
     );
 
-    let publication_recovery_ok = match sync::recover_unfinished_publication(&cfg) {
-        Ok(()) => true,
-        Err(e) => {
-            error!("unfinished library publication recovery failed: {e}");
-            false
-        }
-    };
+    let (publication_recovery_ok, recovery_resync_required) =
+        match sync::recover_unfinished_publication(&cfg) {
+            Ok(resync_required) => (true, resync_required),
+            Err(e) => {
+                error!("unfinished library publication recovery failed: {e}");
+                (false, false)
+            }
+        };
 
     let client = match JellyfinClient::new(&cfg) {
         Ok(c) => c,
@@ -108,10 +109,15 @@ async fn main() {
     if transition_required || !publication_recovery_ok {
         sync::mark_untagged_playback_blocked(&cfg);
     }
-    state.set_library_transition_pending(!publication_recovery_ok || transition_required);
+    state.set_library_transition_pending(
+        !publication_recovery_ok || transition_required || recovery_resync_required,
+    );
     state.set_reject_untagged_playback(
         sync::untagged_playback_blocked(&cfg) || state.reject_untagged_playback(),
     );
+    if recovery_resync_required {
+        state.request_resync();
+    }
 
     let sock = cfg.socket_path.clone();
     let allow_other_uid = cfg.ipc_allow_other_uid;
@@ -130,10 +136,11 @@ async fn main() {
     });
 
     let mut sync_task = if args.ipc_only {
-        tokio::spawn(async {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            }
+        let sync_client = client.clone();
+        let sync_cfg = cfg.clone();
+        let sync_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            sync::run_ipc_maintenance(sync_client, sync_cfg, sync_state).await;
         })
     } else {
         let sync_client = client.clone();

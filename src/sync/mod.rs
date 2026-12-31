@@ -328,7 +328,28 @@ pub(crate) fn verify_endpoint_session_binding(
     })
 }
 
-fn sync_client_identity_from_map(
+async fn sync_client_identity_from_map(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) -> bool {
+    let client = client.clone();
+    let cfg = cfg.clone();
+    let state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        sync_client_identity_from_map_blocking(&client, &cfg, &state)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!("sync_client_identity_from_map join failed: {e}");
+            false
+        }
+    }
+}
+
+fn sync_client_identity_from_map_blocking(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
@@ -450,6 +471,24 @@ fn schedule_transition_retry(
     state.request_resync();
 }
 
+fn schedule_fenced_rebuild_retry(
+    state: &Arc<AppState>,
+    failures: &mut u32,
+    retry_at: &mut Option<Instant>,
+    error: &JellyError,
+) {
+    if error
+        .to_string()
+        .contains("aborted swap to protect the live library")
+    {
+        *failures = failures.saturating_add(1);
+        *retry_at = Some(Instant::now() + std::time::Duration::from_secs(60));
+        state.request_resync();
+    } else {
+        schedule_transition_retry(state, failures, retry_at);
+    }
+}
+
 fn is_sqlite_busy_error(err: &JellyError) -> bool {
     matches!(
         err,
@@ -500,7 +539,18 @@ fn force_rebuild_marker_requested(cfg: &Config) -> bool {
     }
 }
 
-fn take_force_rebuild_marker(cfg: &Config) -> Option<String> {
+async fn take_force_rebuild_marker(cfg: &Config) -> Option<String> {
+    let cfg = cfg.clone();
+    match tokio::task::spawn_blocking(move || take_force_rebuild_marker_blocking(&cfg)).await {
+        Ok(token) => token,
+        Err(e) => {
+            warn!("take_force_rebuild_marker join failed: {e}");
+            None
+        }
+    }
+}
+
+fn take_force_rebuild_marker_blocking(cfg: &Config) -> Option<String> {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
     match force_rebuild_marker_token(cfg) {
         Ok(token) => token,
@@ -517,7 +567,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn finish_rebuild_markers(cfg: &Config, active_token: Option<&str>) -> Option<bool> {
+async fn finish_rebuild_markers(
+    cfg: &Config,
+    active_token: Option<&str>,
+) -> Option<bool> {
+    let cfg = cfg.clone();
+    let active_token = active_token.map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        finish_rebuild_markers_blocking(&cfg, active_token.as_deref())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!("finish_rebuild_markers join failed: {e}");
+            None
+        }
+    }
+}
+
+fn finish_rebuild_markers_blocking(cfg: &Config, active_token: Option<&str>) -> Option<bool> {
     let _swap_lock = schema::acquire_map_swap_lock(&cfg.map_db_path).ok();
     let current_token = match force_rebuild_marker_token(cfg) {
         Ok(token) => token,
@@ -704,23 +773,37 @@ fn abort_deferred_publication(journal: &PublicationJournal, journal_path: &Path)
     })
 }
 
-fn undo_video_swap(journal: &PublicationJournal) -> Result<()> {
+/// Returns true when the rollback had to clear a first-time-installed database
+/// in place instead of unlinking it, which requires a follow-up full sync.
+fn undo_video_swap(journal: &PublicationJournal) -> Result<bool> {
     if journal.target_existed {
         if journal.backup_created {
             restore_from_backup(&journal.backup, &journal.target_video)?;
         }
+        Ok(false)
     } else {
         // Always call the removal helper so an absent target still gets a
         // durable parent-directory sync before the journal is cleared.
-        remove_database_file(&journal.target_video)?;
+        match remove_database_file(&journal.target_video) {
+            Ok(()) => Ok(false),
+            Err(JellyError::Deferred(_)) => {
+                schema::clear_video_database_rows(&journal.target_video)?;
+                warn!(
+                    target = %journal.target_video.display(),
+                    "first-time database cannot be unlinked while Kodi runs; cleared media rows in place"
+                );
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
-    Ok(())
 }
 
 /// Recover a publication that was interrupted after staging or installing the
 /// replacement video database. Journal read, validation and actions all run
 /// under a publication lock derived from the map path, before serving IPC.
-pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
+/// Returns true when a follow-up full sync is required.
+pub fn recover_unfinished_publication(cfg: &Config) -> Result<bool> {
     let journal_path = publication_journal_path(&cfg.map_db_path);
     let _publication_lock = acquire_swap_lock(&publication_lock_path(&cfg.map_db_path))?;
     let raw = match std::fs::read_to_string(&journal_path) {
@@ -728,7 +811,7 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Confirm a prior journal removal is durable before resuming deltas.
             sync_parent_dir(&journal_path)?;
-            return Ok(());
+            return Ok(false);
         }
         Err(e) => return Err(e.into()),
     };
@@ -745,10 +828,11 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
     let map_live = MapDb::get_meta_strict(&cfg.map_db_path, "publication_id")?
         .as_deref()
         == Some(journal.publication_id.as_str());
+    let mut resync_required = false;
     match journal.phase {
         PublicationPhase::Prepared | PublicationPhase::Rollback => {
             warn!("recovering interrupted/rolled-back library publication");
-            undo_video_swap(&journal)?;
+            resync_required |= undo_video_swap(&journal)?;
             cleanup_publication_staging(&journal);
             remove_publication_journal_checked(&journal_path)?;
         }
@@ -767,7 +851,7 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
                     Err(e) => {
                         warn!("interrupted map publication failed ({e}); rolling back video database");
                         begin_rollback(&journal_path, &mut journal)?;
-                        undo_video_swap(&journal)?;
+                        resync_required |= undo_video_swap(&journal)?;
                         cleanup_publication_staging(&journal);
                         remove_publication_journal_checked(&journal_path)?;
                     }
@@ -777,13 +861,87 @@ pub fn recover_unfinished_publication(cfg: &Config) -> Result<()> {
                 if let Err(e) = begin_rollback(&journal_path, &mut journal) {
                     warn!("failed to record rollback phase ({e}); continuing rollback");
                 }
-                undo_video_swap(&journal)?;
+                resync_required |= undo_video_swap(&journal)?;
                 cleanup_publication_staging(&journal);
                 remove_publication_journal_checked(&journal_path)?;
             }
         }
     }
-    Ok(())
+    Ok(resync_required)
+}
+
+/// Maintenance loop for `--ipc-only`: recover unfinished publications and clear
+/// the identity fence only when the library identity verifies.
+pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut recovery_resync_waiting = false;
+    loop {
+        let shutdown = state.shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        if state.is_shutting_down() {
+            break;
+        }
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tick.tick() => {}
+        }
+        if state.is_shutting_down() {
+            break;
+        }
+        if state.is_playing() {
+            continue;
+        }
+        if publication_journal_path(&cfg.map_db_path)
+            .try_exists()
+            .unwrap_or(true)
+        {
+            let cfg_recover = cfg.clone();
+            match tokio::task::spawn_blocking(move || {
+                recover_unfinished_publication(&cfg_recover)
+            })
+            .await
+            {
+                Ok(Ok(resync_needed)) => {
+                    if resync_needed {
+                        recovery_resync_waiting = true;
+                        state.set_library_transition_pending(true);
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!("ipc-only publication recovery deferred: {e}");
+                    continue;
+                }
+                Err(e) => {
+                    warn!("ipc-only publication recovery join failed: {e}");
+                    continue;
+                }
+            }
+        }
+        if recovery_resync_waiting || !state.library_transition_pending() {
+            continue;
+        }
+        if cfg.pending_library_rebuild || force_rebuild_marker_requested(&cfg) {
+            continue;
+        }
+        match resolve_library_identity_check(&client, &cfg, &state).await {
+            IdentityCheck::Ready => {
+                if sync_client_identity_from_map(&client, &cfg, &state).await {
+                    clear_transition_fence(&client, &state).await;
+                    if untagged_playback_blocked(&cfg) {
+                        state.set_reject_untagged_playback(true);
+                    }
+                    info!("library identity verified in ipc-only mode; transition fence cleared");
+                }
+            }
+            IdentityCheck::Rebuild(_) => {
+                warn!("library identity changed; full sync required before clearing ipc-only fence");
+            }
+            IdentityCheck::Unresolved => {
+                warn!("library identity unresolved in ipc-only mode; keeping fence");
+            }
+        }
+    }
 }
 
 /// Publish the replacement video DB and map together with a durable journal so a
@@ -1043,7 +1201,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         } else {
             match resolve_library_identity_check(&client, &cfg, &state).await {
                 IdentityCheck::Ready => {
-                    if sync_client_identity_from_map(&client, &cfg, &state) {
+                    if sync_client_identity_from_map(&client, &cfg, &state).await {
                         clear_transition_fence(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
@@ -1089,7 +1247,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             // Defer to the idle gate so delta/poll keep running (same policy as manual resync).
             state.request_resync();
         } else {
-            if let Some(token) = take_force_rebuild_marker(&cfg) {
+            if let Some(token) = take_force_rebuild_marker(&cfg).await {
                 active_rebuild_token = Some(token);
                 confirmed_rebuild = true;
                 force_identity_rebuild = true;
@@ -1109,7 +1267,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref()).await;
                     active_rebuild_token = None;
                     let rebuild_again = match finish {
                         Some(again) => {
@@ -1131,7 +1289,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         skip_initial_delta = true;
                         state.set_library_transition_pending(true);
                         state.request_resync();
-                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
+                    } else if sync_client_identity_from_map(&client, &cfg, &state).await {
                         clear_transition_fence(&client, &state).await;
                         if !state.is_shutting_down() && state.take_delta_pending() {
                             state.delta_notify.notify_one();
@@ -1184,7 +1342,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
         if state.is_playing() {
             state.request_resync();
         } else {
-            if let Some(token) = take_force_rebuild_marker(&cfg) {
+            if let Some(token) = take_force_rebuild_marker(&cfg).await {
                 active_rebuild_token = Some(token);
                 confirmed_rebuild = true;
             }
@@ -1199,7 +1357,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
             .await
             {
                 Ok(()) => {
-                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref());
+                    let finish = finish_rebuild_markers(&cfg, active_rebuild_token.as_deref()).await;
                     active_rebuild_token = None;
                     let rebuild_again = match finish {
                         Some(again) => {
@@ -1223,7 +1381,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         skip_initial_delta = true;
                         state.set_library_transition_pending(true);
                         state.request_resync();
-                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
+                    } else if sync_client_identity_from_map(&client, &cfg, &state).await {
                         clear_transition_fence(&client, &state).await;
                     } else {
                         warn!("published library identity unavailable after rebuild; deferring");
@@ -1267,6 +1425,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     busy_retry_pending = false;
                     warn!("identity rebuild failed; keeping existing library: {e}");
                     state.set_last_error(e.to_string()).await;
+                    if state.library_transition_pending() {
+                        schedule_fenced_rebuild_retry(
+                            &state,
+                            &mut transition_retry_failures,
+                            &mut transition_retry_at,
+                            &e,
+                        );
+                    }
                 }
             }
         }
@@ -1384,11 +1550,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     if recovery_pending {
                         if retry_ready && !state.is_playing() {
                             match recover_unfinished_publication(&cfg) {
-                                Ok(()) => {
+                                Ok(resync_needed) => {
                                     recovery_pending = false;
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
-                                    if map_empty || force_identity_rebuild {
+                                    if resync_needed || map_empty || force_identity_rebuild {
                                         state.request_resync();
                                     } else {
                                         identity_unresolved = true;
@@ -1406,7 +1572,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                     } else if identity_unresolved && retry_ready {
                         match resolve_library_identity_check(&client, &cfg, &state).await {
                             IdentityCheck::Ready => {
-                                if sync_client_identity_from_map(&client, &cfg, &state) {
+                                if sync_client_identity_from_map(&client, &cfg, &state).await {
                                     identity_unresolved = false;
                                     block_delta = false;
                                     transition_retry_at = None;
@@ -1477,7 +1643,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         }
                         if proceed {
                             state.take_pending_resync();
-                            if let Some(token) = take_force_rebuild_marker(&cfg) {
+                            if let Some(token) = take_force_rebuild_marker(&cfg).await {
                                 active_rebuild_token = Some(token);
                                 confirmed_rebuild = true;
                                 force_identity_rebuild = true;
@@ -1500,7 +1666,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
-                                    );
+                                    )
+                                    .await;
                                     active_rebuild_token = None;
                                     let rebuild_again = match finish {
                                         Some(again) => {
@@ -1525,7 +1692,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         block_delta = true;
                                         state.set_library_transition_pending(true);
                                         state.request_resync();
-                                    } else if sync_client_identity_from_map(&client, &cfg, &state) {
+                                    } else if sync_client_identity_from_map(&client, &cfg, &state).await {
                                         clear_transition_fence(&client, &state).await;
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
@@ -1594,6 +1761,14 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     busy_retry_pending = false;
                                     warn!("manual full sync failed: {e}");
                                     state.set_last_error(e.to_string()).await;
+                                    if state.library_transition_pending() {
+                                        schedule_fenced_rebuild_retry(
+                                            &state,
+                                            &mut transition_retry_failures,
+                                            &mut transition_retry_at,
+                                            &e,
+                                        );
+                                    }
                                 }
                             }
                             if state.is_shutting_down() {
@@ -3665,7 +3840,7 @@ mod tests {
         .unwrap();
         let state = Arc::new(AppState::new());
         client.adopt_server_identity("old-srv");
-        assert!(!sync_client_identity_from_map(&client, &cfg, &state));
+        assert!(!sync_client_identity_from_map_blocking(&client, &cfg, &state));
         assert_eq!(client.account_key(), "old-srv|u1");
 
         MapDb::set_library_identity(
@@ -3677,7 +3852,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(sync_client_identity_from_map(&client, &cfg, &state));
+        assert!(sync_client_identity_from_map_blocking(&client, &cfg, &state));
         assert_eq!(client.account_key(), "new-srv|u1");
     }
 
@@ -3709,7 +3884,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(sync_client_identity_from_map(&client, &cfg, &state));
+        assert!(sync_client_identity_from_map_blocking(&client, &cfg, &state));
         assert_eq!(
             state.admitted_session_provenance("ps-1"),
             Some((endpoint_key, Some("srv-new".into())))
@@ -3752,7 +3927,7 @@ mod tests {
         )
         .unwrap();
         let state = Arc::new(AppState::new());
-        assert!(sync_client_identity_from_map(&client, &cfg, &state));
+        assert!(sync_client_identity_from_map_blocking(&client, &cfg, &state));
         assert!(
             !verify_endpoint_session_binding(&map_path, "srv-b", "ps-old"),
             "a session bound to the previous library must not become valid for the replacement"
@@ -3778,7 +3953,7 @@ mod tests {
                     let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
                 }));
             });
-            let result = finish_rebuild_markers(&cfg_for_finish, None);
+            let result = finish_rebuild_markers_blocking(&cfg_for_finish, None);
             FINISH_MARKER_HOOK.with(|slot| *slot.borrow_mut() = None);
             result
         });
@@ -3812,7 +3987,7 @@ mod tests {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        assert_eq!(finish_rebuild_markers(&cfg, Some("req-old")), Some(true));
+        assert_eq!(finish_rebuild_markers_blocking(&cfg, Some("req-old")), Some(true));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()
@@ -3834,7 +4009,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            finish_rebuild_markers(&cfg, Some("req-a")),
+            finish_rebuild_markers_blocking(&cfg, Some("req-a")),
             None,
             "a marker read failure must not clear or acknowledge the request"
         );
@@ -3853,7 +4028,7 @@ mod tests {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        assert_eq!(take_force_rebuild_marker(&cfg).as_deref(), Some("req-a"));
+        assert_eq!(take_force_rebuild_marker_blocking(&cfg).as_deref(), Some("req-a"));
         assert!(
             force_rebuild_marker_requested(&cfg),
             "a taken request must remain visible to a restart before publication"
@@ -3866,7 +4041,7 @@ mod tests {
         );
 
         MapDb::set_meta(&map_path, "force_rebuild", "req-b").unwrap();
-        assert_eq!(finish_rebuild_markers(&cfg, Some("req-a")), Some(true));
+        assert_eq!(finish_rebuild_markers_blocking(&cfg, Some("req-a")), Some(true));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()
@@ -3874,7 +4049,7 @@ mod tests {
             Some("req-b"),
             "a later request must be distinguished from the in-flight one"
         );
-        assert_eq!(finish_rebuild_markers(&cfg, Some("req-b")), Some(false));
+        assert_eq!(finish_rebuild_markers_blocking(&cfg, Some("req-b")), Some(false));
         assert_eq!(
             MapDb::get_meta(&map_path, "force_rebuild")
                 .unwrap()

@@ -2298,6 +2298,54 @@ fn replace_live_file(staging: &Path, target: &Path) -> Result<()> {
 }
 
 /// Safely remove a live database installed at a previously absent path.
+/// Clear media rows in place through one transaction so rollback can finish
+/// while Kodi holds an open handle to a first-time-installed database.
+pub fn clear_video_database_rows(target: &Path) -> Result<()> {
+    let conn = Connection::open(target)?;
+    conn.busy_timeout(std::time::Duration::from_secs(8))?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    let tx = conn.unchecked_transaction()?;
+    for table in [
+        "actor_link",
+        "director_link",
+        "writer_link",
+        "genre_link",
+        "studio_link",
+        "tag_link",
+        "country_link",
+        "bookmark",
+        "streamdetails",
+        "videoversion",
+        "version",
+        "art",
+        "rating",
+        "uniqueid",
+        "movie",
+        "episode",
+        "seasons",
+        "tvshow",
+        "sets",
+        "files",
+        "tvshowlinkpath",
+        "actor",
+        "studio",
+        "genre",
+        "tag",
+        "country",
+    ] {
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            params![table],
+            |row| row.get(0),
+        )?;
+        if exists > 0 {
+            tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub fn remove_database_file(target: &Path) -> Result<()> {
     if target.try_exists()? {
         ensure_database_quiesced(target)?;
@@ -4003,6 +4051,57 @@ impl MapDb {
             user_id,
             server_url,
         }))
+    }
+
+    /// Read the map row count and library identity in one read transaction.
+    pub fn library_snapshot(path: &Path) -> Result<(u64, Option<LibraryIdentity>)> {
+        let conn = open_map_db(path)?;
+        let tx = conn.unchecked_transaction()?;
+        let count: u64 = match tx.query_row("SELECT COUNT(*) FROM map", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(n) => n.max(0) as u64,
+            Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                if msg.contains("no such table") =>
+            {
+                0
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let get = |key: &str| -> Result<Option<String>> {
+            let mut stmt = match tx.prepare("SELECT v FROM meta WHERE k=?1") {
+                Ok(s) => s,
+                Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+                    if msg.contains("no such table") =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut rows = stmt.query(params![key])?;
+            if let Some(row) = rows.next()? {
+                return Ok(Some(row.get(0)?));
+            }
+            Ok(None)
+        };
+        let identity = match get("server_id")? {
+            Some(server_id) if !server_id.is_empty() => {
+                let user_id = get("user_id")?.unwrap_or_default();
+                if user_id.is_empty() {
+                    None
+                } else {
+                    let server_url = get("server_url")?.unwrap_or_default();
+                    Some(LibraryIdentity {
+                        server_id,
+                        user_id,
+                        server_url,
+                    })
+                }
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        Ok((count, identity))
     }
 
     pub fn set_library_identity(path: &Path, identity: &LibraryIdentity) -> Result<()> {

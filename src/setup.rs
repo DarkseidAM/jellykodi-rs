@@ -598,38 +598,45 @@ async fn wait_for_quick_connect(
 }
 
 pub async fn library_status(map_db: &Path) -> SetupResult<Value> {
-    let present = map_db.try_exists().map_err(|e| {
-        SetupError::new("library_read_failed", format!("Library read failed: {e}"))
-    })?;
-    if !present {
-        return Ok(json!({
-            "present": false,
-            "count": 0,
-            "server_id": Value::Null,
-            "user_id": Value::Null,
-            "server_url": Value::Null,
-        }));
-    }
-    let count = MapDb::map_row_count(map_db)
-        .map_err(|e| SetupError::new("library_read_failed", format!("Library read failed: {e}")))?;
-    let identity = MapDb::library_identity(map_db)
-        .map_err(|e| SetupError::new("library_read_failed", format!("Library read failed: {e}")))?;
-    Ok(match identity {
-        Some(ident) => json!({
-            "present": true,
-            "count": count,
-            "server_id": ident.server_id,
-            "user_id": ident.user_id,
-            "server_url": ident.server_url,
-        }),
-        None => json!({
-            "present": true,
-            "count": count,
-            "server_id": Value::Null,
-            "user_id": Value::Null,
-            "server_url": Value::Null,
-        }),
+    let map_path = map_db.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _map_guard = crate::sync::schema::acquire_map_read_guard(&map_path).map_err(|e| {
+            SetupError::new("library_read_failed", format!("Library read failed: {e}"))
+        })?;
+        let present = map_path.try_exists().map_err(|e| {
+            SetupError::new("library_read_failed", format!("Library read failed: {e}"))
+        })?;
+        if !present {
+            return Ok(json!({
+                "present": false,
+                "count": 0,
+                "server_id": Value::Null,
+                "user_id": Value::Null,
+                "server_url": Value::Null,
+            }));
+        }
+        let (count, identity) = MapDb::library_snapshot(&map_path).map_err(|e| {
+            SetupError::new("library_read_failed", format!("Library read failed: {e}"))
+        })?;
+        Ok(match identity {
+            Some(ident) => json!({
+                "present": true,
+                "count": count,
+                "server_id": ident.server_id,
+                "user_id": ident.user_id,
+                "server_url": ident.server_url,
+            }),
+            None => json!({
+                "present": true,
+                "count": count,
+                "server_id": Value::Null,
+                "user_id": Value::Null,
+                "server_url": Value::Null,
+            }),
+        })
     })
+    .await
+    .map_err(|e| SetupError::new("library_read_failed", format!("Library read failed: {e}")))?
 }
 
 fn parse_flags(args: &[String]) -> SetupResult<(String, BTreeMap<String, String>)> {
