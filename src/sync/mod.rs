@@ -986,11 +986,13 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                 }
                 Ok(Err(e)) => {
                     state.set_publication_recovery_pending(true);
+                    state.set_library_transition_pending(true);
                     warn!("ipc-only publication recovery deferred: {e}");
                     continue;
                 }
                 Err(e) => {
                     state.set_publication_recovery_pending(true);
+                    state.set_library_transition_pending(true);
                     warn!("ipc-only publication recovery join failed: {e}");
                     continue;
                 }
@@ -1036,10 +1038,22 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                 Err(e) => {
                     warn!("ipc-only recovery full sync failed: {e}");
                     state.set_last_error(e.to_string()).await;
-                    let fence_required = state.library_transition_pending()
+                    let recovery_required = matches!(e, JellyError::RecoveryPending(_))
+                        || publication_journal_path(&cfg.map_db_path)
+                            .try_exists()
+                            .unwrap_or(true)
+                        || MapDb::get_meta_strict(&cfg.map_db_path, "needs_full_sync")
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("1");
+                    if recovery_required {
+                        state.set_publication_recovery_pending(true);
+                        state.set_library_transition_pending(true);
+                    } else if state.library_transition_pending()
                         || state.publication_recovery_pending()
-                        || state.transition_identity_server_id().is_some();
-                    if fence_required {
+                        || state.transition_identity_server_id().is_some()
+                    {
                         state.set_library_transition_pending(true);
                     }
                     state.request_resync();
@@ -4342,6 +4356,82 @@ mod tests {
         assert!(
             !state.library_transition_pending(),
             "fence must clear after the durable recovery retry succeeds"
+        );
+        state.request_shutdown();
+        maintenance.abort();
+    }
+
+    #[tokio::test]
+    async fn ipc_maintenance_fences_recovery_dir_sync_failure_without_prior_fence() {
+        let mock = crate::testutil::spawn_mock();
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "mock-server".into(),
+                user_id: "u1".into(),
+                server_url: mock.base.clone(),
+            },
+        )
+        .unwrap();
+        let video_dir = temp.path().join("video");
+        std::fs::create_dir_all(&video_dir).unwrap();
+        let journal_path = publication_journal_path(&map_path);
+        write_publication_journal(
+            &journal_path,
+            &PublicationJournal {
+                publication_id: "ipc-recover".into(),
+                phase: PublicationPhase::Prepared,
+                target_video: video_dir.join("MyVideos150.db"),
+                staging_video: temp.path().join("staging.db"),
+                target_map: map_path.clone(),
+                staging_map: temp.path().join("map-staging.db"),
+                backup: temp.path().join("backup.db"),
+                target_existed: false,
+                backup_created: false,
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: video_dir,
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        FAIL_PARENT_DIR_SYNC_GLOBAL
+            .lock()
+            .unwrap()
+            .push(temp.path().to_path_buf());
+        let maintenance = tokio::spawn(run_ipc_maintenance(
+            client.clone(),
+            cfg.clone(),
+            Arc::clone(&state),
+        ));
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && journal_path.exists() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert!(!journal_path.exists(), "journal must be unlinked");
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert!(
+            state.library_transition_pending(),
+            "fence must be raised when recovery durability fails without a prior fence"
+        );
+        assert!(state.publication_recovery_pending());
+        FAIL_PARENT_DIR_SYNC_GLOBAL.lock().unwrap().clear();
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && state.library_transition_pending() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !state.library_transition_pending(),
+            "fence must clear after the recovery retry succeeds"
         );
         state.request_shutdown();
         maintenance.abort();

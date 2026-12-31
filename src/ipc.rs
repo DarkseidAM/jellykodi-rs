@@ -605,7 +605,11 @@ async fn handle_event_inner(
                 );
                 return Ok(json!({"ok": true, "ignored": "stale_account"}));
             }
-            if state.playback_session_ended(&play_session_id) {
+            if !state.begin_playback_session_if_not_ended(
+                &item_id,
+                &play_session_id,
+                admitted_library_server_id.as_deref(),
+            ) {
                 info!(
                     event,
                     item_id,
@@ -614,13 +618,6 @@ async fn handle_event_inner(
                 );
                 return Ok(json!({"ok": true, "ignored": "already_stopped"}));
             }
-            // Playback restarted: server reports become authoritative again
-            // and a stop from the previous session is no longer current.
-            state.begin_playback_session(
-                &item_id,
-                &play_session_id,
-                admitted_library_server_id.as_deref(),
-            );
             if !item_id.is_empty()
                 && let Err(e) = client
                     .reporting_started(

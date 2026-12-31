@@ -890,7 +890,7 @@ impl AppState {
             .remove(item_id);
     }
 
-    pub fn mark_playback_session_ended(&self, session_id: &str) {
+    fn push_ended_session(&self, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
@@ -904,6 +904,55 @@ impl AppState {
             }
             ended.push(session_id.to_string());
         }
+    }
+
+    pub fn mark_playback_session_ended(&self, session_id: &str) {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.push_ended_session(session_id);
+    }
+
+    pub fn begin_playback_session_if_not_ended(
+        &self,
+        item_id: &str,
+        session_id: &str,
+        library_server_id: Option<&str>,
+    ) -> bool {
+        let _guard = self
+            .playback_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !session_id.is_empty()
+            && self
+                .ended_playback_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|id| id == session_id)
+        {
+            return false;
+        }
+        if !item_id.is_empty() {
+            self.clear_cw_optimistic(item_id);
+            let entry = Some((item_id.to_string(), session_id.to_string()));
+            *self
+                .active_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry.clone();
+            *self
+                .latest_playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = entry;
+            *self
+                .active_playback_server_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) =
+                library_server_id.map(str::to_string);
+        }
+        self.playing.store(true, Ordering::SeqCst);
+        true
     }
 
     pub fn playback_session_ended(&self, session_id: &str) -> bool {
@@ -949,7 +998,11 @@ impl AppState {
             .provenance_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let library_server_id = resolve_library_server_id();
+        let resolved = resolve_library_server_id();
+        let library_server_id = match (resolved.as_deref(), admission_server_id) {
+            (Some(library), Some(admission)) if library == admission => resolved.clone(),
+            _ => None,
+        };
         self.push_admitted_play_session(
             session_id,
             account_key,
@@ -1128,6 +1181,7 @@ impl AppState {
                 None => true,
             }
         };
+        self.push_ended_session(session_id);
         if matches {
             *active = None;
             *self
@@ -1157,6 +1211,7 @@ impl AppState {
             Some((active_item, active_session))
                 if active_item == item_id && active_session == session_id
         );
+        self.push_ended_session(session_id);
         if matches {
             *active = None;
             *self
@@ -2303,5 +2358,49 @@ mod tests {
         // Matching generation clears it.
         state.clear_last_error_if_gen(gen2).await;
         assert!(state.last_error.read().await.is_none());
+    }
+
+    #[test]
+    fn admission_mismatch_keeps_session_unbound() {
+        let state = AppState::new();
+        state.record_admitted_play_session_with_library(
+            "ps",
+            "endpoint:http://jf.test|u1",
+            || Some("srv-b".into()),
+            Some("srv-a"),
+        );
+        assert_eq!(
+            state.admitted_session_provenance("ps"),
+            Some(("endpoint:http://jf.test|u1".into(), None)),
+            "a publication between probe and recording must not bind the session"
+        );
+    }
+
+    #[test]
+    fn concurrent_stop_and_start_never_leave_playback_active() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..200 {
+            let state = AppState::new();
+            let barrier = Arc::new(Barrier::new(2));
+            let start_state = Arc::clone(&state);
+            let start_barrier = Arc::clone(&barrier);
+            let starter = std::thread::spawn(move || {
+                start_barrier.wait();
+                start_state.begin_playback_session_if_not_ended("id", "session", None);
+            });
+            let stop_state = Arc::clone(&state);
+            let stop_barrier = Arc::clone(&barrier);
+            let stopper = std::thread::spawn(move || {
+                stop_barrier.wait();
+                stop_state.mark_playback_session_ended("session");
+                stop_state.end_playback_session("id", "session");
+            });
+            starter.join().unwrap();
+            stopper.join().unwrap();
+            assert!(
+                !state.is_playing(),
+                "a stopped session must not remain active after both events"
+            );
+        }
     }
 }
