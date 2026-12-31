@@ -685,6 +685,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+static FAIL_PARENT_DIR_SYNC_GLOBAL: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
 fn sync_parent_dir(path: &Path) -> Result<()> {
     let parent = path
         .parent()
@@ -697,7 +701,12 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
             .is_some_and(|fail_dir| fail_dir == parent)
     });
     #[cfg(test)]
-    if injected {
+    let injected_global = FAIL_PARENT_DIR_SYNC_GLOBAL
+        .lock()
+        .map(|dirs| dirs.iter().any(|fail_dir| fail_dir == parent))
+        .unwrap_or(false);
+    #[cfg(test)]
+    if injected || injected_global {
         return Err(std::io::Error::other("injected parent dir sync failure").into());
     }
     std::fs::File::open(parent)?.sync_all()?;
@@ -955,9 +964,10 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
             .flatten()
             .as_deref()
             == Some("1");
-        if publication_journal_path(&cfg.map_db_path)
-            .try_exists()
-            .unwrap_or(true)
+        if state.publication_recovery_pending()
+            || publication_journal_path(&cfg.map_db_path)
+                .try_exists()
+                .unwrap_or(true)
             || needs_full_sync
         {
             let cfg_recover = cfg.clone();
@@ -967,6 +977,7 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
             .await
             {
                 Ok(Ok(resync_needed)) => {
+                    state.set_publication_recovery_pending(false);
                     if resync_needed {
                         recovery_resync_waiting = true;
                         state.set_library_transition_pending(true);
@@ -974,10 +985,12 @@ pub async fn run_ipc_maintenance(client: JellyfinClient, cfg: Config, state: Arc
                     }
                 }
                 Ok(Err(e)) => {
+                    state.set_publication_recovery_pending(true);
                     warn!("ipc-only publication recovery deferred: {e}");
                     continue;
                 }
                 Err(e) => {
+                    state.set_publication_recovery_pending(true);
                     warn!("ipc-only publication recovery join failed: {e}");
                     continue;
                 }
@@ -1231,8 +1244,12 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut recovery_pending = false;
     let mut recovery_resync_required = false;
     match recover_unfinished_publication_async(&cfg).await {
-        Ok(resync_required) => recovery_resync_required = resync_required,
+        Ok(resync_required) => {
+            state.set_publication_recovery_pending(false);
+            recovery_resync_required = resync_required;
+        }
         Err(e) => {
+            state.set_publication_recovery_pending(true);
             warn!("unfinished library publication recovery deferred: {e}");
             recovery_pending = true;
             mark_untagged_playback_blocked(&cfg);
@@ -1677,6 +1694,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         if retry_ready && !state.is_playing() {
                             match recover_unfinished_publication_async(&cfg).await {
                                 Ok(resync_needed) => {
+                                    state.set_publication_recovery_pending(false);
                                     recovery_pending = false;
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
@@ -1687,6 +1705,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     }
                                 }
                                 Err(e) => {
+                                    state.set_publication_recovery_pending(true);
                                     warn!("unfinished library publication recovery deferred: {e}");
                                     schedule_retry_backoff(
                                         &mut transition_retry_failures,
@@ -1739,6 +1758,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         let mut proceed = true;
                         if busy_retry_pending {
                             if let Err(e) = recover_unfinished_publication_async(&cfg).await {
+                                state.set_publication_recovery_pending(true);
                                 warn!("unfinished library publication recovery deferred: {e}");
                                 recovery_pending = true;
                                 block_delta = true;
@@ -1750,6 +1770,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 );
                                 proceed = false;
                             } else {
+                                state.set_publication_recovery_pending(false);
                                 let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
                                     .ok()
                                     .and_then(|p| schema::database_write_busy_reason(&p));
@@ -4259,6 +4280,61 @@ mod tests {
             Some("0"),
             "a successful recovery full sync clears the requirement"
         );
+    }
+
+    #[tokio::test]
+    async fn ipc_maintenance_retries_journal_dir_sync_before_clearing_fence() {
+        let mock = crate::testutil::spawn_mock();
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        MapDb::set_library_identity(
+            &map_path,
+            &LibraryIdentity {
+                server_id: "mock-server".into(),
+                user_id: "u1".into(),
+                server_url: mock.base.clone(),
+            },
+        )
+        .unwrap();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().to_path_buf(),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path,
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = Arc::new(AppState::new());
+        state.set_library_transition_pending(true);
+        state.set_publication_recovery_pending(true);
+        FAIL_PARENT_DIR_SYNC_GLOBAL
+            .lock()
+            .unwrap()
+            .push(temp.path().to_path_buf());
+        let maintenance = tokio::spawn(run_ipc_maintenance(
+            client.clone(),
+            cfg.clone(),
+            Arc::clone(&state),
+        ));
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+        assert!(
+            state.library_transition_pending(),
+            "fence must stay while the missing-journal sync fails"
+        );
+        assert!(state.publication_recovery_pending());
+        FAIL_PARENT_DIR_SYNC_GLOBAL.lock().unwrap().clear();
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && state.library_transition_pending() {
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !state.library_transition_pending(),
+            "fence must clear after the durable recovery retry succeeds"
+        );
+        state.request_shutdown();
+        maintenance.abort();
     }
 
     #[tokio::test]

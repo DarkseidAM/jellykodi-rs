@@ -2062,8 +2062,19 @@ fn sync_target_version_row(staging: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SQLITE_BACKUP: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
+}
+
 /// Copy `src_path` into `dst_path` via SQLite Online Backup with a hard wall-clock deadline.
 fn backup_sqlite(src_path: &Path, dst_path: &Path, timeout: std::time::Duration) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_SQLITE_BACKUP.with(|slot| *slot.borrow()) {
+        return Err(crate::error::JellyError::Deferred(
+            "injected sqlite backup failure".into(),
+        ));
+    }
     use rusqlite::backup::{Backup, StepResult};
     let deadline = std::time::Instant::now() + timeout;
     let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -2395,11 +2406,11 @@ fn validate_sqlite_snapshot(path: &Path) -> Result<()> {
 /// API so an open Kodi reader sees the old data in place; the atomic file-copy
 /// fallback only runs once all open connections have closed.
 pub fn restore_from_backup(backup: &Path, target: &Path) -> Result<()> {
+    validate_sqlite_snapshot(backup)?;
     if backup_sqlite(backup, target, std::time::Duration::from_secs(15)).is_ok() {
         let _ = checkpoint_target(target);
         return Ok(());
     }
-    validate_sqlite_snapshot(backup)?;
     ensure_database_quiesced(target)?;
     copy_replace_atomic(backup, target)?;
     remove_db_sidecars(target);
@@ -7545,7 +7556,15 @@ mod tests {
         finalize_staging_db(&mut conn).unwrap();
         drop(conn);
         let backup = video_dir.join("backup.db");
-        std::fs::write(&backup, b"not-a-sqlite-db").unwrap();
+        {
+            let backup_conn = Connection::open(&backup).unwrap();
+            backup_conn
+                .execute_batch(
+                    "CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
+                     INSERT INTO movie VALUES (1);",
+                )
+                .unwrap();
+        }
 
         let map_path = temp.path().join("map.db");
         let journal_path = super::super::publication_journal_path(&map_path);
@@ -7578,18 +7597,24 @@ mod tests {
 
         let err = {
             let _guard = FailVideoDirSync::arm(&video_dir);
+            FAIL_SQLITE_BACKUP.with(|slot| *slot.borrow_mut() = true);
             let state = std::sync::Arc::new(crate::state::AppState::new());
-            super::super::await_failed_rollback(
+            let result = super::super::await_failed_rollback(
                 &journal_path,
                 &mut journal,
                 "journal update failed",
                 crate::error::JellyError::Other("orig".into()),
                 &state,
-            )
-            .unwrap_err()
+            );
+            FAIL_SQLITE_BACKUP.with(|slot| *slot.borrow_mut() = false);
+            result.unwrap_err()
         };
         assert!(
             matches!(err, crate::error::JellyError::RecoveryPending(_)),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("injected parent dir sync failure"),
             "{err}"
         );
         assert!(journal_path.exists(), "journal must be kept for recovery");
@@ -7613,6 +7638,51 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
             .unwrap();
         assert_eq!(movies, 1, "corrupt snapshot must not overwrite the live database");
+    }
+
+    #[test]
+    fn restore_from_backup_rejects_damaged_pages() {
+        use std::io::{Seek, SeekFrom, Write};
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("MyVideos150.db");
+        let backup = temp.path().join("backup.db");
+        {
+            let conn = Connection::open(&target).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE movie (idMovie INTEGER PRIMARY KEY);
+                 INSERT INTO movie VALUES (1);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = Connection::open(&backup).unwrap();
+            conn.execute_batch(
+                "PRAGMA page_size=4096;
+                 CREATE TABLE t (x TEXT);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t VALUES (?1)", ["a".repeat(20000)])
+                .unwrap();
+        }
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&backup)
+                .unwrap();
+            file.seek(SeekFrom::Start(4096)).unwrap();
+            file.write_all(&vec![0xAAu8; 4096]).unwrap();
+            file.flush().unwrap();
+        }
+        assert!(restore_from_backup(&backup, &target).is_err());
+        let conn = Connection::open(&target).unwrap();
+        let movies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM movie", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            movies, 1,
+            "damaged snapshot must not overwrite the live database"
+        );
     }
 
     #[test]

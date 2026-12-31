@@ -97,6 +97,7 @@ async fn main() {
 
     let state = AppState::with_tuning(Tuning::from_config(&cfg));
     state.set_online(initial_online);
+    state.set_publication_recovery_pending(!publication_recovery_ok);
     if let (Some(stored), Some(probed)) =
         (&stored_library_server_id, &probed_server_id)
         && stored != probed

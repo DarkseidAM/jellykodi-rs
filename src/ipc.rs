@@ -650,7 +650,7 @@ async fn handle_event_inner(
                 // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
                 // A stop from a session that a newer `started` superseded must not
                 // take over the widget cache.
-                if state.stop_is_current(&item_id, &play_session_id) {
+                if !endpoint_unbound && state.stop_is_current(&item_id, &play_session_id) {
                     state.optimistic_update_cw(&item_id, pos, duration).await;
                 }
 

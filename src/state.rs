@@ -271,6 +271,9 @@ pub struct AppState {
     /// legacy playback events are then rejected for the rest of the process so
     /// pre-switch playback can never be attributed to the new account.
     reject_untagged_playback: AtomicBool,
+    /// True while publication recovery (including missing-journal durability
+    /// confirmation) still needs to complete before the transition fence clears.
+    publication_recovery_pending: AtomicBool,
     swap_done: Notify,
     /// Live progress of the running full sync (pass name, items written, pass total).
     pub sync_progress: StdRwLock<SyncProgress>,
@@ -362,6 +365,7 @@ impl AppState {
             library_transition_pending: AtomicBool::new(false),
             transition_identity_server_id: StdMutex::new(None),
             reject_untagged_playback: AtomicBool::new(false),
+            publication_recovery_pending: AtomicBool::new(false),
             swap_done: Notify::new(),
             sync_progress: StdRwLock::new(SyncProgress::default()),
             library_paths: RwLock::new(None),
@@ -709,6 +713,15 @@ impl AppState {
 
     pub fn set_reject_untagged_playback(&self, v: bool) {
         self.reject_untagged_playback.store(v, Ordering::SeqCst);
+    }
+
+    pub fn set_publication_recovery_pending(&self, v: bool) {
+        self.publication_recovery_pending
+            .store(v, Ordering::SeqCst);
+    }
+
+    pub fn publication_recovery_pending(&self) -> bool {
+        self.publication_recovery_pending.load(Ordering::SeqCst)
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
@@ -1241,7 +1254,7 @@ impl AppState {
     }
 
     /// Number of pending stop-time values (bounded by the admission cap).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn cw_optimistic_len(&self) -> usize {
         self.cw_optimistic
             .lock()

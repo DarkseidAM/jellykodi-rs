@@ -288,7 +288,9 @@ impl Config {
             .map(str::to_string);
         let matches_loaded_generation = match self.pending_library_rebuild_generation.as_deref() {
             Some(expected) => disk_pending && disk_generation.as_deref() == Some(expected),
-            None => disk_pending && disk_generation.is_none(),
+            None => {
+                self.pending_library_rebuild && disk_pending && disk_generation.is_none()
+            }
         };
         if !matches_loaded_generation {
             return Ok(());
@@ -693,6 +695,32 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["pending_library_rebuild"], true);
         assert_eq!(stored["pending_library_rebuild_generation"], "new-generation");
+    }
+
+    #[test]
+    fn clear_pending_rebuild_ignores_generationless_newer_request_when_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let disk = Config {
+            server_url: "https://example.test".into(),
+            user_id: "user".into(),
+            access_token: "token".into(),
+            pending_library_rebuild: true,
+            ..Config::default()
+        };
+        std::fs::write(&path, serde_json::to_vec_pretty(&disk).unwrap()).unwrap();
+        let stale_daemon = Config {
+            server_url: "https://example.test".into(),
+            user_id: "user".into(),
+            access_token: "token".into(),
+            pending_library_rebuild: false,
+            config_path: Some(path.clone()),
+            ..Config::default()
+        };
+        stale_daemon.clear_pending_library_rebuild().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["pending_library_rebuild"], true);
     }
 
     #[test]

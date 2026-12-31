@@ -1059,6 +1059,11 @@ async fn delayed_endpoint_stop_from_previous_library_is_rejected_after_restart()
         .query_row("SELECT COUNT(*) FROM bookmark", [], |r| r.get(0))
         .unwrap();
     assert_eq!(bookmarks, 0);
+    assert_eq!(
+        state.cw_optimistic_len(),
+        0,
+        "unbound endpoint stop must not update Continue Watching cache"
+    );
 }
 
 #[tokio::test]
