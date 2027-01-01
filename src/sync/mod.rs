@@ -1494,6 +1494,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
     let mut format_upgrade = FormatUpgradeState::default();
+    let mut pending_upgrade_success_notice: Option<LibraryUpgradeNotice> = None;
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
@@ -1924,6 +1925,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
                                     clear_transition_fence(&client, &state).await;
+                                    if let Some(notice) = pending_upgrade_success_notice.take() {
+                                        state.record_library_upgrade_notice(notice).await;
+                                    }
                                     if should_check_library_format_upgrade(
                                         format_upgrade.checked,
                                         map_empty,
@@ -2225,7 +2229,16 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             warn!(
                                                 "published library identity unavailable after format upgrade; deferring"
                                             );
+                                            // The upgrade publication already landed; clear force_identity_rebuild
+                                            // so the next idle tick keeps `identity_unresolved` and retries identity
+                                            // verification instead of discarding it.
+                                            force_identity_rebuild = false;
                                             identity_unresolved = true;
+                                            pending_upgrade_success_notice =
+                                                Some(LibraryUpgradeNotice::Succeeded {
+                                                    version: schema::LIBRARY_FORMAT_VERSION,
+                                                    items,
+                                                });
                                             transition_retry_failures = 1;
                                             transition_retry_at =
                                                 Some(Instant::now() + retry_backoff_delay(1));
@@ -2271,20 +2284,36 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         );
                                         state.set_last_error(e.to_string()).await;
                                         busy_retry_pending = true;
-                                        schedule_retry_backoff(
-                                            &mut transition_retry_failures,
-                                            &mut transition_retry_at,
-                                        );
+                                        if identity_transition {
+                                            schedule_transition_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        } else {
+                                            schedule_retry_backoff(
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        }
                                     }
                                     FormatUpgradeErrorOutcome::Transient => {
                                         warn!(
                                             "library format upgrade refresh deferred; will retry: {e}"
                                         );
                                         state.set_last_error(e.to_string()).await;
-                                        schedule_retry_backoff(
-                                            &mut transition_retry_failures,
-                                            &mut transition_retry_at,
-                                        );
+                                        if identity_transition {
+                                            schedule_transition_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        } else {
+                                            schedule_retry_backoff(
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        }
                                     }
                                     FormatUpgradeErrorOutcome::HardRetry { attempts, delay } => {
                                         warn!(
