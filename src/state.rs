@@ -217,6 +217,7 @@ pub struct StatusSnapshot {
     pub widget_gen: u64,
     pub library_upgrade_gen: u64,
     pub library_upgrade_notice: Option<LibraryUpgradeNotice>,
+    pub library_upgrade_pending: bool,
     pub needs_restart: bool,
 }
 
@@ -240,6 +241,7 @@ pub struct AppState {
     pub library_items: RwLock<u64>,
     library_upgrade_gen: AtomicU64,
     library_upgrade_notice: RwLock<Option<LibraryUpgradeNotice>>,
+    library_upgrade_pending: AtomicBool,
     /// Pre-serialized JSON arrays keyed by widget name.
     pub widgets: RwLock<HashMap<String, Value>>,
     /// Stop-time Continue Watching values that outrank server rebuilds until the
@@ -313,6 +315,9 @@ pub struct AppState {
     /// Item IDs with a local playback write whose stop report failed (`stopped_ok == false`)
     /// and has not yet been superseded by a confirmed stop report or identity switch.
     unsent_local_userdata: StdMutex<std::collections::HashSet<String>>,
+    /// Canonical item IDs queued for targeted userdata refresh after `PLAYED`
+    /// clears an unsent marker (in case delta already advanced past it).
+    pending_userdata_refresh: StdMutex<std::collections::HashSet<String>>,
     /// Single-flight bookkeeping for widget refreshes.
     widget_refresh: StdMutex<WidgetRefresh>,
     /// Wakes callers waiting for the current widget refresh leader to go idle.
@@ -376,6 +381,7 @@ impl AppState {
             library_items: RwLock::new(0),
             library_upgrade_gen: AtomicU64::new(0),
             library_upgrade_notice: RwLock::new(None),
+            library_upgrade_pending: AtomicBool::new(false),
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
@@ -409,6 +415,7 @@ impl AppState {
             userdata_begun: std::sync::Mutex::new(HashMap::new()),
             recent_local_userdata: StdMutex::new(HashMap::new()),
             unsent_local_userdata: StdMutex::new(std::collections::HashSet::new()),
+            pending_userdata_refresh: StdMutex::new(std::collections::HashSet::new()),
             widget_refresh: StdMutex::new(WidgetRefresh::default()),
             widget_refresh_done: Notify::new(),
             library_changed_gen: AtomicU64::new(0),
@@ -598,19 +605,45 @@ impl AppState {
         out
     }
 
-    pub fn clear_unsent_local_userdata_with_aliases(&self, item_id: &str, aliases: &[String]) {
+    pub fn clear_unsent_local_userdata_with_aliases(
+        &self,
+        item_id: &str,
+        aliases: &[String],
+    ) -> bool {
         let mut unsent = self
             .unsent_local_userdata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !item_id.is_empty() {
-            unsent.remove(item_id);
+        let mut cleared = false;
+        if !item_id.is_empty() && unsent.remove(item_id) {
+            cleared = true;
         }
         for alias in aliases {
-            if !alias.is_empty() {
-                unsent.remove(alias);
+            if !alias.is_empty() && unsent.remove(alias) {
+                cleared = true;
             }
         }
+        cleared
+    }
+
+    pub fn queue_userdata_refresh(&self, item_id: &str) {
+        if item_id.is_empty() {
+            return;
+        }
+        self.pending_userdata_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(item_id.to_string());
+    }
+
+    pub fn take_pending_userdata_refreshes(&self) -> Vec<String> {
+        let mut guard = self
+            .pending_userdata_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = guard.drain().collect();
+        out.sort();
+        out
     }
 
     pub fn last_local_userdata_write_epoch(&self, item_id: &str) -> u64 {
@@ -861,9 +894,14 @@ impl AppState {
         self.publication_recovery_pending.load(Ordering::SeqCst)
     }
 
+    pub fn set_library_upgrade_pending(&self, pending: bool) {
+        self.library_upgrade_pending.store(pending, Ordering::SeqCst);
+    }
+
     pub async fn record_library_upgrade_notice(&self, notice: LibraryUpgradeNotice) {
         let mut guard = self.library_upgrade_notice.write().await;
         *guard = Some(notice);
+        self.library_upgrade_pending.store(false, Ordering::SeqCst);
         self.library_upgrade_gen.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -880,6 +918,7 @@ impl AppState {
         let mut notice_guard = self.library_upgrade_notice.write().await;
         if let Some(version) = upgrade_version {
             *notice_guard = Some(LibraryUpgradeNotice::Succeeded { version, items });
+            self.library_upgrade_pending.store(false, Ordering::SeqCst);
             self.library_upgrade_gen.fetch_add(1, Ordering::SeqCst);
         }
         *self.library_items.write().await = items;
@@ -914,6 +953,7 @@ impl AppState {
             widget_gen: self.widget_gen.load(Ordering::SeqCst),
             library_upgrade_gen,
             library_upgrade_notice,
+            library_upgrade_pending: self.library_upgrade_pending.load(Ordering::SeqCst),
             needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }

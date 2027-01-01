@@ -322,6 +322,7 @@ pub async fn dispatch(
             "widget_gen": snap.widget_gen,
             "library_upgrade_gen": snap.library_upgrade_gen,
             "library_upgrade_notice": snap.library_upgrade_notice,
+            "library_upgrade_pending": snap.library_upgrade_pending,
             "needs_restart": snap.needs_restart,
             "sync_progress": {
                 "pass": progress.pass,
@@ -390,11 +391,19 @@ pub async fn dispatch(
                 }
             }
             if !concurrent {
-                state.clear_unsent_local_userdata_with_aliases(&canonical_id, &aliases);
+                let cleared =
+                    state.clear_unsent_local_userdata_with_aliases(&canonical_id, &aliases);
                 // Invalidate any in-flight delta snapshot fetched before PLAYED succeeded.
                 state
                     .userdata_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if cleared {
+                    // Queue a targeted userdata refresh in case KodiSync already
+                    // advanced its checkpoint past this watched update.
+                    state.queue_userdata_refresh(&canonical_id);
+                    state.mark_delta_pending();
+                    state.delta_notify.notify_one();
+                }
             }
         }
         return Ok(json!({"ok": true}));

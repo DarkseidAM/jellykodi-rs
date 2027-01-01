@@ -257,6 +257,10 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
         state["seen_full_sync"] = cur_full
         state["seen_needs_restart"] = cur_restart
     else:
+        if bool(st.get("library_upgrade_pending")):
+            # Defer generic library/restart notifications until the pending
+            # upgrade emits its outcome notice, without consuming baselines.
+            return
         cur_syncing = bool(st.get("syncing"))
         restart_flipped = (
             cur_restart

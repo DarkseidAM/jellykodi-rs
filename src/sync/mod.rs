@@ -2285,6 +2285,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                         }
                         if proceed {
+                            state.set_library_upgrade_pending(true);
                             let sync_result = full_sync_for_format_upgrade(
                                 &client,
                                 &cfg,
@@ -2334,17 +2335,33 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                                 Some(Instant::now() + retry_backoff_delay(1));
                                             state.set_library_transition_pending(true);
                                         }
-                                    } else {
+                                    } else if sync_client_identity_from_map(&client, &cfg, &state)
+                                        .await
+                                    {
+                                        clear_transition_fence(&client, &state).await;
+                                        block_delta = false;
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
                                         if state.take_delta_pending() {
                                             state.delta_notify.notify_one();
                                         }
+                                    } else {
+                                        warn!(
+                                            "published library identity unavailable after format upgrade; deferring"
+                                        );
+                                        block_delta = true;
+                                        identity_unresolved = true;
+                                        transition_retry_failures = 1;
+                                        transition_retry_at =
+                                            Some(Instant::now() + retry_backoff_delay(1));
+                                        state.set_library_transition_pending(true);
                                     }
+                                    state.set_library_upgrade_pending(format_upgrade.pending);
                                 }
                                 Err(e) => match format_upgrade.record_error(&e) {
                                     FormatUpgradeErrorOutcome::Cancelled => {
                                         info!("library format upgrade refresh cancelled");
+                                        state.set_library_upgrade_pending(format_upgrade.pending);
                                     }
                                     FormatUpgradeErrorOutcome::RecoveryPending => {
                                         warn!(
@@ -3364,6 +3381,41 @@ async fn delta_sync(
                 state.bump_library_gen();
                 let result = res?;
                 structural |= result;
+            }
+            let targeted = state.take_pending_userdata_refreshes();
+            if !targeted.is_empty() {
+                let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
+                for id in targeted {
+                    let ud_epoch = state.userdata_epoch();
+                    match client.get_item(&id).await {
+                        Ok(item) => match apply_userdata_guarded(
+                            state,
+                            &videos,
+                            &cfg.map_db_path,
+                            &id,
+                            &item,
+                            ud_epoch,
+                        )
+                        .await
+                        {
+                            Ok(UserDataGuardOutcome::Applied) => {
+                                state.bump_library_gen();
+                            }
+                            Ok(UserDataGuardOutcome::ProtectedUnsent) => {
+                                tracing::debug!(
+                                    item = %id,
+                                    "targeted userdata refresh kept unsent local playback"
+                                );
+                            }
+                            Err(e) => {
+                                warn!("targeted userdata refresh for {id} skipped: {e}");
+                            }
+                        },
+                        Err(e) => {
+                            warn!("targeted userdata refresh fetch for {id} failed: {e}");
+                        }
+                    }
+                }
             }
             Ok(DeltaChanges {
                 applied,
