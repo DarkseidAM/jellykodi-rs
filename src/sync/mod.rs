@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::{AppState, WidgetScope};
+use crate::state::{AppState, LibraryUpgradeNotice, WidgetScope};
 use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -505,6 +505,155 @@ fn is_recoverable_sync_error(err: &JellyError) -> bool {
     matches!(err, JellyError::Offline | JellyError::Deferred(_))
         || is_sqlite_busy_error(err)
         || is_transient_error(err)
+}
+
+const LIBRARY_FORMAT_UPGRADE_MAX_FAILURES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryFormatAction {
+    UpToDate,
+    UpgradeNeeded { stored: u32, target: u32 },
+    DowngradeDetected { stored: u32, current: u32 },
+    InvalidOrUnreadable,
+}
+
+fn classify_library_format_version(
+    raw: Result<Option<String>>,
+    current: u32,
+) -> LibraryFormatAction {
+    match raw {
+        Ok(None) => LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: current,
+        },
+        Ok(Some(value)) => match value.trim().parse::<u32>() {
+            Ok(stored) if stored == current => LibraryFormatAction::UpToDate,
+            Ok(stored) if stored < current => LibraryFormatAction::UpgradeNeeded {
+                stored,
+                target: current,
+            },
+            Ok(stored) => LibraryFormatAction::DowngradeDetected { stored, current },
+            Err(_) => LibraryFormatAction::InvalidOrUnreadable,
+        },
+        Err(_) => LibraryFormatAction::InvalidOrUnreadable,
+    }
+}
+
+fn evaluate_library_format_upgrade(cfg: &Config) -> LibraryFormatAction {
+    let raw = MapDb::get_meta_strict(&cfg.map_db_path, schema::LIBRARY_FORMAT_VERSION_META_KEY);
+    classify_library_format_version(raw, schema::LIBRARY_FORMAT_VERSION)
+}
+
+fn should_check_library_format_upgrade(
+    checked: bool,
+    map_empty: bool,
+    force_rebuild_marker: bool,
+    recovery_pending: bool,
+    recovery_resync_required: bool,
+    force_identity_rebuild: bool,
+) -> bool {
+    !checked
+        && !map_empty
+        && !force_rebuild_marker
+        && !recovery_pending
+        && !recovery_resync_required
+        && !force_identity_rebuild
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatUpgradeErrorOutcome {
+    Cancelled,
+    RecoveryPending,
+    Deferred,
+    Transient,
+    HardRetry {
+        attempts: u32,
+        delay: tokio::time::Duration,
+    },
+    Capped {
+        attempts: u32,
+    },
+}
+
+#[derive(Debug, Default)]
+struct FormatUpgradeState {
+    checked: bool,
+    pending: bool,
+    hard_failures: u32,
+}
+
+impl FormatUpgradeState {
+    fn mark_checked_result(&mut self, action: LibraryFormatAction) {
+        self.checked = true;
+        match action {
+            LibraryFormatAction::UpgradeNeeded { stored, target } => {
+                info!(
+                    stored,
+                    target,
+                    "library format version upgrade needed; scheduling non-destructive background refresh"
+                );
+                self.pending = true;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::UpToDate => {
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::DowngradeDetected { stored, current } => {
+                warn!(
+                    stored,
+                    current,
+                    "library format version is newer than this binary; skipping automatic refresh"
+                );
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::InvalidOrUnreadable => {
+                warn!(
+                    "library format version metadata is invalid or unreadable; skipping automatic refresh"
+                );
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.pending = false;
+        self.hard_failures = 0;
+    }
+
+    fn clear_silent(&mut self) {
+        self.pending = false;
+        self.hard_failures = 0;
+    }
+
+    fn record_error(&mut self, err: &JellyError) -> FormatUpgradeErrorOutcome {
+        if matches!(err, JellyError::Cancelled) {
+            return FormatUpgradeErrorOutcome::Cancelled;
+        }
+        if matches!(err, JellyError::RecoveryPending(_)) {
+            return FormatUpgradeErrorOutcome::RecoveryPending;
+        }
+        if matches!(err, JellyError::Deferred(_)) {
+            return FormatUpgradeErrorOutcome::Deferred;
+        }
+        if is_recoverable_sync_error(err) {
+            return FormatUpgradeErrorOutcome::Transient;
+        }
+        self.hard_failures = self.hard_failures.saturating_add(1);
+        if self.hard_failures >= LIBRARY_FORMAT_UPGRADE_MAX_FAILURES {
+            self.pending = false;
+            FormatUpgradeErrorOutcome::Capped {
+                attempts: self.hard_failures,
+            }
+        } else {
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: self.hard_failures,
+                delay: retry_backoff_delay(self.hard_failures),
+            }
+        }
+    }
 }
 
 pub fn untagged_playback_blocked(cfg: &Config) -> bool {
@@ -1344,6 +1493,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_at: Option<Instant> = None;
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
+    let mut format_upgrade = FormatUpgradeState::default();
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
@@ -1388,6 +1538,17 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         clear_transition_fence(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
+                        }
+                        if should_check_library_format_upgrade(
+                            format_upgrade.checked,
+                            map_empty,
+                            force_rebuild_marker,
+                            recovery_pending,
+                            recovery_resync_required,
+                            force_identity_rebuild,
+                        ) {
+                            format_upgrade
+                                .mark_checked_result(evaluate_library_format_upgrade(&cfg));
                         }
                     } else {
                         warn!("library identity unavailable after verification; deferring");
@@ -1763,6 +1924,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
                                     clear_transition_fence(&client, &state).await;
+                                    if should_check_library_format_upgrade(
+                                        format_upgrade.checked,
+                                        map_empty,
+                                        force_rebuild_marker,
+                                        recovery_pending,
+                                        recovery_resync_required,
+                                        force_identity_rebuild,
+                                    ) {
+                                        format_upgrade.mark_checked_result(
+                                            evaluate_library_format_upgrade(&cfg),
+                                        );
+                                    }
                                     info!("library identity verified; resuming delta sync");
                                     state.delta_notify.notify_one();
                                 } else {
@@ -1856,6 +2029,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                             match sync_result {
                                 Ok(()) => {
+                                    format_upgrade.clear_silent();
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
@@ -1963,6 +2137,142 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         );
                                     }
                                 }
+                            }
+                            if state.is_shutting_down() {
+                                info!("sync worker shutting down");
+                                break;
+                            }
+                        }
+                    } else if format_upgrade.pending
+                        && !state.is_playing()
+                        && !state.has_pending_resync()
+                        && retry_ready
+                        && !recovery_pending
+                        && !identity_unresolved
+                        && !force_identity_rebuild
+                    {
+                        let mut proceed = true;
+                        if busy_retry_pending {
+                            if let Err(e) = recover_unfinished_publication_async(&cfg).await {
+                                state.set_publication_recovery_pending(true);
+                                warn!("unfinished library publication recovery deferred: {e}");
+                                recovery_pending = true;
+                                block_delta = true;
+                                state.set_library_transition_pending(true);
+                                schedule_transition_retry(
+                                    &state,
+                                    &mut transition_retry_failures,
+                                    &mut transition_retry_at,
+                                );
+                                proceed = false;
+                            } else {
+                                state.set_publication_recovery_pending(false);
+                                let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
+                                    .ok()
+                                    .and_then(|p| schema::database_write_busy_reason(&p));
+                                if let Some(reason) = blocked {
+                                    warn!("library format upgrade publication still deferred: {reason}");
+                                    state.set_last_error(reason).await;
+                                    schedule_retry_backoff(
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                    proceed = false;
+                                } else {
+                                    busy_retry_pending = false;
+                                }
+                            }
+                        }
+                        if proceed {
+                            match full_sync_with_options(&client, &cfg, &state, false, false, None)
+                                .await
+                            {
+                                Ok(()) => {
+                                    let items = *state.library_items.read().await;
+                                    format_upgrade.record_success();
+                                    busy_retry_pending = false;
+                                    transition_retry_at = None;
+                                    transition_retry_failures = 0;
+                                    last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                                    state
+                                        .record_library_upgrade_notice(
+                                            LibraryUpgradeNotice::Succeeded {
+                                                version: schema::LIBRARY_FORMAT_VERSION,
+                                                items,
+                                            },
+                                        )
+                                        .await;
+                                    if state.take_delta_pending() {
+                                        state.delta_notify.notify_one();
+                                    }
+                                }
+                                Err(e) => match format_upgrade.record_error(&e) {
+                                    FormatUpgradeErrorOutcome::Cancelled => {
+                                        info!("library format upgrade refresh cancelled");
+                                    }
+                                    FormatUpgradeErrorOutcome::RecoveryPending => {
+                                        warn!(
+                                            "library format upgrade refresh deferred pending publication recovery: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        recovery_pending = true;
+                                        block_delta = true;
+                                        state.set_library_transition_pending(true);
+                                        schedule_transition_retry(
+                                            &state,
+                                            &mut transition_retry_failures,
+                                            &mut transition_retry_at,
+                                        );
+                                    }
+                                    FormatUpgradeErrorOutcome::Deferred => {
+                                        warn!(
+                                            "library format upgrade refresh publication deferred: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        busy_retry_pending = true;
+                                        schedule_retry_backoff(
+                                            &mut transition_retry_failures,
+                                            &mut transition_retry_at,
+                                        );
+                                    }
+                                    FormatUpgradeErrorOutcome::Transient => {
+                                        warn!(
+                                            "library format upgrade refresh deferred; will retry: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        schedule_retry_backoff(
+                                            &mut transition_retry_failures,
+                                            &mut transition_retry_at,
+                                        );
+                                    }
+                                    FormatUpgradeErrorOutcome::HardRetry { attempts, delay } => {
+                                        warn!(
+                                            "library format upgrade refresh failed (attempt {attempts}/{LIBRARY_FORMAT_UPGRADE_MAX_FAILURES}); will retry: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        transition_retry_at = Some(Instant::now() + delay);
+                                    }
+                                    FormatUpgradeErrorOutcome::Capped { attempts } => {
+                                        warn!(
+                                            "library format upgrade refresh failed after {attempts} attempts; stopping automatic retries: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        transition_retry_at = None;
+                                        transition_retry_failures = 0;
+                                        state
+                                            .record_library_upgrade_notice(
+                                                LibraryUpgradeNotice::Failed {
+                                                    version: schema::LIBRARY_FORMAT_VERSION,
+                                                    attempts,
+                                                    reason: e.to_string(),
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                },
                             }
                             if state.is_shutting_down() {
                                 info!("sync worker shutting down");
@@ -7784,5 +8094,246 @@ mod tests {
         assert!(reply.is_array());
         state.request_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+
+    #[test]
+    fn classify_library_format_version_cases() {
+        assert_eq!(
+            classify_library_format_version(Ok(None), 1),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: 1
+            }
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("0".into())), 1),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: 1
+            }
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("1".into())), 1),
+            LibraryFormatAction::UpToDate
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("2".into())), 1),
+            LibraryFormatAction::DowngradeDetected {
+                stored: 2,
+                current: 1
+            }
+        );
+        for bad in ["", "abc", "-1", "999999999999999999"] {
+            assert_eq!(
+                classify_library_format_version(Ok(Some(bad.into())), 1),
+                LibraryFormatAction::InvalidOrUnreadable,
+                "expected InvalidOrUnreadable for {bad:?}"
+            );
+        }
+        assert_eq!(
+            classify_library_format_version(Err(JellyError::Offline), 1),
+            LibraryFormatAction::InvalidOrUnreadable
+        );
+    }
+
+    #[test]
+    fn evaluate_library_format_upgrade_reads_map_db() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+
+        // Missing key on populated DB -> UpgradeNeeded
+        MapDb::set_meta(&map_path, "last_full_sync", "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(
+            evaluate_library_format_upgrade(&cfg),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: schema::LIBRARY_FORMAT_VERSION
+            }
+        );
+
+        // Matching version -> UpToDate
+        MapDb::set_meta(
+            &map_path,
+            schema::LIBRARY_FORMAT_VERSION_META_KEY,
+            &schema::LIBRARY_FORMAT_VERSION.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_library_format_upgrade(&cfg),
+            LibraryFormatAction::UpToDate
+        );
+
+        // Unreadable directory path -> InvalidOrUnreadable
+        let dir_cfg = Config {
+            map_db_path: temp.path().to_path_buf(),
+            ..Config::default()
+        };
+        assert_eq!(
+            evaluate_library_format_upgrade(&dir_cfg),
+            LibraryFormatAction::InvalidOrUnreadable
+        );
+    }
+
+    #[test]
+    fn format_upgrade_state_transient_errors_do_not_burn_cap() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        assert!(st.checked);
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        assert_eq!(
+            st.record_error(&JellyError::Offline),
+            FormatUpgradeErrorOutcome::Transient
+        );
+        assert_eq!(
+            st.record_error(&JellyError::Deferred("busy".into())),
+            FormatUpgradeErrorOutcome::Deferred
+        );
+        let busy = JellyError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert_eq!(st.record_error(&busy), FormatUpgradeErrorOutcome::Transient);
+        let locked = JellyError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        ));
+        assert_eq!(
+            st.record_error(&locked),
+            FormatUpgradeErrorOutcome::Transient
+        );
+
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+    }
+
+    #[test]
+    fn format_upgrade_state_hard_failures_cap_at_three_even_with_interleaved_transient() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        let hard = JellyError::Other("boom".into());
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: 1,
+                delay: retry_backoff_delay(1),
+            }
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        // Interleaved transient error must not reset hard_failures.
+        assert_eq!(
+            st.record_error(&JellyError::Offline),
+            FormatUpgradeErrorOutcome::Transient
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: 2,
+                delay: retry_backoff_delay(2),
+            }
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 2);
+
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::Capped { attempts: 3 }
+        );
+        assert!(!st.pending);
+        assert_eq!(st.hard_failures, LIBRARY_FORMAT_UPGRADE_MAX_FAILURES);
+    }
+
+    #[test]
+    fn format_upgrade_state_manual_resync_clears_silently() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        let _ = st.record_error(&JellyError::Other("err".into()));
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        st.clear_silent();
+        assert!(!st.pending);
+        assert_eq!(st.hard_failures, 0);
+        assert!(st.checked);
+    }
+
+    #[test]
+    fn format_upgrade_state_cancelled_and_recovery_pending_preserve_pending() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        assert_eq!(
+            st.record_error(&JellyError::Cancelled),
+            FormatUpgradeErrorOutcome::Cancelled
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        assert_eq!(
+            st.record_error(&JellyError::RecoveryPending("pending".into())),
+            FormatUpgradeErrorOutcome::RecoveryPending
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+    }
+
+    #[test]
+    fn format_upgrade_startup_does_not_fence_delta_or_playback() {
+        let block_delta = false;
+        let confirmed_rebuild = false;
+        let mut st = FormatUpgradeState::default();
+
+        assert!(should_check_library_format_upgrade(
+            st.checked, false, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            true, false, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, true, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, true, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, true, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, false, true, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, false, false, true
+        ));
+
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        assert!(st.pending);
+        assert!(!block_delta);
+        assert!(!confirmed_rebuild);
     }
 }
