@@ -261,6 +261,7 @@ pub struct AppState {
     widget_publish_seq: AtomicU64,
     /// Per-key watermarks for independently published auxiliary widgets.
     random_movies_seq: AtomicU64,
+    movie_recommendations_seq: AtomicU64,
     random_shows_seq: AtomicU64,
     unplayed_seq: AtomicU64,
     /// Per-key watermarks for the Full-only library widgets.
@@ -332,6 +333,7 @@ impl AppState {
             widget_snapshot_seq: AtomicU64::new(0),
             widget_publish_seq: AtomicU64::new(0),
             random_movies_seq: AtomicU64::new(0),
+            movie_recommendations_seq: AtomicU64::new(0),
             random_shows_seq: AtomicU64::new(0),
             unplayed_seq: AtomicU64::new(0),
             collections_seq: AtomicU64::new(0),
@@ -930,6 +932,10 @@ impl AppState {
     /// primary keys must not block an older pass's successful auxiliary result.
     pub fn publish_random_movies_seq(&self, seq: u64) -> bool {
         seq >= self.random_movies_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
+    pub fn publish_movie_recommendations_seq(&self, seq: u64) -> bool {
+        seq >= self.movie_recommendations_seq.fetch_max(seq, Ordering::SeqCst)
     }
 
     pub fn publish_random_shows_seq(&self, seq: u64) -> bool {
@@ -1673,6 +1679,7 @@ mod tests {
         assert!(state.publish_widget_seq(userdata_seq));
         // ...but it must not block an older pass's auxiliary or Full-only keys.
         assert!(state.publish_random_movies_seq(older));
+        assert!(state.publish_movie_recommendations_seq(older));
         assert!(state.publish_random_shows_seq(older));
         assert!(state.publish_unplayed_seq(older));
         assert!(state.publish_collections_seq(older, 0));
@@ -1682,6 +1689,8 @@ mod tests {
         let newer = state.next_widget_snapshot();
         assert!(state.publish_random_movies_seq(newer));
         assert!(!state.publish_random_movies_seq(older));
+        assert!(state.publish_movie_recommendations_seq(newer));
+        assert!(!state.publish_movie_recommendations_seq(older));
         assert!(state.publish_collections_seq(newer, 0));
         assert!(!state.publish_collections_seq(older, 0));
         assert!(state.publish_cast_seq(newer, 0));

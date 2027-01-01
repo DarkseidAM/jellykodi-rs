@@ -76,7 +76,8 @@ plugin://plugin.video.jellykodi/?mode=widget&type=recently_added_episodes
 | `recent_all` | Combined recent items |
 | `favorites_movies`, `favorites_shows` | Favorite movies / TV shows |
 | `favorites_all`, `favorite_collections` | All favorites (`favorites`) / favorite collections |
-| `random_movies`, `random_tvshows`, `random_all` | Random picks (`movie_recommendations` aliases `random_movies`) |
+| `movie_recommendations` | Jellyfin movie recommendations (falls back to random picks when empty) |
+| `random_movies`, `random_tvshows`, `random_all` | Random picks |
 | `unplayed_movies` | Unplayed movies |
 | `collections`, `cast` | Boxsets / cast recommendations |
 

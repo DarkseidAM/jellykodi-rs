@@ -22,6 +22,12 @@ pub struct ItemsEnvelope {
     pub total_record_count: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RecommendationGroup {
+    #[serde(rename = "Items", default)]
+    pub items: Vec<JellyfinItem>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JellyfinItem {
     #[serde(rename = "Id")]

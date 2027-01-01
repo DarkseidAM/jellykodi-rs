@@ -45,6 +45,19 @@ pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
 
 /// `delay` sleeps before responding to matching requests.
 pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
+    spawn_mock_internal(fail, delay, false)
+}
+
+/// `/Movies/Recommendations` returns an empty category list.
+pub fn spawn_mock_empty_recommendations() -> MockJellyfin {
+    spawn_mock_internal(None, None, true)
+}
+
+fn spawn_mock_internal(
+    fail: Option<&str>,
+    delay: Option<(&str, u64)>,
+    empty_recommendations: bool,
+) -> MockJellyfin {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let paths = Arc::new(Mutex::new(Vec::new()));
@@ -87,6 +100,8 @@ pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJe
                         "503 Service Unavailable",
                         "{\"error\":\"mock failure\"}".to_string(),
                     )
+                } else if empty_recommendations && line.contains("/Movies/Recommendations") {
+                    ("200 OK", "[]".to_string())
                 } else {
                     ("200 OK", mock_response(&line))
                 };
@@ -106,6 +121,18 @@ pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJe
 }
 
 pub fn mock_response(line: &str) -> String {
+    if line.contains("/Movies/Recommendations") {
+        return json!([
+            {"BaselineItemName": "baseline-a", "Items": [
+                movie_item("rec-1"), movie_item("rec-2"), movie_item("rec-1")
+            ]},
+            {"BaselineItemName": "baseline-b", "Items": [
+                {"Id": "rec-series", "Name": "rec-series", "Type": "Series"},
+                movie_item("rec-2"), movie_item("rec-3")
+            ]}
+        ])
+        .to_string();
+    }
     if line.contains("/Persons") {
         return json!({"Items": [{"Id": "person1", "Name": "Actor", "Type": "Person"}]})
             .to_string();

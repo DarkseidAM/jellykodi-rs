@@ -174,6 +174,24 @@ def test_every_widget_key_returns_a_well_formed_array(ipc):
     assert ipc("WIDGET no_such_widget") == []
 
 
+def test_movie_recommendations_use_recommendations_endpoint(ipc, fake_jellyfin):
+    ipc("PRIME_WIDGETS", timeout=90)
+
+    assert any(
+        req["path"] == "/Movies/Recommendations" and req["query"].get("UserId") == "u1"
+        for req in fake_jellyfin.requests
+    ), "daemon must fetch movie recommendations for the current user"
+
+    recs = ipc("WIDGET movie_recommendations")
+    random_movies = ipc("WIDGET random_movies")
+    rec_ids = [_item_id(item) for item in recs]
+
+    assert rec_ids, "recommendations endpoint should populate the widget"
+    assert len(rec_ids) == len(set(rec_ids)), f"duplicate recommendation ids: {rec_ids}"
+    assert all(item["media_type"] == "movie" for item in recs)
+    assert rec_ids != [_item_id(item) for item in random_movies]
+
+
 # ------------------------------------------- Step 2: Continue Watching merge
 
 

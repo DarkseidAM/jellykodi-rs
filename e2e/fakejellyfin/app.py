@@ -404,6 +404,12 @@ async def shows_next_up(request: web.Request) -> web.Response:
     return web.json_response(_fake(request).library.next_up(dict(request.query)))
 
 
+async def movie_recommendations(request: web.Request) -> web.Response:
+    return web.json_response(
+        _fake(request).library.movie_recommendations(dict(request.query))
+    )
+
+
 async def show_episodes(request: web.Request) -> web.Response:
     episodes = _fake(request).library.show_episodes(request.match_info["seriesId"], dict(request.query))
     return web.json_response(episodes)
@@ -732,6 +738,7 @@ def _routes() -> list:
         web.get("/Users/{uid}/Items/{id}", user_item_detail),
         web.get("/UserItems/Resume", user_items_resume),
         web.get("/Shows/NextUp", shows_next_up),
+        web.get("/Movies/Recommendations", movie_recommendations),
         web.get("/Shows/{seriesId}/Episodes", show_episodes),
         web.get("/MediaSegments/{id}", media_segments),
         web.post("/Users/{uid}/PlayedItems/{id}", mark_played),

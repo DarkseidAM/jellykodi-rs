@@ -711,6 +711,35 @@ impl JellyfinClient {
         self.get_json_retry(&q).await
     }
 
+    /// Deduplicated movie recommendations for this user, in category order.
+    pub async fn movie_recommendations(
+        &self,
+        limit: u32,
+        fields: &str,
+    ) -> Result<Vec<JellyfinItem>> {
+        let q = format!(
+            "/Movies/Recommendations?UserId={}&CategoryLimit=15&ItemLimit={}&Fields={}",
+            self.user_id,
+            limit,
+            urlencoding(fields),
+        );
+        let groups: Vec<RecommendationGroup> = self.get_json_retry(&q).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for group in groups {
+            for item in group.items {
+                if item.item_type != "Movie" || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                out.push(item);
+                if out.len() >= limit as usize {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn latest(
         &self,
         include_types: &str,

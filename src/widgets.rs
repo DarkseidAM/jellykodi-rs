@@ -490,6 +490,10 @@ async fn refresh_widgets_inner(
             .await
         })
     });
+    let mut recommendations_task = AbortOnDrop::new({
+        let client = client.clone();
+        tokio::spawn(async move { refresh_recommendations(&client).await })
+    });
 
     let primary = tokio::try_join!(
         client.resume(20, WIDGET_FIELDS),
@@ -651,9 +655,7 @@ async fn refresh_widgets_inner(
                     if state.publish_random_movies_seq(stop_seq) {
                         let value = serde_json::to_value(&items)?;
                         changed |= map.get("random_movies") != Some(&value);
-                        changed |= map.get("movie_recommendations") != Some(&value);
-                        map.insert("random_movies".into(), value.clone());
-                        map.insert("movie_recommendations".into(), value);
+                        map.insert("random_movies".into(), value);
                         if let Some(all) = record_random(&pass, true, items) {
                             let all_value = serde_json::to_value(&all)?;
                             changed |= map.get("random_all") != Some(&all_value);
@@ -701,6 +703,32 @@ async fn refresh_widgets_inner(
             .boxed(),
         );
     }
+    pending.push(
+        async move {
+            let items = match recommendations_task.join().await {
+                Ok(result) => result?,
+                Err(e) => {
+                    return Err(JellyError::Other(format!(
+                        "widget recommendations join: {e}"
+                    )));
+                }
+            };
+            let mut changed = false;
+            {
+                let mut map = state.widgets.write().await;
+                if state.publish_movie_recommendations_seq(stop_seq) {
+                    let value = serde_json::to_value(&items)?;
+                    changed = map.get("movie_recommendations") != Some(&value);
+                    map.insert("movie_recommendations".into(), value);
+                }
+            }
+            if changed {
+                state.bump_widget_gen();
+            }
+            Ok(())
+        }
+        .boxed(),
+    );
     pending.push(
         async move {
             let items = match unplayed_task.join().await {
@@ -942,6 +970,21 @@ async fn refresh_filtered(
         .map(|it| {
             let mut w = to_widget(client, &it);
             w.media_type = media_type.into();
+            w
+        })
+        .collect())
+}
+
+async fn refresh_recommendations(client: &JellyfinClient) -> Result<Vec<KodiWidgetItem>> {
+    let items = client.movie_recommendations(40, WIDGET_FIELDS).await?;
+    if items.is_empty() {
+        return refresh_filtered(client, "Movie", "", "Random", "Ascending", "movie").await;
+    }
+    Ok(items
+        .into_iter()
+        .map(|it| {
+            let mut w = to_widget(client, &it);
+            w.media_type = "movie".into();
             w
         })
         .collect())
@@ -2289,7 +2332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_scope_reuses_a_single_random_movie_query() {
+    async fn movie_recommendations_use_recommendation_endpoint_and_are_deduped() {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
 
@@ -2303,8 +2346,69 @@ mod tests {
             .filter(|p| p.contains("IncludeItemTypes=Movie") && p.contains("SortBy=Random"))
             .count();
         assert_eq!(random_movie_calls, 1, "random movie list is fetched once");
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("/Movies/Recommendations") && p.contains("UserId=u1")),
+            "recommendations come from the Jellyfin recommendations endpoint"
+        );
         let map = state.widgets.read().await;
-        assert_eq!(map["random_movies"], map["movie_recommendations"]);
+        let titles = |key: &str| -> Vec<String> {
+            map[key]
+                .as_array()
+                .expect("widget is an array")
+                .iter()
+                .map(|item| item["title"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        assert_eq!(titles("random_movies"), vec!["list-movie"]);
+        assert_eq!(
+            titles("movie_recommendations"),
+            vec!["rec-1", "rec-2", "rec-3"],
+            "movies are deduplicated across recommendation categories"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_movie_recommendations_fall_back_to_random_movies() {
+        let mock = spawn_mock_empty_recommendations();
+        let (client, state) = client_and_state(&mock);
+
+        refresh_widgets(&client, &state, WidgetScope::Full)
+            .await
+            .unwrap();
+
+        assert!(
+            mock.saw("/Movies/Recommendations"),
+            "the recommendations endpoint is tried first"
+        );
+        let map = state.widgets.read().await;
+        assert_eq!(map["movie_recommendations"], map["random_movies"]);
+        assert!(!map["movie_recommendations"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recommendations_failure_does_not_block_random_movies() {
+        let mock = spawn_mock_failing(Some("/Movies/Recommendations"));
+        let (client, state) = client_and_state(&mock);
+        {
+            let mut map = state.widgets.write().await;
+            map.insert(
+                "movie_recommendations".into(),
+                json!([{"title": "cached-recommendation"}]),
+            );
+        }
+
+        let result = refresh_widgets(&client, &state, WidgetScope::UserData).await;
+
+        assert!(result.is_err(), "auxiliary failure is reported");
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("random_movies"));
+        assert_eq!(
+            map["movie_recommendations"],
+            json!([{"title": "cached-recommendation"}]),
+            "a failed recommendations fetch preserves the cached value"
+        );
     }
 
     #[tokio::test]
