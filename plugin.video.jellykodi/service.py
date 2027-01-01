@@ -257,7 +257,12 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
         state["seen_full_sync"] = cur_full
         state["seen_needs_restart"] = cur_restart
     else:
-        restart_flipped = cur_restart and not state.get("seen_needs_restart", False)
+        cur_syncing = bool(st.get("syncing"))
+        restart_flipped = (
+            cur_restart
+            and not state.get("seen_needs_restart", False)
+            and not cur_syncing
+        )
         gen_changed = cur_gen != state["seen_library_gen"]
         full_changed = bool(cur_full and cur_full != state.get("seen_full_sync"))
         if restart_flipped or gen_changed or full_changed:

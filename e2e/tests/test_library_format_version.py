@@ -86,27 +86,44 @@ def _seed_library(repo_root, kodi_home, base_url: str) -> tuple[str, dict[str, i
 
 
 def _assert_no_upgrade_on_restart(
-    repo_root, kodi_home, base_url: str, *, expected_meta: str, prev_last_full_sync: str
+    repo_root,
+    kodi_home,
+    base_url: str,
+    *,
+    expected_meta: str,
+    prev_last_full_sync: str,
+    expected_log_marker: str,
 ) -> None:
     """Restart the sidecar and verify no automatic format upgrade runs."""
     sc = build_sidecar(repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base_url)
+    baseline = (
+        sc.log_path.read_text(errors="replace").count(expected_log_marker)
+        if sc.log_path.exists()
+        else 0
+    )
     try:
         sc.wait_ready()
-        status = wait_status(
-            sc.send,
-            lambda s: s["online"] and not s["syncing"],
-            timeout=30,
-            what="daemon online and idle after restart",
-        )
-        # Allow the startup sync worker loop to run its format-version check.
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            status = sc.send("STATUS")
-            assert status["library_upgrade_gen"] == 0
-            assert status["library_upgrade_notice"] is None
-            assert not status["syncing"]
+            assert sc.is_running(), f"sidecar exited before format check\n{sc.log_tail()}"
+            count = (
+                sc.log_path.read_text(errors="replace").count(expected_log_marker)
+                if sc.log_path.exists()
+                else 0
+            )
+            if count > baseline:
+                break
             time.sleep(0.1)
+        else:
+            raise AssertionError(
+                f"timed out waiting for format-check log marker {expected_log_marker!r}\n"
+                f"{sc.log_tail()}"
+            )
+        status = sc.send("STATUS")
         assert status["online"] is True
+        assert status["library_upgrade_gen"] == 0
+        assert status["library_upgrade_notice"] is None
+        assert not status["syncing"]
     finally:
         sc.stop()
     mdb = map_db(kodi_home)
@@ -155,6 +172,7 @@ def test_legacy_map_without_format_version_upgrades_once(
         base,
         expected_meta="1",
         prev_last_full_sync=upgraded_sync,
+        expected_log_marker="library format version is up to date",
     )
 
 
@@ -202,6 +220,7 @@ def test_newer_format_version_downgrade_skips_rebuild(
         base,
         expected_meta="999",
         prev_last_full_sync=initial_sync,
+        expected_log_marker="library format version is newer than this binary; skipping automatic refresh",
     )
 
 
@@ -218,6 +237,7 @@ def test_corrupt_format_version_skips_rebuild(repo_root, kodi_home, fake_jellyfi
         base,
         expected_meta="corrupt",
         prev_last_full_sync=initial_sync,
+        expected_log_marker="library format version metadata is invalid or unreadable; skipping automatic refresh",
     )
 
 

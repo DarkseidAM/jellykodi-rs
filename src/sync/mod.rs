@@ -612,6 +612,7 @@ impl FormatUpgradeState {
                 self.hard_failures = 0;
             }
             LibraryFormatAction::UpToDate => {
+                info!("library format version is up to date");
                 self.pending = false;
                 self.hard_failures = 0;
             }

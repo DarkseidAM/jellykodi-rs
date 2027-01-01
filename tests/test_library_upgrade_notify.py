@@ -294,6 +294,53 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
             finally:
                 self.service.profile = orig_profile
 
+    def test_intermediate_needs_restart_while_syncing_defers_to_upgrade_toast(self):
+        self.state["seen_library_gen"] = 1
+        self.state["seen_full_sync"] = "2027-01-01T00:00:00Z"
+        self.state["seen_needs_restart"] = False
+        self.state["seen_daemon_id"] = "inst-1"
+        self.state["seen_library_upgrade_gen"] = 0
+
+        # Intermediate poll: rename fallback set needs_restart=True while full sync
+        # is still running and upgrade notice has not been published yet.
+        intermediate = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": True,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": True,
+            "library_items": 10,
+            "library_upgrade_gen": 0,
+            "library_upgrade_notice": None,
+        }
+        self.service._process_status_notifications(intermediate, self.state)
+        self.dialog.notification.assert_not_called()
+        self.assertFalse(self.state["seen_needs_restart"])
+
+        # Completion poll: upgrade notice publishes with needs_restart=True.
+        completed = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": False,
+            "library_gen": 2,
+            "last_full_sync": "2027-01-01T00:01:00Z",
+            "needs_restart": True,
+            "library_items": 13,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 1,
+                "items": 13,
+            },
+        }
+        self.service._process_status_notifications(completed, self.state)
+        self.dialog.notification.assert_called_once()
+        self.assertIn("format v1", self.dialog.notification.call_args.args[1])
+        self.assertIn("restart Kodi", self.dialog.notification.call_args.args[1])
+        self.assertTrue(self.state["seen_needs_restart"])
+        self.assertEqual(self.state["seen_library_upgrade_gen"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

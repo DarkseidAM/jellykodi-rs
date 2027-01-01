@@ -54,6 +54,7 @@ jobs:
       - run: python3 tests/test_kodi_playback.py
       - run: python3 tests/test_setup_wizard.py
       - run: python3 tests/test_release_scripts.py
+      - run: python3 tests/test_library_upgrade_notify.py
 
   host:
     needs: [rust]
