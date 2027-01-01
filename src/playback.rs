@@ -44,6 +44,7 @@ pub struct SourceOption {
 pub struct PlayResolve {
     pub stream_url: String,
     pub subtitles: Vec<SubtitleTrackInfo>,
+    pub account_key: String,
     pub item_id: String,
     pub media_source_id: String,
     pub play_session_id: String,
@@ -176,7 +177,10 @@ pub async fn resolve_play(
     let info = info_res?;
     let (intro_start_secs, intro_end_secs) = intro_lookup.unwrap_or((0, 0));
 
-    let play_session_id = info.play_session_id.unwrap_or_default();
+    let play_session_id = info
+        .play_session_id
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("local-{}", uuid::Uuid::new_v4().simple()));
 
     let source = pick_source(&info.media_sources, source_id)
         .ok_or_else(|| JellyError::Api("PlaybackInfo returned no MediaSources".into()))?;
@@ -270,6 +274,7 @@ pub async fn resolve_play(
     Ok(PlayResolve {
         stream_url,
         subtitles,
+        account_key: client.account_key(),
         item_id: item_id.to_string(),
         media_source_id: source.id.clone(),
         play_session_id,

@@ -51,6 +51,7 @@ class KodiTest(unittest.TestCase):
             "mode": ["play"], "id": [item_id], "resume": ["false"],
             "auto_version": ["true"], "prefer_name": [name],
             "prefer_tier": [tier], "prefer_hdr": [hdr],
+            "account_key": [""],
         })
 
 
@@ -112,13 +113,14 @@ class ResolvePlaybackTest(KodiTest):
         self.assertEqual(payload["play_info"], {
             "item_id": "next", "auto_resume": False, "force_transcode": False,
             "prefer_name": "1080p WEB-DL", "prefer_tier": 1080, "prefer_hdr": "",
+            "account_key": "",
         })
         play_url = urlsplit(payload["play_url"])
         self.assertEqual((play_url.scheme, play_url.netloc), ("plugin", "plugin.video.jellykodi"))
         self.assertEqual(parse_qs(play_url.query, keep_blank_values=True), {
             "mode": ["play"], "id": ["next"], "resume": ["false"],
             "auto_version": ["true"], "prefer_name": ["1080p WEB-DL"],
-            "prefer_tier": ["1080"], "prefer_hdr": [""],
+            "prefer_tier": ["1080"], "prefer_hdr": [""], "account_key": [""],
         })
         current, nxt = payload["current_episode"], payload["next_episode"]
         self.assertEqual((current["episodeid"], current["runtime"]), ("current", 1800))
@@ -185,6 +187,67 @@ class ResolvePlaybackTest(KodiTest):
         self.assertEqual(self.properties["jellykodi.play_method"], "DirectStream")
         self.assertNotIn("jellykodi.stream_url", self.properties)
 
+    def test_resolve_play_carries_daemon_account_key_across_config_change(self):
+        self.argv[2] = "?source=uhd&resume=false"
+        self.play["account_key"] = "old-server|old-user"
+        self.default.addon_config.load_config = Mock(
+            return_value={"server_id": "new-server", "user_id": "new-user"}
+        )
+        self.default.resolve_play("current")
+        self.assertEqual(
+            self.properties["jellykodi.account_key"], "old-server|old-user"
+        )
+
+    def test_resolve_play_rejects_stale_account_key(self):
+        self.play["account_key"] = "srv-new|u1"
+        self.argv[2] = "?account_key=srv-old%7Cu1&auto_version=true&resume=false"
+        self.default.resolve_play("current")
+        self.plugin.setResolvedUrl.assert_called_once_with(42, False, self.list_item)
+        self.assertNotIn("jellykodi.account_key", self.properties)
+
+    def test_resolve_play_accepts_matching_account_key(self):
+        self.play["account_key"] = "srv|u1"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = "?account_key=srv%7Cu1&auto_version=true&resume=false"
+        self.default.resolve_play("current")
+        self.default.ipc_call.assert_called_once_with(
+            "PLAY current - srv|u1", timeout=30.0, wait_daemon=10.0
+        )
+        self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
+
+    def test_resolve_play_accepts_endpoint_alias_for_canonical_key(self):
+        self.play["account_key"] = "srv|u1"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = (
+            "?account_key=endpoint%3Ahttp%3A%2F%2Fjf.test%7Cu1"
+            "&auto_version=true&resume=false"
+        )
+        self.default.resolve_play("current")
+        self.plugin.setResolvedUrl.assert_called_once_with(42, True, self.list_item)
+
+    def test_resolve_play_rejects_different_canonical_server(self):
+        self.play["account_key"] = "srv-new|u1"
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = "?account_key=srv-old%7Cu1&auto_version=true&resume=false"
+        self.default.resolve_play("current")
+        self.plugin.setResolvedUrl.assert_called_once_with(42, False, self.list_item)
+
+    def test_upnext_payload_carries_account_key(self):
+        self.play["account_key"] = "srv|u1"
+        self.play["next_episode"] = {"id": "next", "series_name": "Show"}
+        self.default.ADDON.getSetting.return_value = "false"
+        self.argv[2] = "?auto_version=true&resume=false"
+        self.default.resolve_play("current")
+        payload = json.loads(
+            bytes.fromhex(self.properties["jellykodi.upnext_payload"])
+        )
+        self.assertEqual(payload["play_info"]["account_key"], "srv|u1")
+        play_url = urlsplit(payload["play_url"])
+        self.assertEqual(
+            parse_qs(play_url.query, keep_blank_values=True)["account_key"],
+            ["srv|u1"],
+        )
+
 
 class UpNextServiceTest(KodiTest):
     def setUp(self):
@@ -200,6 +263,41 @@ class UpNextServiceTest(KodiTest):
         )
         self.assert_play_media("next/2&x", "Café 4K+HDR & DV", "2160", "dolbyvision")
 
+    def test_notification_carries_account_key_into_play_url(self):
+        info = {"item_id": "next", "account_key": "srv|u1"}
+        self.service.UpNextMonitor().onNotification(
+            "UpNextProvider.Signal",
+            "Other.plugin.video.jellykodi_play_action",
+            json.dumps([json.dumps(info).encode().hex()]),
+        )
+        command = self.xbmc.executebuiltin.call_args.args[0]
+        match = re.fullmatch(r"PlayMedia\((.*)\)", command)
+        url = urlsplit(match.group(1))
+        self.assertEqual(
+            parse_qs(url.query, keep_blank_values=True)["account_key"],
+            ["srv|u1"],
+        )
+
+    def test_play_next_carries_account_key(self):
+        sock = Mock()
+        sock.__enter__ = Mock(return_value=sock)
+        sock.__exit__ = Mock(return_value=False)
+        sock.recv.return_value = json.dumps({"id": "next"}).encode("utf-8")
+        with patch.object(
+            self.service, "sock_path", return_value="/tmp/j.sock"
+        ), patch.object(self.service.socket, "socket", return_value=sock):
+            self.service._play_next(
+                "current", "show", "1080p", "1080", "", "srv|u1"
+            )
+        sock.sendall.assert_called_once_with(b"NEXT current show srv|u1\n")
+        command = self.xbmc.executebuiltin.call_args.args[0]
+        match = re.fullmatch(r"PlayMedia\((.*)\)", command)
+        url = urlsplit(match.group(1))
+        self.assertEqual(
+            parse_qs(url.query, keep_blank_values=True)["account_key"],
+            ["srv|u1"],
+        )
+
     def test_notification_accepts_base64_payload(self):
         info = {"item_id": "next-b64", "prefer_name": "1080p",
                 "prefer_tier": 1080, "prefer_hdr": ""}
@@ -208,6 +306,30 @@ class UpNextServiceTest(KodiTest):
             "upnextprovider.SIGNAL", "Other.plugin.video.jellykodi_play_action", json.dumps([encoded])
         )
         self.assert_play_media("next-b64", "1080p", "1080", "")
+
+    def test_daemon_cmdline_classifier_excludes_setup_helpers(self):
+        bin_path = "/usr/bin/jellykodi-rs"
+        self.assertTrue(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00", bin_path
+            )
+        )
+        self.assertTrue(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00--config\x00x\x00", bin_path
+            )
+        )
+        self.assertFalse(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00setup\x00quick-connect\x00--url\x00http://x\x00",
+                bin_path,
+            )
+        )
+        self.assertFalse(
+            self.service._cmdline_is_daemon(
+                b"/usr/bin/jellykodi-rs\x00setup\x00discover\x00", bin_path
+            )
+        )
 
     def test_on_av_started_sends_upnext_jsonrpc_and_consumes_payload(self):
         blob = json.dumps({"next_episode": {"episodeid": "ep2"}}).encode("utf-8").hex()
@@ -296,8 +418,26 @@ class UpNextServiceTest(KodiTest):
                     if installed:
                         play_next.assert_not_called()
                     else:
-                        play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+                        play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision", "")
                 self.assertEqual(self.properties, {})
+
+    def test_ignored_playback_end_skips_play_next(self):
+        self.properties.update(
+            {"jellykodi.item_id": "current", "jellykodi.series_id": "show"}
+        )
+        self.service.notify_daemon = Mock(
+            return_value={"ok": True, "ignored": "stale_account"}
+        )
+        self.service._setting_on = Mock(return_value=True)
+        self.xbmc.getCondVisibility.return_value = False
+        player = self.service.UnifiedJellyPlayer()
+        player.item_id = "current"
+        player.series_id = "show"
+        player.getTime = Mock(return_value=0.0)
+        player.getTotalTime = Mock(return_value=0.0)
+        with patch.object(self.service, "_play_next") as play_next:
+            player.onPlayBackEnded()
+            play_next.assert_not_called()
 
     def test_premature_playback_end_reports_current_pos_and_skips_play_next(self):
         self.service.notify_daemon = Mock()
@@ -357,7 +497,7 @@ class UpNextServiceTest(KodiTest):
                 player.getTotalTime = Mock(return_value=duration)
                 with patch.object(self.service, "_play_next") as play_next:
                     player.onPlayBackEnded()
-                    play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+                    play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision", "")
                 self.service.notify_daemon.assert_called_once_with({
                     "event": "ended",
                     "item_id": "current",
@@ -392,7 +532,7 @@ class UpNextServiceTest(KodiTest):
         player.getTotalTime = Mock(return_value=100.0)
         with patch.object(self.service, "_play_next") as play_next:
             player.onPlayBackEnded()
-            play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision")
+            play_next.assert_called_once_with("current", "show", "4K Remux", "2160", "dolbyvision", "")
         self.service.notify_daemon.assert_called_once_with({
             "event": "ended",
             "item_id": "current",
@@ -427,7 +567,7 @@ class UpNextServiceTest(KodiTest):
         player.getTotalTime = Mock(return_value=90.0)  # source that played
         with patch.object(self.service, "_play_next") as play_next:
             player.onPlayBackEnded()
-            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "")
+            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "", "")
         self.service.notify_daemon.assert_called_once_with({
             "event": "ended",
             "item_id": "current",
@@ -462,7 +602,7 @@ class UpNextServiceTest(KodiTest):
         player.getTotalTime = Mock(side_effect=RuntimeError("not playing"))
         with patch.object(self.service, "_play_next") as play_next:
             player.onPlayBackEnded()
-            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "")
+            play_next.assert_called_once_with("current", "show", "1080p WEB-DL", "1080", "", "")
         self.service.notify_daemon.assert_called_once_with({
             "event": "ended",
             "item_id": "current",
@@ -615,7 +755,7 @@ class UpNextServiceTest(KodiTest):
         player.getTotalTime = Mock(return_value=100.0)
         with patch.object(self.service, "_play_next") as play_next:
             player.onPlayBackEnded()
-            play_next.assert_called_once_with("current", "show", "", "", "")
+            play_next.assert_called_once_with("current", "show", "", "", "", "")
         self.service.notify_daemon.assert_called_once_with({
             "event": "ended",
             "item_id": "current",

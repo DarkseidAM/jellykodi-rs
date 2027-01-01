@@ -7,7 +7,7 @@
 pub mod types;
 pub mod ws;
 
-use crate::auth::{AuthStatus, DeviceInfo, TokenStore};
+use crate::auth::{AuthStatus, DeviceInfo, TokenStore, normalize_user_id};
 use crate::config::Config;
 use crate::error::{JellyError, Result};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
@@ -99,6 +99,9 @@ pub struct JellyfinClient {
     http: Client,
     auth_http: Client,
     base: String,
+    configured_server_id: Option<String>,
+    resolved_server_id: Arc<std::sync::Mutex<Option<String>>>,
+    account_key_aliases: Arc<std::sync::Mutex<Vec<String>>>,
     user_id: String,
     auth: Arc<TokenStore>,
     device_id: String,
@@ -174,6 +177,12 @@ impl JellyfinClient {
             http,
             auth_http,
             base: cfg.base_url().to_string(),
+            configured_server_id: cfg
+                .server_id
+                .clone()
+                .filter(|s| !s.is_empty()),
+            resolved_server_id: Arc::new(std::sync::Mutex::new(None)),
+            account_key_aliases: Arc::new(std::sync::Mutex::new(Vec::new())),
             user_id: cfg.user_id.clone(),
             auth: Arc::new(TokenStore::new(cfg)),
             device_id: cfg.device_id.clone(),
@@ -285,6 +294,93 @@ impl JellyfinClient {
 
     pub fn base_url(&self) -> &str {
         &self.base
+    }
+
+    fn account_key_for(&self, resolved: Option<&str>) -> String {
+        let identity = resolved
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.configured_server_id.clone())
+            .unwrap_or_else(|| format!("endpoint:{}", self.base));
+        format!("{identity}|{}", normalize_user_id(&self.user_id))
+    }
+
+    /// Replace the resolved server identity (shared across clones). Set at
+    /// startup from the verified probe/fallback and refreshed whenever the
+    /// library transition fence clears after an identity change. Resolving the
+    /// endpoint fallback keeps the previous fallback key valid for accepted
+    /// playback sessions; a real server identity change clears aliases.
+    pub fn adopt_server_identity(&self, server_id: &str) {
+        self.adopt_server_identity_with_alias(server_id, true);
+    }
+
+    /// Startup adoption retains the endpoint fallback alias only when the
+    /// stored library identity confirms the same server.
+    pub fn adopt_startup_server_identity(&self, server_id: &str, same_stored_library: bool) {
+        self.adopt_server_identity_with_alias(server_id, same_stored_library);
+    }
+
+    pub fn endpoint_fallback_key(&self) -> String {
+        self.account_key_for(None)
+    }
+
+    fn adopt_server_identity_with_alias(&self, server_id: &str, retain_endpoint_alias: bool) {
+        if server_id.is_empty() {
+            return;
+        }
+        let mut resolved = self
+            .resolved_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = resolved.clone();
+        let previous_key = self.account_key_for(previous.as_deref());
+        let new_key = self.account_key_for(Some(server_id));
+        if previous_key != new_key {
+            let mut aliases = self
+                .account_key_aliases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if retain_endpoint_alias
+                && previous.is_none()
+                && self.configured_server_id.is_none()
+            {
+                if aliases.len() >= 4 {
+                    aliases.remove(0);
+                }
+                aliases.push(previous_key);
+            } else {
+                aliases.clear();
+            }
+        }
+        *resolved = Some(server_id.to_string());
+    }
+
+    /// Identity of the account this client is configured for; echoed by the
+    /// Kodi shim on playback events so events from a superseded account can be
+    /// discarded during/after a transition.
+    pub fn account_key(&self) -> String {
+        let resolved = self
+            .resolved_server_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        self.account_key_for(resolved.as_deref())
+    }
+
+    /// True when `key` matches the current account key or a retained alias for
+    /// an accepted playback that began under the endpoint fallback.
+    pub fn account_key_matches(&self, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if key == self.account_key() {
+            return true;
+        }
+        self.account_key_aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|alias| alias == key)
     }
 
     async fn get_json_once<T: serde::de::DeserializeOwned>(
@@ -517,14 +613,22 @@ impl JellyfinClient {
         }
     }
 
-    pub async fn ping(&self) -> Result<()> {
-        match self.get_json::<serde_json::Value>("/System/Info/Public").await {
-            Ok(_) => Ok(()),
+    pub async fn public_server_info(&self) -> Result<PublicServerInfo> {
+        let token = self.token();
+        match self
+            .get_json_once::<PublicServerInfo>("/System/Info/Public", &token)
+            .await
+        {
+            Ok(info) => Ok(info),
             Err(JellyError::Http(e)) if e.is_connect() || e.is_timeout() => {
                 Err(JellyError::Offline)
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn ping(&self) -> Result<()> {
+        self.public_server_info().await.map(|_| ())
     }
 
     /// Paginated library items (Movie/Series/Season/Episode/BoxSet).
@@ -1241,6 +1345,91 @@ mod tests {
         assert!(formats.contains(&("pgssub".into(), "Embed".into())));
         assert!(formats.contains(&("subrip".into(), "Embed".into())));
         assert!(formats.contains(&("dvdsub".into(), "Embed".into())));
+    }
+
+    #[test]
+    fn startup_adoption_retains_endpoint_alias_only_for_same_stored_library() {
+        let base = Config {
+            access_token: "tok".into(),
+            user_id: "u1".into(),
+            ..Config::default()
+        };
+        let fresh = JellyfinClient::new(&base).unwrap();
+        let endpoint_key = fresh.account_key();
+        fresh.adopt_startup_server_identity("srv-b", false);
+        assert_eq!(fresh.account_key(), "srv-b|u1");
+        assert!(!fresh.account_key_matches(&endpoint_key));
+
+        let same = JellyfinClient::new(&base).unwrap();
+        let endpoint_key = same.account_key();
+        same.adopt_startup_server_identity("srv-a", true);
+        assert_eq!(same.account_key(), "srv-a|u1");
+        assert!(same.account_key_matches(&endpoint_key));
+    }
+
+    #[test]
+    fn account_key_uses_configured_or_adopted_identity_and_endpoint_fallback() {
+        let base = Config {
+            access_token: "tok".into(),
+            user_id: "uid".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&base).unwrap();
+        assert!(client.account_key().starts_with("endpoint:"));
+        assert!(client.account_key().ends_with("|uid"));
+        let endpoint_key = client.account_key();
+        let clone = client.clone();
+        client.adopt_server_identity("srv-a");
+        assert_eq!(client.account_key(), "srv-a|uid");
+        assert_eq!(
+            clone.account_key(),
+            "srv-a|uid",
+            "cloned clients share the resolved identity"
+        );
+        assert!(
+            client.account_key_matches(&endpoint_key),
+            "accepted endpoint-fallback playback stays valid after identity resolution"
+        );
+        assert!(!client.account_key_matches("other|uid"));
+        client.adopt_server_identity("srv-b");
+        assert_eq!(
+            client.account_key(),
+            "srv-b|uid",
+            "identity can be replaced after a transition"
+        );
+        assert!(
+            !client.account_key_matches(&endpoint_key),
+            "a real identity change clears fallback aliases"
+        );
+
+        let configured = Config {
+            server_id: Some("srv-c".into()),
+            ..base.clone()
+        };
+        let c2 = JellyfinClient::new(&configured).unwrap();
+        assert_eq!(c2.account_key(), "srv-c|uid");
+        let old_configured = c2.account_key();
+        c2.adopt_server_identity("srv-d");
+        assert_eq!(c2.account_key(), "srv-d|uid");
+        assert!(
+            !c2.account_key_matches(&old_configured),
+            "a configured server change rejects old keys"
+        );
+        c2.adopt_server_identity("srv-e");
+        assert_eq!(c2.account_key(), "srv-e|uid");
+
+        let uuid = Config {
+            user_id: "{AAAA-BBBB}".into(),
+            ..base.clone()
+        };
+        let plain = Config {
+            user_id: "aaaabbbb".into(),
+            ..base
+        };
+        assert_eq!(
+            JellyfinClient::new(&uuid).unwrap().account_key(),
+            JellyfinClient::new(&plain).unwrap().account_key()
+        );
     }
 
     #[test]

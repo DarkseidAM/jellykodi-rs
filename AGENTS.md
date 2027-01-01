@@ -14,7 +14,7 @@ e2e/
                          #   IPC client, temp Kodi home, MyVideos150.db helpers, xbmc stubs, recorder)
   fakejellyfin/          # aiohttp fake Jellyfin 12 + fault injection + /__admin control plane
   fixtures/              # fabricated library + committed shape snapshots (shapes/ = strings only)
-  tests/                 # Tier 0 host suite (116 tests)
+  tests/                 # Tier 0 host suite (126 tests)
   parity/                # capture_shapes.py (live) + test_parity.py (offline vs committed shapes)
   kodi_container/        # Dockerfile, run.sh, drive.py — real-Kodi-in-Docker JSON-RPC tier
   box/                   # isolated.py — isolated temp-process CoreELEC box tier
@@ -38,9 +38,11 @@ cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo build --release
 python3 -m py_compile plugin.video.jellykodi/default.py plugin.video.jellykodi/service.py \
-  plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py
+  plugin.video.jellykodi/context.py plugin.video.jellykodi/version_match.py \
+  plugin.video.jellykodi/addon_config.py plugin.video.jellykodi/setup_wizard.py
 python3 tests/test_version_match.py
 python3 tests/test_kodi_playback.py
+python3 tests/test_setup_wizard.py
 python3 tests/test_release_scripts.py
 python3 -m pytest e2e/tests -q
 python3 -m pytest e2e/parity -q
@@ -54,7 +56,7 @@ Two workflows: `.github/workflows/e2e.yml` (the suite) and `release.yml`
 | Job | MR / push to main | `v*` tag / Release PR merge | Notes |
 | --- | --- | --- | --- |
 | `rust` | ✅ blocking | ✅ blocking | `cargo test`, `cargo test --all-features`, clippy `-D warnings`, `cargo build` — on `ubuntu-latest` (x86_64) **and** `ubuntu-24.04-arm` (aarch64). |
-| `python` | ✅ blocking | ✅ blocking | `py_compile` of the four shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py` + `tests/test_release_scripts.py`. |
+| `python` | ✅ blocking | ✅ blocking | `py_compile` of the six shim files + `tests/test_version_match.py` + `tests/test_kodi_playback.py` + `tests/test_setup_wizard.py` + `tests/test_release_scripts.py`. |
 | `host` | ✅ blocking (both arches) | ✅ blocking | `cargo build` + `pytest e2e/tests -q`; on failure, failing tests' `daemon.log` (plus any `*.log` shim/service log in the temp profile) is stashed into `e2e-artifacts/` and uploaded. |
 | `parity-offline` | ✅ blocking | ✅ blocking | `pytest e2e/parity -q` against committed shapes — no secrets. |
 | `kodi-container` | ✅ runs, non-blocking | ✅ blocking | `continue-on-error` only outside tags / `strict_kodi`; the `gate` job reads the step's real outcome and downgrades it to a warning on MRs. |
@@ -84,13 +86,16 @@ All `#[serde(default)]` — legacy configs parse unchanged.
 | `ws_reconnect_max_ms` | `60000` | Max WebSocket reconnect backoff (1..3600000 ms). |
 | `reauth_initial_backoff_ms` | `2000` | Initial failed re-auth retry delay (1..3600000 ms). |
 | `reauth_max_backoff_ms` | `300000` | Max re-auth retry delay (`initial <= max <= 3600000` ms). |
-| `username` | `None` | Jellyfin username for reactive `AuthenticateByName` re-auth (must be set with `app_password`). |
+| `server_id` | `None` | Optional Jellyfin public server ID written by the setup wizard; lets a token cache survive an address/IP change for the same server and identifies the map DB library owner. |
+| `username` | `None` | Jellyfin username for reactive `AuthenticateByName` re-auth (must be set with `app_password`; never persisted for private-LAN HTTP by the wizard). |
 | `app_password` | `None` | JellyfinSecurity app password for reactive `AuthenticateByName` re-auth. |
 | `token_cache_path` | `<config dir>/token_cache.json` | Persisted refreshed token (`0600`, used when mtime >= `config.json` mtime; deleted by shim on Apply Settings). |
 | `kodisync_publish_delay_secs` | `5` | KodiSyncQueue publish delay subtracted from delta checkpoints (0..3600 s; E2E sets `0` for deterministic delta tests). |
 | `ipc_allow_other_uid` | `false` | Allow other UIDs to connect to the IPC Unix socket (mode `0666` instead of `0600` + `peer_cred` UID check; enabled by `e2e/box/isolated.py` for the cross-UID bridge). |
 
 Auth behavior: on `401`/`403`, `JellyfinClient` and `ws` perform single-flight reactive re-auth via `POST /Users/AuthenticateByName` (pinned to `device_id`) and retry once; on failure, the daemon stays up, backs off, and reports `auth` state in `STATUS`.
+
+Setup helper: `jellykodi-rs setup ...` runs without a config and is driven by the Kodi wizard (`setup_wizard.py`): `discover` (UDP 7359), `probe`, `users`, `login` (credentials on stdin), `quick-connect` (POST `/QuickConnect/Initiate`, poll `/QuickConnect/Connect`, exchange `/Users/AuthenticateWithQuickConnect`; secret stays in-process and is never printed), and `library` (read map identity). Private-LAN HTTP requires `--allow-private-http` and never stores the password. Map DB meta stores `server_id`/`user_id`/`server_url`: same identity + new URL rewrites `art.url` in place; changed identity runs a staged full resync with shrink protection bypassed, leaving existing data intact until the swap succeeds. The fake `/__admin/quickconnect` endpoint controls auto-authorization for e2e tests.
 
 Harness env knobs (names/purposes only, never values): `BOX_SSH_HOST`,
 `BOX_SSH_USER` (must be root; default root), `JELLYKODI_E2E_KODI_PORT` (default 8080), `E2E_SHAPES_DIR`,

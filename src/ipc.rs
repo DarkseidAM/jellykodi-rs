@@ -118,6 +118,82 @@ async fn handle_client(
     Ok(())
 }
 
+fn ensure_no_library_transition(state: &AppState, action: &str) -> Result<()> {
+    if state.library_transition_pending() {
+        return Err(JellyError::Other(format!(
+            "library rebuild in progress; retry {action} after setup completes"
+        )));
+    }
+    Ok(())
+}
+
+fn playback_account_allowed(client: &JellyfinClient, account_key: &str) -> bool {
+    account_key.is_empty() || client.account_key_matches(account_key)
+}
+
+fn event_with_account_key(raw: &str, account_key: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return raw.to_string();
+    };
+    object.insert(
+        "account_key".to_string(),
+        serde_json::Value::String(account_key.to_string()),
+    );
+    serde_json::to_string(&value).unwrap_or_else(|_| raw.to_string())
+}
+
+async fn current_library_server_id(state: &Arc<AppState>) -> Option<String> {
+    current_library_server_id_checked(state).await.ok().flatten()
+}
+
+async fn current_library_server_id_checked(
+    state: &Arc<AppState>,
+) -> std::result::Result<Option<String>, String> {
+    let Some(paths) = state.library_paths.read().await.clone() else {
+        return Ok(None);
+    };
+    let map_path = paths.map_db_path;
+    match tokio::task::spawn_blocking(move || {
+        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path)
+            .map_err(|e| e.to_string())?;
+        crate::sync::schema::MapDb::library_identity_strict(&map_path)
+            .map(|identity| identity.map(|identity| identity.server_id))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("map identity join failed: {e}")),
+    }
+}
+
+async fn verified_endpoint_library_server_id(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Option<String> {
+    let paths = state.library_paths.read().await.clone()?;
+    let map_path = paths.map_db_path;
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
+        let identity = crate::sync::schema::MapDb::library_identity(&map_path)
+            .ok()
+            .flatten()?;
+        crate::sync::verify_endpoint_session_binding(
+            &map_path,
+            &identity.server_id,
+            &session_id,
+        )
+        .then_some(identity.server_id)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn dispatch(
     line: &str,
     client: &JellyfinClient,
@@ -127,18 +203,101 @@ pub async fn dispatch(
         return Ok(widgets::widget_payload(state, name.trim()).await);
     }
     if let Some(term) = line.strip_prefix("SEARCH ") {
+        ensure_no_library_transition(state, "search")?;
         let items = widgets::search_items(client, state, term.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
     if let Some(id) = line.strip_prefix("BROWSE ") {
+        ensure_no_library_transition(state, "browse")?;
         let items = widgets::browse_items(client, id.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
     if let Some(rest) = line.strip_prefix("PLAY ") {
+        ensure_no_library_transition(state, "playback")?;
         let mut parts = rest.split_whitespace();
         let id = parts.next().unwrap_or("");
-        let source = parts.next();
+        let source = match parts.next() {
+            Some("-") | None => None,
+            Some(source) => Some(source),
+        };
+        let account_key = parts.next().unwrap_or("");
+        let admitted_key = client.account_key();
+        if !playback_account_allowed(client, account_key) {
+            info!(
+                item_id = id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale playback request from superseded account"
+            );
+            return Err(JellyError::Other(
+                "playback cancelled: account changed".into(),
+            ));
+        }
         let play = playback::resolve_play(client, Some(state), id, source).await?;
+        if !client.account_key_matches(&admitted_key)
+            || !playback_account_allowed(client, account_key)
+        {
+            info!(
+                item_id = id,
+                %account_key,
+                expected = %client.account_key(),
+                "discarding playback resolved under a superseded account"
+            );
+            return Err(JellyError::Other(
+                "playback cancelled: account changed".into(),
+            ));
+        }
+        if state.library_transition_pending() {
+            info!(item_id = id, "discarding playback resolved during library transition");
+            return Err(JellyError::Other(
+                "playback cancelled: library transition in progress".into(),
+            ));
+        }
+        let map_db_path = state
+            .library_paths
+            .read()
+            .await
+            .clone()
+            .map(|paths| paths.map_db_path);
+        let admission_server_id = match current_library_server_id(state).await {
+            Some(server_id) => Some(server_id),
+            None => client
+                .public_server_info()
+                .await
+                .ok()
+                .map(|info| info.id)
+                .filter(|id| !id.is_empty()),
+        };
+        let state_for_record = Arc::clone(state);
+        let session_id = play.play_session_id.clone();
+        let key_for_record = admitted_key.clone();
+        let map_db_path_for_read = map_db_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let recorded_server = state_for_record.record_admitted_play_session_with_library(
+                &session_id,
+                &key_for_record,
+                || {
+                    let map_path = map_db_path_for_read?;
+                    let _guard = crate::sync::schema::acquire_map_read_guard(&map_path).ok();
+                    crate::sync::schema::MapDb::library_identity(&map_path)
+                        .ok()
+                        .flatten()
+                        .map(|identity| identity.server_id)
+                },
+                admission_server_id.as_deref(),
+            );
+            if key_for_record.starts_with("endpoint:")
+                && let (Some(server_id), Some(map_path)) =
+                    (recorded_server, map_db_path.as_ref())
+            {
+                crate::sync::persist_endpoint_session_bindings(
+                    map_path,
+                    &server_id,
+                    std::slice::from_ref(&session_id),
+                );
+            }
+        })
+        .await;
         return Ok(serde_json::to_value(play)?);
     }
     if let Some(raw) = line.strip_prefix("EVENT ") {
@@ -184,9 +343,20 @@ pub async fn dispatch(
         }));
     }
     if let Some(rest) = line.strip_prefix("NEXT ") {
+        ensure_no_library_transition(state, "next episode")?;
         let mut parts = rest.split_whitespace();
         let item_id = parts.next().unwrap_or("");
         let series_id = parts.next().unwrap_or("");
+        let account_key = parts.next().unwrap_or("");
+        if !account_key.is_empty() && !client.account_key_matches(account_key) {
+            info!(
+                item_id,
+                %account_key,
+                expected = %client.account_key(),
+                "ignoring stale next-episode request from superseded account"
+            );
+            return Ok(json!({"id": null, "title": null, "ignored": "stale_account"}));
+        }
         let next = client.adjacent_next_for_item(series_id, item_id).await?;
         return Ok(json!({
             "id": next.as_ref().map(|it| it.id.clone()),
@@ -194,10 +364,12 @@ pub async fn dispatch(
         }));
     }
     if let Some(id) = line.strip_prefix("PLAYED ") {
+        ensure_no_library_transition(state, "played update")?;
         client.mark_played(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
     if let Some(id) = line.strip_prefix("FAVORITE ") {
+        ensure_no_library_transition(state, "favorite update")?;
         client.mark_favorite(id.trim()).await?;
         return Ok(json!({"ok": true}));
     }
@@ -213,10 +385,48 @@ pub async fn dispatch(
     Err(JellyError::Other(format!("unknown command: {line}")))
 }
 
+#[cfg(test)]
+thread_local! {
+    static FENCE_RACE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Replay terminal playback events deferred while the library transition fence
+/// was set. Events whose account key no longer matches the verified account
+/// are dropped.
+pub async fn replay_deferred_terminals(
+    events: Vec<(String, String)>,
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+) {
+    for (account_key, raw) in events {
+        if !client.account_key_matches(&account_key) {
+            info!(
+                %account_key,
+                expected = %client.account_key(),
+                "discarding deferred playback event after account change"
+            );
+            continue;
+        }
+        if let Err(e) = handle_event_inner(&raw, client, state, true).await {
+            warn!("deferred playback event replay failed: {e}");
+        }
+    }
+}
+
 pub async fn handle_event(
     raw: &str,
     client: &JellyfinClient,
     state: &Arc<AppState>,
+) -> Result<serde_json::Value> {
+    handle_event_inner(raw, client, state, false).await
+}
+
+async fn handle_event_inner(
+    raw: &str,
+    client: &JellyfinClient,
+    state: &Arc<AppState>,
+    replay: bool,
 ) -> Result<serde_json::Value> {
     let v: serde_json::Value = serde_json::from_str(raw)?;
     let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
@@ -251,19 +461,191 @@ pub async fn handle_event(
         .to_string();
     let position_ticks = (pos * 10_000_000.0) as i64;
     let duration_ticks = (duration * 10_000_000.0) as i64;
+    let mut account_key = v
+        .get("account_key")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let admitted_provenance = state.admitted_session_provenance(&play_session_id);
+    if account_key.is_empty()
+        && let Some((admitted, _)) = &admitted_provenance
+    {
+        account_key = admitted.clone();
+    }
 
     info!(
         "ipc event={event} item={item_id} psid={play_session_id} method={play_method} pos={pos:.1}s dur={duration:.1}s"
     );
 
+    let terminal = matches!(event, "stopped" | "ended");
+    let admitted_key = if account_key.is_empty() {
+        client.account_key()
+    } else {
+        account_key.clone()
+    };
+    let (provenance_server_id, mut admitted_identity_bound) = match admitted_provenance {
+        Some((_, server_id)) => (Some(server_id), true),
+        None => match state.active_playback_server_id(&item_id, &play_session_id) {
+            Some(server_id) => (Some(server_id), true),
+            None => (None, false),
+        },
+    };
+    let mut admitted_library_server_id = match provenance_server_id {
+        Some(server_id) => server_id,
+        None if admitted_identity_bound => None,
+        None => current_library_server_id(state).await,
+    };
+    if admitted_key.starts_with("endpoint:")
+        && (!admitted_identity_bound || admitted_library_server_id.is_none())
+        && let Some(server_id) = verified_endpoint_library_server_id(state, &play_session_id).await
+        && admitted_library_server_id
+            .as_deref()
+            .is_none_or(|current| current == server_id)
+    {
+        admitted_library_server_id = Some(server_id);
+        admitted_identity_bound = true;
+    }
+    let stale_account =
+        !account_key.is_empty() && !client.account_key_matches(&account_key);
+    let endpoint_library_mismatch = if admitted_key.starts_with("endpoint:")
+        && !account_key.is_empty()
+    {
+        match current_library_server_id_checked(state).await {
+            Ok(Some(current)) => admitted_library_server_id.as_deref() != Some(current.as_str()),
+            Ok(None) => false,
+            Err(e) => {
+                warn!("map identity read failed; rejecting endpoint event: {e}");
+                true
+            }
+        }
+    } else {
+        false
+    };
+    let endpoint_unbound = endpoint_library_mismatch
+        || (!admitted_identity_bound
+            && !account_key.is_empty()
+            && admitted_key.starts_with("endpoint:")
+            && admitted_library_server_id.is_some());
+    let transition_pending = state.library_transition_pending();
+    let fenced = transition_pending
+        || stale_account
+        || (account_key.is_empty() && state.reject_untagged_playback());
+    if fenced {
+        #[cfg(test)]
+        FENCE_RACE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook();
+            }
+        });
+        // A playback admitted before the fence may start while the fence is
+        // pending; track and report it rather than discarding the session.
+        let started_identity_matches = match state.transition_identity_server_id() {
+            Some(pending) => {
+                let (server_part, _) = account_key.rsplit_once('|').unwrap_or(("", ""));
+                server_part == pending
+            }
+            None => true,
+        };
+        let started_during_fence = event == "started"
+            && !stale_account
+            && !endpoint_unbound
+            && !account_key.is_empty()
+            && client.account_key_matches(&account_key)
+            && started_identity_matches;
+        if !started_during_fence {
+            // Allow a terminal event for a session we previously accepted to
+            // clear the local idle gate, without reporting account-bound data.
+            if terminal {
+                state.end_fenced_playback(&item_id, &play_session_id);
+                state.mark_playback_session_ended(&play_session_id);
+            }
+            if transition_pending
+                && terminal
+                && !stale_account
+                && !account_key.is_empty()
+                && state.defer_terminal_if_fenced(
+                    &account_key,
+                    &event_with_account_key(raw, &account_key),
+                )
+            {
+                // A temporary identity fence may clear with the same account;
+                // keep the terminal event for replay after verification.
+                info!(event, item_id, "ignoring account-bound playback event during library transition");
+                return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+            }
+            if state.library_transition_pending() {
+                info!(event, item_id, "ignoring account-bound playback event during library transition");
+                return Ok(json!({"ok": true, "ignored": "transition_pending"}));
+            }
+            if stale_account {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback event from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
+            if account_key.is_empty() && state.reject_untagged_playback() {
+                info!(
+                    event,
+                    item_id,
+                    "ignoring untagged playback event after an account/library transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "untagged_account"}));
+            }
+            // The fence cleared concurrently; re-check the account identity
+            // before accepting the event under the possibly changed server key.
+            if !account_key.is_empty() && !client.account_key_matches(&account_key) {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback event from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
+        }
+    }
+
     match event {
         "started" => {
-            state.set_playing(true);
-            if !item_id.is_empty() {
-                // Playback restarted: server reports become authoritative again
-                // and a stop from the previous session is no longer current.
-                state.begin_playback(&item_id, &play_session_id);
-                if let Err(e) = client
+            if endpoint_unbound {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    "ignoring unbound endpoint playback start after transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "endpoint_unbound"}));
+            }
+            if !account_key.is_empty() && !client.account_key_matches(&account_key) {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    expected = %client.account_key(),
+                    "ignoring stale playback start from superseded account"
+                );
+                return Ok(json!({"ok": true, "ignored": "stale_account"}));
+            }
+            if !state.begin_playback_session_if_not_ended(
+                &item_id,
+                &play_session_id,
+                admitted_library_server_id.as_deref(),
+            ) {
+                info!(
+                    event,
+                    item_id,
+                    play_session_id,
+                    "ignoring delayed start for already stopped session"
+                );
+                return Ok(json!({"ok": true, "ignored": "already_stopped"}));
+            }
+            if !item_id.is_empty()
+                && let Err(e) = client
                     .reporting_started(
                         &item_id,
                         &media_source_id,
@@ -272,12 +654,20 @@ pub async fn handle_event(
                         &play_method,
                     )
                     .await
-                {
-                    warn!("reporting_started failed for {item_id}: {e}");
-                }
+            {
+                warn!("reporting_started failed for {item_id}: {e}");
             }
         }
         "paused" | "progress" => {
+            if endpoint_unbound {
+                info!(
+                    event,
+                    item_id,
+                    %account_key,
+                    "ignoring unbound endpoint playback event after transition"
+                );
+                return Ok(json!({"ok": true, "ignored": "endpoint_unbound"}));
+            }
             let paused = event == "paused";
             if !item_id.is_empty()
                 && let Err(e) = client
@@ -296,12 +686,15 @@ pub async fn handle_event(
             }
         }
         "stopped" | "ended" => {
-            state.set_playing(false);
+            state.mark_playback_session_ended(&play_session_id);
+            if !replay {
+                state.end_playback_session(&item_id, &play_session_id);
+            }
             if !item_id.is_empty() {
                 // 1. Instant optimistic in-memory update (<0.1ms) - Plezy/Findroid architecture.
                 // A stop from a session that a newer `started` superseded must not
                 // take over the widget cache.
-                if state.stop_is_current(&item_id, &play_session_id) {
+                if !endpoint_unbound && state.stop_is_current(&item_id, &play_session_id) {
                     state.optimistic_update_cw(&item_id, pos, duration).await;
                 }
 
@@ -313,6 +706,8 @@ pub async fn handle_event(
                 let psid = play_session_id.clone();
                 let pm = play_method.clone();
                 let nmt = next_media_type.clone();
+                let account_key_for_task = account_key.clone();
+                let raw_event = event_with_account_key(raw, &admitted_key);
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
@@ -320,6 +715,146 @@ pub async fn handle_event(
                 tokio::spawn(async move {
                     let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
+                    // Hold the shared map guard across reporting and the local
+                    // write so publication waits for admitted stop writes.
+                    let mut guard_error = false;
+                    let mut _map_guard = None;
+                    let mut guarded_map_path = None;
+                    let mut guarded_identity = None;
+                    for attempt in 0..5u32 {
+                        if attempt > 0 {
+                            let delay_ms = 50u64 << (attempt - 1);
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        let guard_map_path =
+                            s.library_paths.read().await.clone().map(|p| p.map_db_path);
+                        guarded_map_path = guard_map_path.clone();
+                        guard_error = false;
+                        _map_guard = match guard_map_path {
+                            Some(path) => {
+                                match tokio::task::spawn_blocking(move || {
+                                    crate::sync::schema::acquire_map_read_guard(&path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(guard)) => Some(guard),
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "map read guard: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "map read guard join: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        guarded_identity = if guard_error {
+                            None
+                        } else {
+                            match guarded_map_path.clone() {
+                                Some(path) => match tokio::task::spawn_blocking(move || {
+                                    crate::sync::schema::MapDb::library_identity(&path)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(identity)) => identity,
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "map identity read failed: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "map identity read join: {e}");
+                                        guard_error = true;
+                                        None
+                                    }
+                                },
+                                None => None,
+                            }
+                        };
+                        if !guard_error {
+                            break;
+                        }
+                        drop(_map_guard.take());
+                    }
+                    let (mut task_server_id, mut task_bound) =
+                        match s.admitted_session_provenance(&psid) {
+                            Some((_, server_id)) => (server_id, true),
+                            None => match s.active_playback_server_id(&iid, &psid) {
+                                Some(server_id) => (server_id, true),
+                                None => (
+                                    admitted_library_server_id.clone(),
+                                    admitted_identity_bound,
+                                ),
+                            },
+                        };
+                    if !guard_error
+                        && admitted_key.starts_with("endpoint:")
+                        && (!task_bound || task_server_id.is_none())
+                        && let Some(identity) = guarded_identity.as_ref()
+                        && let Some(path) = guarded_map_path.as_ref()
+                        && crate::sync::verify_endpoint_session_binding(
+                            path,
+                            &identity.server_id,
+                            &psid,
+                        )
+                        && task_server_id
+                            .as_deref()
+                            .is_none_or(|current| current == identity.server_id)
+                    {
+                        task_server_id = Some(identity.server_id.clone());
+                        task_bound = true;
+                    }
+                    let endpoint_unbound = !task_bound
+                        && !account_key_for_task.is_empty()
+                        && admitted_key.starts_with("endpoint:");
+                    let identity_ok = !guard_error
+                        && !endpoint_unbound
+                        && stop_identity_matches_opt(
+                            guarded_identity.as_ref(),
+                            &admitted_key,
+                            task_server_id.as_deref(),
+                        );
+                    let defer_for_retry = (identity_ok || guard_error)
+                        && s.library_transition_pending()
+                        && {
+                            if s.admitted_session_provenance(&psid).is_none() {
+                                s.record_admitted_play_session(
+                                    &psid,
+                                    &admitted_key,
+                                    task_server_id.as_deref(),
+                                );
+                            }
+                            s.defer_terminal_if_fenced(&admitted_key, &raw_event)
+                        };
+                    if !identity_ok || defer_for_retry {
+                        if defer_for_retry {
+                            warn!(
+                                item = %iid,
+                                guard_error,
+                                "deferring stop report during library transition"
+                            );
+                        } else if guard_error {
+                            warn!(
+                                item = %iid,
+                                "skipping stop report after retries: map identity read failed"
+                            );
+                        } else {
+                            warn!(
+                                item = %iid,
+                                "skipping stop report: library identity changed"
+                            );
+                        }
+                        let _guard = s.userdata_lock.lock().await;
+                        s.end_local_userdata_locked(&iid).await;
+                        drop(_stop);
+                        s.release_stop_gate(&iid, &gate).await;
+                        return;
+                    }
                     let stopped_ok = match c
                         .reporting_stopped(
                             &iid,
@@ -393,20 +928,31 @@ pub async fn handle_event(
                     let needs_delta_retry = stopped_ok && fetched_item.is_none();
                     {
                         let _guard = s.userdata_lock.lock().await;
-                        if let Some(paths) = s.library_paths.read().await.clone() {
-                            apply_stop_local_update(
-                                &paths.kodi_db_dir,
-                                &paths.map_db_path,
-                                &iid,
+                        if endpoint_unbound
+                            || s.library_transition_pending()
+                            || !c.account_key_matches(&admitted_key)
+                        {
+                            warn!(
+                                item = %iid,
+                                "skipping local stop write during transition or superseded account"
+                            );
+                        } else if let Some(paths) = s.library_paths.read().await.clone() {
+                            apply_stop_local_update(StopLocalUpdate {
+                                kodi_db_dir: &paths.kodi_db_dir,
+                                map_db_path: &paths.map_db_path,
+                                item_id: &iid,
                                 pos,
                                 duration,
                                 stopped_ok,
                                 fetched_item,
-                            )
+                                admitted_account_key: &admitted_key,
+                                admitted_library_server_id: task_server_id.as_deref(),
+                            })
                             .await;
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
+                    drop(_map_guard);
                     drop(_stop);
                     s.release_stop_gate(&iid, &gate).await;
                     if needs_delta_retry {
@@ -423,19 +969,128 @@ pub async fn handle_event(
     Ok(json!({"ok": true}))
 }
 
-pub async fn apply_stop_local_update(
-    kodi_db_dir: &Path,
-    map_db_path: &Path,
-    item_id: &str,
-    pos: f64,
-    duration: f64,
-    stopped_ok: bool,
-    fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
-) {
+fn stop_identity_matches_opt(
+    identity: Option<&crate::sync::schema::LibraryIdentity>,
+    admitted_account_key: &str,
+    admitted_library_server_id: Option<&str>,
+) -> bool {
+    if admitted_account_key.is_empty() {
+        return true;
+    }
+    match identity {
+        Some(identity) => {
+            stop_identity_matches(identity, admitted_account_key, admitted_library_server_id)
+        }
+        None => {
+            !(admitted_account_key
+                .rsplit_once('|')
+                .is_some_and(|(id, _)| id.starts_with("endpoint:"))
+                && admitted_library_server_id.is_some())
+        }
+    }
+}
+
+fn stop_identity_matches(
+    identity: &crate::sync::schema::LibraryIdentity,
+    admitted_account_key: &str,
+    admitted_library_server_id: Option<&str>,
+) -> bool {
+    let (identity_part, user_part) = admitted_account_key
+        .rsplit_once('|')
+        .unwrap_or(("", ""));
+    let user_matches = crate::auth::normalize_user_id(&identity.user_id)
+        == crate::auth::normalize_user_id(user_part);
+    if identity_part.starts_with("endpoint:") {
+        user_matches && admitted_library_server_id == Some(identity.server_id.as_str())
+    } else {
+        user_matches && identity_part == identity.server_id
+    }
+}
+
+pub struct StopLocalUpdate<'a> {
+    pub kodi_db_dir: &'a Path,
+    pub map_db_path: &'a Path,
+    pub item_id: &'a str,
+    pub pos: f64,
+    pub duration: f64,
+    pub stopped_ok: bool,
+    pub fetched_item: Option<crate::jellyfin::types::JellyfinItem>,
+    pub admitted_account_key: &'a str,
+    pub admitted_library_server_id: Option<&'a str>,
+}
+
+pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
+    let StopLocalUpdate {
+        kodi_db_dir,
+        map_db_path,
+        item_id,
+        pos,
+        duration,
+        stopped_ok,
+        fetched_item,
+        admitted_account_key,
+        admitted_library_server_id,
+    } = update;
     let db_dir = kodi_db_dir.to_path_buf();
     let map_path = map_db_path.to_path_buf();
     let iid_db = item_id.to_string();
+    let admitted_account_key = admitted_account_key.to_string();
+    let admitted_library_server_id = admitted_library_server_id.map(str::to_string);
     let _ = tokio::task::spawn_blocking(move || {
+        let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
+            Ok(guard) => guard,
+            Err(e) => {
+                warn!("map read guard: {e}");
+                return;
+            }
+        };
+        let journal_path = crate::sync::publication_journal_path(&map_path);
+        match journal_path.try_exists() {
+            Ok(true) | Err(_) => {
+                warn!(
+                    item = %iid_db,
+                    "skipping local stop write while publication recovery is pending"
+                );
+                return;
+            }
+            Ok(false) => {}
+        }
+        if !admitted_account_key.is_empty() {
+            match crate::sync::schema::MapDb::library_identity(&map_path) {
+                Ok(Some(identity)) => {
+                    if !stop_identity_matches(
+                        &identity,
+                        &admitted_account_key,
+                        admitted_library_server_id.as_deref(),
+                    ) {
+                        warn!(
+                            item = %iid_db,
+                            admitted = %admitted_account_key,
+                            stored = %identity.server_id,
+                            "skipping local stop write: library identity changed"
+                        );
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    if admitted_account_key
+                        .rsplit_once('|')
+                        .is_some_and(|(id, _)| id.starts_with("endpoint:"))
+                        && admitted_library_server_id.is_some()
+                    {
+                        warn!(
+                            item = %iid_db,
+                            "skipping local stop write: library identity was removed"
+                        );
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!("map identity check failed; skipping local stop write: {e}");
+                    return;
+                }
+            }
+        }
         let videos = match crate::sync::find_or_create_myvideos_path(&db_dir) {
             Ok(p) => p,
             Err(e) => {
@@ -484,6 +1139,400 @@ pub async fn apply_stop_local_update(
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    type GatedPlaybackServer = (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    );
+
+    async fn spawn_gated_playback_server(include_session: bool) -> GatedPlaybackServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let seen = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+        let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_paths = Arc::clone(&paths);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen);
+                let release = Arc::clone(&release);
+                let server_paths = Arc::clone(&server_paths);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let header_end = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .unwrap_or(buf.len())
+                        + 4;
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let line = req.lines().next().unwrap_or("");
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    server_paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(path.to_string());
+                    let body = if path.contains("/PlaybackInfo") {
+                        if let Some(tx) = seen.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                        if include_session {
+                            r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}],"PlaySessionId":"ps-1"}"#.to_string()
+                        } else {
+                            r#"{"MediaSources":[{"Id":"ms-1","Name":"1080p","SupportsDirectPlay":true,"MediaStreams":[{"Type":"Video","Width":1920,"Height":1080}]}]}"#.to_string()
+                        }
+                    } else if path.contains("/Users/u1/Items/play-item") {
+                        r#"{"Id":"play-item","Name":"Movie","Type":"Movie","RunTimeTicks":100000000}"#.to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen_rx, release_tx, server, paths)
+    }
+
+    fn playback_client(base: &str) -> JellyfinClient {
+        JellyfinClient::new(&Config {
+            server_url: base.to_string(),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn play_rejects_identity_change_during_resolution() {
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
+        let client = playback_client(&base);
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        client.adopt_server_identity("srv-a");
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            let line = format!("PLAY play-item - {old_key}");
+            async move { dispatch(&line, &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        client.adopt_server_identity("srv-b");
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("stale playback must be rejected after resolution");
+        assert!(err.to_string().contains("account changed"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_rejects_untagged_identity_change_during_resolution() {
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
+        let client = playback_client(&base);
+        client.adopt_server_identity("srv-a");
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        client.adopt_server_identity("srv-b");
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("untagged playback must be rejected after identity change");
+        assert!(err.to_string().contains("account changed"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_rejects_when_transition_fence_set_during_resolution() {
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(true).await;
+        let client = playback_client(&base);
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        state.set_library_transition_pending(true);
+        let _ = release_tx.send(());
+        let err = dispatch_task
+            .await
+            .unwrap()
+            .expect_err("playback must fail when the fence is set during resolution");
+        assert!(err.to_string().contains("library transition"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn play_records_admission_without_play_session_id() {
+        let (base, seen_rx, release_tx, server, _paths) = spawn_gated_playback_server(false).await;
+        let client = playback_client(&base);
+        let state = AppState::new();
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            async move { dispatch("PLAY play-item", &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        let _ = release_tx.send(());
+        let play = dispatch_task.await.unwrap().unwrap();
+        let session_id = play["play_session_id"].as_str().unwrap();
+        assert!(
+            session_id.starts_with("local-"),
+            "missing PlaySessionId must get a local session id: {play}"
+        );
+        let (key, server_id) = state
+            .admitted_session_provenance(session_id)
+            .expect("admission recorded under generated session id");
+        assert_eq!(key, client.account_key());
+        assert_eq!(server_id, None);
+        server.abort();
+    }
+
+    #[test]
+    fn stop_identity_matches_requires_same_library_identity() {
+        let identity = crate::sync::schema::LibraryIdentity {
+            server_id: "new-srv".into(),
+            user_id: "u1".into(),
+            server_url: "https://jf.test".into(),
+        };
+        assert!(stop_identity_matches(&identity, "new-srv|u1", None));
+        assert!(!stop_identity_matches(&identity, "old-srv|u1", None));
+        assert!(!stop_identity_matches(&identity, "new-srv|u2", None));
+        assert!(!stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1",
+            None
+        ));
+        assert!(!stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1",
+            Some("old-srv")
+        ));
+        assert!(stop_identity_matches(
+            &identity,
+            "endpoint:http://jf.test|u1",
+            Some("new-srv")
+        ));
+    }
+
+    #[test]
+    fn playback_account_recheck_rejects_identity_change_during_request() {
+        let base = Config {
+            access_token: "tok".into(),
+            user_id: "u1".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&base).unwrap();
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        client.adopt_server_identity("srv-a");
+        assert!(
+            playback_account_allowed(&client, &old_key),
+            "endpoint alias is allowed before the identity change"
+        );
+        client.adopt_server_identity("srv-b");
+        assert!(
+            !playback_account_allowed(&client, &old_key),
+            "alias cleared during the request must be rejected after resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn play_records_identity_resolved_during_session_binding() {
+        let (base, seen_rx, release_tx, server, paths) = spawn_gated_playback_server(true).await;
+        let client = playback_client(&base);
+        let old_key = client.account_key();
+        assert!(old_key.starts_with("endpoint:"));
+        let state = Arc::new(AppState::new());
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        crate::sync::schema::MapDb::set_meta(&map_path, "server_url", "http://jf.test").unwrap();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: temp.path().to_path_buf(),
+            map_db_path: map_path.clone(),
+        });
+        let dispatch_task = tokio::spawn({
+            let client = client.clone();
+            let state = Arc::clone(&state);
+            let line = format!("PLAY play-item - {old_key}");
+            async move { dispatch(&line, &client, &state).await }
+        });
+        seen_rx.await.unwrap();
+        crate::sync::schema::MapDb::set_library_identity(
+            &map_path,
+            &crate::sync::schema::LibraryIdentity {
+                server_id: "srv-map".into(),
+                user_id: "u1".into(),
+                server_url: "http://jf.test".into(),
+            },
+        )
+        .unwrap();
+        client.adopt_server_identity("srv-map");
+        state.bind_unbound_playback_provenance("srv-map");
+        let _ = release_tx.send(());
+        dispatch_task.await.unwrap().unwrap();
+        assert_eq!(
+            state.admitted_session_provenance("ps-1"),
+            Some((old_key.clone(), Some("srv-map".into())))
+        );
+        let stop = format!(
+            "EVENT {{\"event\":\"stopped\",\"item_id\":\"play-item\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+        );
+        dispatch(&stop, &client, &state).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            && !paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/Sessions/Playing/Stopped"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("/Sessions/Playing/Stopped")),
+            "bound stop must report: {:?}",
+            paths.lock().unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn binding_between_identity_read_and_session_record_is_serialized() {
+        let state = Arc::new(AppState::new());
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let recorder = {
+            let state = Arc::clone(&state);
+            tokio::task::spawn_blocking(move || {
+                state.record_admitted_play_session_with_library(
+                    "ps-race",
+                    "endpoint:http://jf.test|u1",
+                    || {
+                        let _ = read_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                        None
+                    },
+                    Some("srv-map"),
+                );
+            })
+        };
+        read_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let binder = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || state.bind_unbound_playback_provenance("srv-map"))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        recorder.await.unwrap();
+        binder.join().unwrap();
+        assert_eq!(
+            state.admitted_session_provenance("ps-race"),
+            Some((
+                "endpoint:http://jf.test|u1".into(),
+                Some("srv-map".into())
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn fence_clear_race_rechecks_account_before_accepting_event() {
+        let mock = crate::testutil::spawn_mock();
+        let cfg = Config {
+            server_url: mock.base.clone(),
+            server_id: Some("old-srv".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        let old_key = client.account_key();
+        state.begin_playback("list-movie", "ps-1");
+        state.set_playing(true);
+        state.set_library_transition_pending(true);
+        let hook_client = client.clone();
+        let hook_state = std::sync::Arc::clone(&state);
+        FENCE_RACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                hook_client.adopt_server_identity("new-srv");
+                hook_state.set_library_transition_pending(false);
+            }));
+        });
+        let line = format!(
+            "{{\"event\":\"stopped\",\"item_id\":\"list-movie\",\"play_session_id\":\"ps-1\",\"pos\":5.0,\"duration\":10.0,\"account_key\":\"{old_key}\"}}"
+        );
+        let reply = handle_event(&line, &client, &state).await.unwrap();
+        assert_eq!(reply["ignored"], "stale_account");
+        assert!(state.take_deferred_terminals().is_empty());
+        assert!(mock.paths().is_empty());
+    }
 
     #[tokio::test]
     async fn status_reports_pid_and_monotonic_uptime() {

@@ -50,16 +50,39 @@ class Keyboard:
     def __init__(self, default="", heading=""):
         self.default = default
         self.heading = heading
+        self.hidden = False
+        self._resolved = False
+        self._value = None
+
+    def setHeading(self, heading):
+        self.heading = heading
+
+    def setDefault(self, default):
+        self.default = default
+
+    def setHiddenInput(self, hidden):
+        self.hidden = bool(hidden)
 
     def doModal(self):
-        pass
+        rec = get_recorder()
+        rec.keyboard_inputs.append(
+            {"heading": self.heading, "default": self.default, "hidden": self.hidden}
+        )
+        if rec.keyboard_answers:
+            self._value = rec.keyboard_answers.popleft()
+        else:
+            self._value = rec.keyboard_text
+        self._resolved = True
 
     def isConfirmed(self):
-        return get_recorder().keyboard_text is not None
+        if not self._resolved:
+            self.doModal()
+        return self._value is not None
 
     def getText(self):
-        text = get_recorder().keyboard_text
-        return self.default if text is None else text
+        if not self._resolved:
+            self.doModal()
+        return self.default if self._value is None else self._value
 
 
 class Player:

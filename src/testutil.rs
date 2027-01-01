@@ -11,11 +11,13 @@ use crate::jellyfin::JellyfinClient;
 use crate::state::{AppState, Tuning};
 use serde_json::json;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct MockJellyfin {
     pub base: String,
     paths: Arc<Mutex<Vec<String>>>,
+    fail_flag: Option<Arc<AtomicBool>>,
 }
 
 impl MockJellyfin {
@@ -27,6 +29,12 @@ impl MockJellyfin {
         self.paths().iter().any(|p| p.contains(needle))
     }
 
+    pub fn set_failing(&self, failing: bool) {
+        if let Some(flag) = &self.fail_flag {
+            flag.store(failing, Ordering::SeqCst);
+        }
+    }
+
     pub fn boxset_crawl_seen(&self) -> bool {
         self.paths()
             .iter()
@@ -35,27 +43,33 @@ impl MockJellyfin {
 }
 
 pub fn spawn_mock() -> MockJellyfin {
-    spawn_mock_with(None, None)
+    spawn_mock_internal(None, None, None, false)
 }
 
 /// `fail` makes matching requests return 503.
 pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
-    spawn_mock_with(fail, None)
+    spawn_mock_internal(fail, None, None, false)
+}
+
+/// A mock where matching requests fail with 401 while `set_failing(true)` is set.
+pub fn spawn_mock_toggle(fail: &str) -> MockJellyfin {
+    spawn_mock_internal(None, None, Some(fail), false)
 }
 
 /// `delay` sleeps before responding to matching requests.
 pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
-    spawn_mock_internal(fail, delay, false)
+    spawn_mock_internal(fail, delay, None, false)
 }
 
 /// `/Movies/Recommendations` returns an empty category list.
 pub fn spawn_mock_empty_recommendations() -> MockJellyfin {
-    spawn_mock_internal(None, None, true)
+    spawn_mock_internal(None, None, None, true)
 }
 
 fn spawn_mock_internal(
     fail: Option<&str>,
     delay: Option<(&str, u64)>,
+    toggle_needle: Option<&str>,
     empty_recommendations: bool,
 ) -> MockJellyfin {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -64,12 +78,17 @@ fn spawn_mock_internal(
     let server_paths = Arc::clone(&paths);
     let fail = fail.map(str::to_string);
     let delay = delay.map(|(needle, ms)| (needle.to_string(), ms));
+    let toggle_needle = toggle_needle.map(str::to_string);
+    let fail_flag = toggle_needle.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+    let server_flag = fail_flag.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut socket) = stream else { break };
             let paths = Arc::clone(&server_paths);
             let fail = fail.clone();
             let delay = delay.clone();
+            let toggle_needle = toggle_needle.clone();
+            let flag = server_flag.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 2048];
@@ -94,8 +113,19 @@ fn spawn_mock_internal(
                 {
                     std::thread::sleep(std::time::Duration::from_millis(*ms));
                 }
+                let toggle_failed = toggle_needle
+                    .as_deref()
+                    .is_some_and(|needle| line.contains(needle))
+                    && flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst));
                 let failed = fail.as_deref().is_some_and(|needle| line.contains(needle));
-                let (status, body) = if failed {
+                let (status, body) = if toggle_failed {
+                    (
+                        "401 Unauthorized",
+                        "{\"error\":\"mock toggle failure\"}".to_string(),
+                    )
+                } else if failed {
                     (
                         "503 Service Unavailable",
                         "{\"error\":\"mock failure\"}".to_string(),
@@ -117,10 +147,14 @@ fn spawn_mock_internal(
     MockJellyfin {
         base: format!("http://{addr}"),
         paths,
+        fail_flag,
     }
 }
 
 pub fn mock_response(line: &str) -> String {
+    if line.contains("/System/Info/Public") {
+        return json!({"Id": "mock-server", "ServerName": "Mock Server"}).to_string();
+    }
     if line.contains("/Movies/Recommendations") {
         return json!([
             {"BaselineItemName": "baseline-a", "Items": [

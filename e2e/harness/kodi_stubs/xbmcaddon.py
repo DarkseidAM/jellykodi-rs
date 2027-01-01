@@ -22,3 +22,6 @@ class Addon:
     def getSetting(self, setting_id):
         """Kodi settings are STRINGS (defaults from resources/settings.xml)."""
         return str(get_recorder().settings.get(setting_id, ""))
+
+    def setSetting(self, setting_id, value):
+        get_recorder().settings[setting_id] = str(value)

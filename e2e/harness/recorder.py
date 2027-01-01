@@ -63,7 +63,12 @@ class KodiRecorder:
         self.player_calls = []       # {"method", "args", "result"} from xbmc.Player
         self.cond_visibility = []    # {"cond", "value"} from getCondVisibility
         self.select_answers = collections.deque()  # Dialog.select answers (default -1)
+        self.yesno_answers = collections.deque()   # Dialog.yesno answers (default False)
         self.keyboard_text = None    # Keyboard answer; None means cancelled
+        self.keyboard_answers = collections.deque()  # queued sequential Keyboard answers
+        self.keyboard_inputs = []    # {"heading", "default", "hidden"} records
+        self.progress_events = []    # DialogProgress create/update/close records
+        self.progress_cancel = False
         # Scripted xbmc.Player return values (method name -> value). Empty means
         # the stub defaults (Task 10 drives getTime/getTotalTime/isPlayingVideo
         # per test, so service callbacks see scripted positions).

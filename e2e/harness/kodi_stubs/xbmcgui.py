@@ -3,6 +3,7 @@
 from . import get_recorder
 
 NOTIFICATION_INFO = "info"
+NOTIFICATION_WARNING = "warning"
 NOTIFICATION_ERROR = "error"
 
 
@@ -156,6 +157,42 @@ class Dialog:
 
     def ok(self, heading, message):
         get_recorder().dialogs.append({"type": "ok", "heading": heading, "message": message})
+
+    def yesno(self, heading, message):
+        rec = get_recorder()
+        rec.dialogs.append(
+            {"type": "yesno", "heading": heading, "message": message}
+        )
+        if rec.yesno_answers:
+            return bool(rec.yesno_answers.popleft())
+        return False
+
+
+class DialogProgress:
+    def __init__(self):
+        self._rec = get_recorder()
+        self._closed = False
+
+    def create(self, heading, message=""):
+        self._heading = heading
+        self._message = message
+        self._rec.progress_events.append(
+            {"type": "create", "heading": heading, "message": message}
+        )
+
+    def update(self, percent, message=""):
+        self._message = message
+        self._rec.progress_events.append(
+            {"type": "update", "percent": percent, "message": message}
+        )
+
+    def iscanceled(self):
+        return bool(self._rec.progress_cancel)
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._rec.progress_events.append({"type": "close"})
 
 
 class Window:

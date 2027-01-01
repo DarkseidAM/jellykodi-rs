@@ -389,6 +389,7 @@ def test_next_episode_context_emits_upnext_hex_payload(
         # jf-ep-b's synthetic video stream models Dolby Vision metadata (task
         # 16 parity surface), so the label is "dolbyvision".
         "prefer_hdr": "dolbyvision",
+        "account_key": "jf-server|u1",
     }
     # play_info.item_id is the item the payload's play_url resolves: the next
     # episode (default.py _upnext_payload_blob).
@@ -403,6 +404,7 @@ def test_next_episode_context_emits_upnext_hex_payload(
         "prefer_name": ["1080p AVC AAC"],
         "prefer_tier": ["1080"],
         "prefer_hdr": ["dolbyvision"],
+        "account_key": ["jf-server|u1"],
     }
     assert play_info["item_id"] == query["id"][0] == nxt["episodeid"]
     # The currently resolved item is carried as current_episode/window props.

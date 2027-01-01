@@ -18,6 +18,7 @@ import xbmcvfs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from version_match import match_sticky as _match_sticky
+import addon_config
 
 ADDON = xbmcaddon.Addon()
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 else -1
@@ -35,11 +36,11 @@ _SAFE_MEDIA = {
 
 
 def addon_data_path() -> str:
-    return xbmcvfs.translatePath(ADDON.getAddonInfo("profile"))
+    return addon_config.profile_dir(ADDON)
 
 
 def sock_path() -> str:
-    return os.path.join(addon_data_path(), "jellykodi.sock")
+    return addon_config.sock_path(ADDON)
 
 
 def ipc_call(command: str, timeout: float = 25.0, wait_daemon: float = 45.0):
@@ -381,7 +382,9 @@ def _upnext_episode(obj: dict, episode_id: str = "") -> dict:
     }
 
 
-def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
+def _sticky_play_url(
+    item_id: str, name: str, tier, hdr: str, account_key: str = ""
+) -> str:
     return (
         "plugin://plugin.video.jellykodi/?mode=play"
         f"&id={quote(item_id, safe='')}"
@@ -389,6 +392,23 @@ def _sticky_play_url(item_id: str, name: str, tier, hdr: str) -> str:
         f"&prefer_name={quote(str(name or ''), safe='')}"
         f"&prefer_tier={quote(str(tier or ''), safe='')}"
         f"&prefer_hdr={quote(str(hdr or ''), safe='')}"
+        f"&account_key={quote(str(account_key or ''), safe='')}"
+    )
+
+
+def _account_keys_match(source: str, current: str) -> bool:
+    if source == current:
+        return True
+    if not source or not current:
+        return False
+    source_identity, _, source_user = source.rpartition("|")
+    current_identity, _, current_user = current.rpartition("|")
+    if not source_identity or not current_identity:
+        return False
+    if not source_user or source_user != current_user:
+        return False
+    return source_identity.startswith("endpoint:") or current_identity.startswith(
+        "endpoint:"
     )
 
 
@@ -398,6 +418,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
         return ""
     next_id = nxt.get("id")
     tier_int = int(prefer_tier or 0)
+    account_key = str(play.get("account_key") or "")
     current = _upnext_episode(play, play.get("item_id") or "")
     current["runtime"] = int(play.get("duration_secs") or 0)
     payload = {
@@ -408,6 +429,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
             prefer_name or "",
             tier_int if tier_int else "",
             prefer_hdr or "",
+            account_key,
         ),
         "play_info": {
             "item_id": next_id,
@@ -416,6 +438,7 @@ def _upnext_payload_blob(play: dict, prefer_name: str, prefer_tier, prefer_hdr: 
             "prefer_name": prefer_name or "",
             "prefer_tier": tier_int,
             "prefer_hdr": prefer_hdr or "",
+            "account_key": account_key,
         },
     }
     try:
@@ -435,11 +458,17 @@ def resolve_play(item_id: str) -> None:
         if len(sys.argv) > 2:
             params = dict(parse_qsl(sys.argv[2].lstrip("?")))
         source = params.get("source", "")
+        account_key = params.get("account_key") or ""
         auto_version = params.get("auto_version") == "true"
         prefer_name = params.get("prefer_name") or ""
         prefer_tier = params.get("prefer_tier") or ""
         prefer_hdr = params.get("prefer_hdr") or ""
-        play_cmd = f"PLAY {item_id} {source}".strip()
+        parts = ["PLAY", item_id]
+        if source or account_key:
+            parts.append(source or "-")
+        if account_key:
+            parts.append(account_key)
+        play_cmd = " ".join(parts)
         play = ipc_call(play_cmd, timeout=30.0, wait_daemon=10.0)
     except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
         try:
@@ -456,6 +485,29 @@ def resolve_play(item_id: str) -> None:
         try:
             xbmcgui.Dialog().notification(
                 "JellyKodi", str(err), xbmcgui.NOTIFICATION_ERROR, 4000
+            )
+        except Exception:
+            pass
+        xbmcplugin.setResolvedUrl(HANDLE, False, xbmcgui.ListItem())
+        return
+
+    source_account_key = params.get("account_key") or ""
+    current_account_key = str(play.get("account_key") or "")
+    if (
+        source_account_key
+        and current_account_key
+        and not _account_keys_match(source_account_key, current_account_key)
+    ):
+        xbmc.log(
+            f"[jellykodi] resolve_play rejected stale account source={source_account_key} current={current_account_key}",
+            xbmc.LOGWARNING,
+        )
+        try:
+            xbmcgui.Dialog().notification(
+                "JellyKodi",
+                "Playback cancelled: account changed",
+                xbmcgui.NOTIFICATION_INFO,
+                4000,
             )
         except Exception:
             pass
@@ -633,8 +685,13 @@ def resolve_play(item_id: str) -> None:
     version_tier = (chosen or {}).get("tier")
     version_hdr = (chosen or {}).get("hdr") or ""
     upnext_blob = _upnext_payload_blob(play, version_name, version_tier, version_hdr)
+    # Carry the account identity returned with the PLAY response unchanged; the
+    # config on disk may already belong to a newly saved setup while a version or
+    # resume picker is open.
+    account_key = str(play.get("account_key") or "")
     try:
         win = xbmcgui.Window(10000)
+        win.setProperty("jellykodi.account_key", account_key)
         win.setProperty("jellykodi.item_id", play.get("item_id") or item_id)
         win.setProperty("jellykodi.media_source_id", play.get("media_source_id") or "")
         win.setProperty("jellykodi.play_session_id", play.get("play_session_id") or "")
@@ -703,61 +760,40 @@ def _notify_action(command: str, ok_text: str) -> None:
 
 
 def _apply_server_settings() -> None:
-    path = os.path.join(addon_data_path(), "config.json")
-    os.makedirs(addon_data_path(), exist_ok=True)
-    cfg = {}
-    if os.path.exists(path):
+    try:
+        def _confirm_rebuild() -> bool:
+            return bool(
+                xbmcgui.Dialog().yesno(
+                    "JellyKodi",
+                    "Existing library belongs to another server or user. "
+                    "The current Kodi library and map are left in place until a "
+                    "full resync from the new server succeeds.\n\nContinue?",
+                )
+            )
+
+        addon_config.apply_addon_settings(
+            addon=ADDON,
+            invalidate_token_cache=True,
+            confirm_rebuild=_confirm_rebuild,
+        )
+        addon_config.request_restart(ADDON)
+        xbmcgui.Dialog().notification(
+            "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
+        )
+    except addon_config.RebuildConfirmationCancelled:
         try:
-            with open(path, encoding="utf-8") as fh:
-                cfg = json.load(fh)
+            xbmcgui.Dialog().notification(
+                "JellyKodi", "Server settings not changed", xbmcgui.NOTIFICATION_INFO, 3000
+            )
         except Exception:
-            cfg = {}
-    addon = xbmcaddon.Addon()
-    server = addon.getSetting("server_url") or "https://jellyfin.example.com"
-    cfg["server_url"] = server.rstrip("/")
-    cfg["user_id"] = addon.getSetting("user_id") or ""
-    cfg["username"] = addon.getSetting("username") or ""
-    cfg["app_password"] = addon.getSetting("app_password") or ""
-    cfg["access_token"] = addon.getSetting("access_token") or ""
-    cfg["device_id"] = addon.getSetting("device_id") or "jellykodi-coreelec"
-    cfg.setdefault("device_name", "CoreELEC")
-    cfg.setdefault("socket_path", sock_path())
-    cfg.setdefault("kodi_db_dir", xbmcvfs.translatePath("special://database"))
-    cfg.setdefault("staging_dir", xbmcvfs.translatePath("special://temp"))
-    cfg.setdefault("map_db_path", os.path.join(addon_data_path(), "jellykodi_map.db"))
-    cfg.setdefault("playback_timeout_secs", 20)
-    cfg.setdefault("http_timeout_secs", 60)
-    cfg.setdefault("sync_page_size", 300)
-    cfg.setdefault("sync_concurrency", 4)
-    cfg.setdefault("sync_concurrency_playing", 1)
-    cfg.setdefault("cast_limit", 15)
-    cfg.setdefault("kodisync_poll_secs", 300)
-    tmp = os.path.join(addon_data_path(), f".config.json.tmp.{os.getpid()}")
-    try:
-        os.unlink(tmp)
-    except FileNotFoundError:
-        pass
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
             pass
-        raise
-    cache_path = os.path.join(addon_data_path(), "token_cache.json")
-    try:
-        os.remove(cache_path)
-    except OSError:
-        pass
-    open(os.path.join(addon_data_path(), ".restart_daemon"), "w").close()
-    xbmcgui.Dialog().notification(
-        "JellyKodi", "Server settings saved", xbmcgui.NOTIFICATION_INFO, 3000
-    )
+    except Exception as exc:
+        try:
+            xbmcgui.Dialog().notification(
+                "JellyKodi", str(exc), xbmcgui.NOTIFICATION_ERROR, 4000
+            )
+        except Exception:
+            pass
     try:
         xbmcplugin.endOfDirectory(HANDLE)
     except Exception:
@@ -796,6 +832,14 @@ def main() -> None:
             pass
     elif mode == "apply_settings":
         _apply_server_settings()
+    elif mode == "setup_wizard":
+        import setup_wizard
+
+        setup_wizard.run_wizard()
+        try:
+            xbmcplugin.endOfDirectory(HANDLE)
+        except Exception:
+            pass
     elif mode == "played":
         _notify_action(f"PLAYED {params.get('id', '')}", "Marked watched")
     elif mode == "favorite":
@@ -826,6 +870,33 @@ def main() -> None:
         except Exception:
             pass
     else:
+        try:
+            cfg = addon_config.load_config(addon=ADDON)
+        except addon_config.ConfigError as exc:
+            xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
+            cfg = {}
+        if not addon_config.config_complete(cfg):
+            show_notice = True
+            try:
+                win = xbmcgui.Window(10000)
+                if win.getProperty("jellykodi.setup_notified"):
+                    show_notice = False
+                else:
+                    win.setProperty("jellykodi.setup_notified", "1")
+            except Exception:
+                pass
+            if show_notice:
+                try:
+                    xbmcgui.Dialog().notification(
+                        "JellyKodi",
+                        "Finish setup in Settings -> Jellyfin -> Setup wizard",
+                        xbmcgui.NOTIFICATION_INFO,
+                        5000,
+                    )
+                except Exception:
+                    pass
+            _fail_dir()
+            return
         render_widget(params.get("type", "continue_watching"))
 
 

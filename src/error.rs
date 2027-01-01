@@ -20,6 +20,10 @@ pub enum JellyError {
     Offline,
     #[error("sync cancelled")]
     Cancelled,
+    #[error("library recovery pending: {0}")]
+    RecoveryPending(String),
+    #[error("database busy: {0}")]
+    Deferred(String),
     #[error("{0}")]
     Other(String),
 }
