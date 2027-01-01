@@ -289,29 +289,29 @@ def test_offline_upgrade_defers_without_burning_cap_then_succeeds(
 
     # Fault only item fetches so /System/Info/Public stays reachable, identity
     # resolves, and the format upgrade actually runs and hits transient 503s.
-    import json
-    import urllib.request
-
-    def _upgrade_item_attempts() -> int:
-        with urllib.request.urlopen(f"{base}/__admin/requests", timeout=5) as resp:
-            reqs = json.loads(resp.read().decode("utf-8"))["requests"]
-        return sum(
-            1
-            for r in reqs
-            if r.get("path", "").endswith("/Items")
-            and "Movie" in r.get("query", {}).get("IncludeItemTypes", "")
-        )
-
+    # Count completed worker attempts in daemon.log (not raw HTTP retries,
+    # because `items_page` retries up to 4 times within a single worker attempt).
+    log_marker = "library format upgrade refresh deferred; will retry:"
     admin_post(base, "/__admin/fault", {"path_needle": "/Items", "status": 503})
-    baseline_attempts = _upgrade_item_attempts()
     sc = build_sidecar(
         repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base
     )
+    baseline_deferred = (
+        sc.log_path.read_text(errors="replace").count(log_marker)
+        if sc.log_path.exists()
+        else 0
+    )
+
+    def _deferred_upgrade_attempts() -> int:
+        if not sc.log_path.exists():
+            return 0
+        return sc.log_path.read_text(errors="replace").count(log_marker)
+
     try:
-        # Wait past the 3s retry backoff until at least 4 upgrade item-fetch
-        # attempts occur (> the 3-hard-failure cap), proving transient 503s
-        # retry without burning the cap.
-        deadline = time.monotonic() + 60.0
+        # Wait until at least 4 completed worker attempts defer on transient
+        # 503s (> the 3-hard-failure cap), proving transient errors retry
+        # without burning the cap.
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             assert sc.is_running(), "sidecar exited while /Items returned 503"
             try:
@@ -323,13 +323,14 @@ def test_offline_upgrade_defers_without_burning_cap_then_succeeds(
             assert notice is None or notice.get("kind") != "failed", (
                 f"transient 503 prematurely tripped failure cap: {notice}"
             )
-            if _upgrade_item_attempts() - baseline_attempts >= 4:
+            if _deferred_upgrade_attempts() - baseline_deferred >= 4:
                 break
-            time.sleep(0.2)
+            time.sleep(0.25)
         else:
-            seen = _upgrade_item_attempts() - baseline_attempts
+            seen = _deferred_upgrade_attempts() - baseline_deferred
             raise AssertionError(
-                f"expected >= 4 transient upgrade /Items attempts, saw {seen}"
+                f"expected >= 4 completed deferred upgrade attempts, saw {seen}\n"
+                f"{sc.log_tail()}"
             )
 
         admin_post(base, "/__admin/faults/clear")
