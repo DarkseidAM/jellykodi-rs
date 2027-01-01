@@ -2674,17 +2674,22 @@ mod tests {
         assert!(after_clear.needs_restart);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn status_snapshot_never_exposes_restart_without_pending_during_upgrade_start() {
-        for _ in 0..200 {
+        for _ in 0..2000 {
             let state = AppState::new();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
             let writer_state = Arc::clone(&state);
             let reader_state = Arc::clone(&state);
+            let writer_barrier = Arc::clone(&barrier);
+            let reader_barrier = Arc::clone(&barrier);
             let writer = tokio::spawn(async move {
+                writer_barrier.wait().await;
                 writer_state.set_library_upgrade_pending(true);
                 writer_state.needs_restart.store(true, Ordering::SeqCst);
             });
             let reader = tokio::spawn(async move {
+                reader_barrier.wait().await;
                 let snap = reader_state.status_snapshot().await;
                 assert!(
                     !(snap.needs_restart

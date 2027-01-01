@@ -9054,4 +9054,95 @@ mod tests {
         assert!(!format_upgrade.pending);
         assert!(!state.status_snapshot().await.library_upgrade_pending);
     }
+
+    #[tokio::test]
+    async fn manual_resync_clears_library_upgrade_pending_on_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/System/Info/Public") {
+                    r#"{"Id":"srv-1","ServerName":"Test"}"#
+                } else if first_line.contains("/Items") {
+                    r#"{"Items":[],"TotalRecordCount":0}"#
+                } else {
+                    r#"[]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let identity = LibraryIdentity {
+            server_id: "srv-1".into(),
+            user_id: "u1".into(),
+            server_url: cfg.server_url.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "m1".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        // Force a manual resync via pending flag while simulating a previously
+        // deferred upgrade leaving `library_upgrade_pending = true`.
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        state.set_library_upgrade_pending(true);
+        state.request_resync();
+        // Make shrink protection allow the empty manual resync via force_rebuild.
+        MapDb::set_meta(&map_path, "force_rebuild", "1").unwrap();
+        MapDb::set_meta(&map_path, schema::LIBRARY_FORMAT_VERSION_META_KEY, "0").unwrap();
+
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while Instant::now() < deadline && state.status_snapshot().await.library_upgrade_pending {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let snap = state.status_snapshot().await;
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+        server.abort();
+
+        assert!(
+            !snap.library_upgrade_pending,
+            "successful manual resync must clear library_upgrade_pending"
+        );
+        assert_eq!(snap.library_upgrade_gen, 0);
+    }
 }
