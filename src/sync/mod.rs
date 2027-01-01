@@ -3993,12 +3993,12 @@ fn related_userdata_ids(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UserDataGuardOutcome {
+pub(crate) enum UserDataGuardOutcome {
     Applied,
     ProtectedUnsent,
 }
 
-async fn apply_userdata_guarded(
+pub(crate) async fn apply_userdata_guarded(
     state: &Arc<AppState>,
     videos: &std::path::Path,
     map_path: &std::path::Path,

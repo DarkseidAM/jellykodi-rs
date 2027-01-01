@@ -1787,6 +1787,41 @@ mod tests {
         let client = JellyfinClient::new(&cfg).unwrap();
         let state = AppState::new();
 
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let live_map = dir.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'm1.mkv', 0, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (1, 120.0, 600.0, 'VideoPlayer', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('m1', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
         // Simulate a failed partial stop leaving an unsent marker.
         state.record_local_userdata_write("m1", false);
         assert!(state.has_unsent_local_userdata("m1"));
@@ -1798,11 +1833,36 @@ mod tests {
         server.abort();
 
         // Marker is cleared and epoch advanced so the stale in-flight delta
-        // snapshot fetched before PLAYED cannot be applied.
+        // snapshot fetched before PLAYED is rejected by apply_userdata_guarded.
         assert!(!state.has_unsent_local_userdata("m1"));
+        assert!(state.userdata_epoch() > delta_epoch_before_played);
+
+        let stale_item = crate::jellyfin::types::JellyfinItem {
+            id: "m1".into(),
+            item_type: "Movie".into(),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(1_200_000_000),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        let delta_err = crate::sync::apply_userdata_guarded(
+            &state,
+            &live_video,
+            &live_map,
+            "m1",
+            &stale_item,
+            delta_epoch_before_played,
+        )
+        .await
+        .expect_err("stale pre-PLAYED delta must be rejected by epoch guard");
         assert!(
-            state.userdata_epoch() > delta_epoch_before_played,
-            "PLAYED must advance userdata_epoch to invalidate pre-PLAYED delta snapshots"
+            delta_err
+                .to_string()
+                .contains("superseded by local playback"),
+            "unexpected error: {delta_err}"
         );
     }
 }
