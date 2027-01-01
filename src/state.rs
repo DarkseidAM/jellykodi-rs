@@ -308,6 +308,11 @@ pub struct AppState {
     stop_gates: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Epoch at which a local userdata update began, keyed by item id.
     userdata_begun: std::sync::Mutex<HashMap<String, u64>>,
+    /// Item IDs whose local playback write completed at a given `userdata_epoch`.
+    recent_local_userdata: StdMutex<HashMap<String, u64>>,
+    /// Item IDs with a local playback write whose stop report failed (`stopped_ok == false`)
+    /// and has not yet been superseded by a confirmed stop report or identity switch.
+    unsent_local_userdata: StdMutex<std::collections::HashSet<String>>,
     /// Single-flight bookkeeping for widget refreshes.
     widget_refresh: StdMutex<WidgetRefresh>,
     /// Wakes callers waiting for the current widget refresh leader to go idle.
@@ -402,6 +407,8 @@ impl AppState {
             userdata_lock: tokio::sync::Mutex::new(()),
             stop_gates: tokio::sync::Mutex::new(HashMap::new()),
             userdata_begun: std::sync::Mutex::new(HashMap::new()),
+            recent_local_userdata: StdMutex::new(HashMap::new()),
+            unsent_local_userdata: StdMutex::new(std::collections::HashSet::new()),
             widget_refresh: StdMutex::new(WidgetRefresh::default()),
             widget_refresh_done: Notify::new(),
             library_changed_gen: AtomicU64::new(0),
@@ -530,6 +537,64 @@ impl AppState {
 
     pub fn userdata_epoch(&self) -> u64 {
         self.userdata_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn record_local_userdata_write(&self, item_id: &str, stopped_ok: bool) {
+        if item_id.is_empty() {
+            return;
+        }
+        let epoch = self.userdata_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(item_id.to_string(), epoch);
+        let mut unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if stopped_ok {
+            unsent.remove(item_id);
+        } else {
+            unsent.insert(item_id.to_string());
+        }
+    }
+
+    pub fn local_userdata_ids_to_rebase(&self, since_epoch: u64) -> Vec<String> {
+        let mut ids = std::collections::HashSet::new();
+        {
+            let recent = self
+                .recent_local_userdata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (id, epoch) in recent.iter() {
+                if *epoch > since_epoch {
+                    ids.insert(id.clone());
+                }
+            }
+        }
+        {
+            let unsent = self
+                .unsent_local_userdata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in unsent.iter() {
+                ids.insert(id.clone());
+            }
+        }
+        let mut out: Vec<String> = ids.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    pub fn clear_local_userdata_tracking(&self) {
+        self.recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub async fn begin_local_userdata(&self, item_id: &str) {

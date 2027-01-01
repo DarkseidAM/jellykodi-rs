@@ -3767,6 +3767,82 @@ fn apply_playback_inner(
     Ok(())
 }
 
+/// Copy exact local playback state (`files.playCount`, `files.lastPlayed`, and
+/// resume `bookmark` where `type = 1`) from the live DB pair into the staged
+/// DB pair for each specified Jellyfin item ID.
+///
+/// Must be called while holding the exclusive map swap lock so no stop write
+/// can land between reading live state and swapping the staged DBs into place.
+/// Idempotent across retries because it copies the exact persisted values.
+pub fn rebase_local_playback_state(
+    live_videos: &Path,
+    live_map: &Path,
+    staging_videos: &Path,
+    staging_map: &Path,
+    item_ids: &[String],
+) -> Result<usize> {
+    if item_ids.is_empty()
+        || !live_videos.exists()
+        || !staging_videos.exists()
+        || !live_map.exists()
+        || !staging_map.exists()
+    {
+        return Ok(0);
+    }
+    let live_conn =
+        Connection::open_with_flags(live_videos, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    use rusqlite::OptionalExtension;
+    live_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut staging_conn = Connection::open(staging_videos)?;
+    staging_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = staging_conn.transaction()?;
+    let mut rebased = 0usize;
+    for item_id in item_ids {
+        let Some(live_file_id) = resolve_file_id(&live_conn, live_map, item_id)? else {
+            continue;
+        };
+        let Some(staging_file_id) = resolve_file_id(&tx, staging_map, item_id)? else {
+            continue;
+        };
+        let row: Option<(Option<i64>, Option<String>)> = live_conn
+            .query_row(
+                "SELECT playCount, lastPlayed FROM files WHERE idFile = ?1",
+                params![live_file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((play_count, last_played)) = row else {
+            continue;
+        };
+        let bookmark: Option<(f64, f64, String)> = live_conn
+            .query_row(
+                "SELECT timeInSeconds, totalTimeInSeconds, COALESCE(player, 'VideoPlayer') \
+                 FROM bookmark WHERE idFile = ?1 AND type = 1 LIMIT 1",
+                params![live_file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        tx.execute(
+            "UPDATE files SET playCount = ?1, lastPlayed = ?2 WHERE idFile = ?3",
+            params![play_count, last_played, staging_file_id],
+        )?;
+        tx.execute(
+            "DELETE FROM bookmark WHERE idFile = ?1 AND type = 1",
+            params![staging_file_id],
+        )?;
+        if let Some((time_secs, total_secs, player)) = bookmark {
+            tx.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![staging_file_id, time_secs, total_secs, player],
+            )?;
+        }
+        rebased += 1;
+    }
+    tx.commit()?;
+    Ok(rebased)
+}
+
 pub fn search_local(
     videos: &Path,
     map_path: &Path,

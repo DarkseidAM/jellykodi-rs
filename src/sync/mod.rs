@@ -1249,6 +1249,7 @@ fn mark_publication_recovery_required(state: &Arc<AppState>) {
     state.set_library_transition_pending(true);
 }
 
+#[cfg(test)]
 fn commit_library_pair(
     publication_id: &str,
     staging_swap: &Path,
@@ -1257,6 +1258,29 @@ fn commit_library_pair(
     map_path: &Path,
     identity_switch: bool,
     state: &Arc<AppState>,
+) -> Result<bool> {
+    commit_library_pair_with_rebase(
+        publication_id,
+        staging_swap,
+        target_swap,
+        map_staging,
+        map_path,
+        identity_switch,
+        state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_library_pair_with_rebase(
+    publication_id: &str,
+    staging_swap: &Path,
+    target_swap: &Path,
+    map_staging: &Path,
+    map_path: &Path,
+    identity_switch: bool,
+    state: &Arc<AppState>,
+    rebase_local_userdata_since: Option<u64>,
 ) -> Result<bool> {
     let backup = swap_backup_path(target_swap, identity_switch);
     let journal_path = publication_journal_path(map_path);
@@ -1267,9 +1291,28 @@ fn commit_library_pair(
             journal_path.display()
         )));
     }
-    // Hold the map swap lock across the video snapshot/swap and map publication
-    // so admitted stop writes cannot land in the replacement databases.
+    // Hold the map swap lock across the userdata rebase, video snapshot/swap,
+    // and map publication so admitted stop writes cannot be lost or land in the
+    // replacement databases.
     let _map_swap_lock = schema::acquire_map_swap_lock(map_path)?;
+    if let Some(since_epoch) = rebase_local_userdata_since {
+        let dirty_ids = state.local_userdata_ids_to_rebase(since_epoch);
+        if !dirty_ids.is_empty() {
+            let rebased = schema::rebase_local_playback_state(
+                target_swap,
+                map_path,
+                staging_swap,
+                map_staging,
+                &dirty_ids,
+            )?;
+            if rebased > 0 {
+                info!(
+                    rebased,
+                    "rebased local playback writes onto staged library before format-upgrade swap"
+                );
+            }
+        }
+    }
     let target_existed = target_swap.try_exists()?;
     let backup_created = prepare_swap_backup(target_swap, &backup)?;
     if target_existed && !backup_created {
@@ -2757,15 +2800,6 @@ async fn full_sync_inner(
         let _publication_lock = acquire_swap_lock(&publication_lock_path(&map_path))?;
         let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
         let _staging_cleanup = staging_cleanup;
-        if format_upgrade_version.is_some()
-            && !identity_switch
-            && state_swap.userdata_epoch() != userdata_epoch_before
-        {
-            return Err(JellyError::Deferred(
-                "local playback write occurred during library format upgrade; deferring publication"
-                    .into(),
-            ));
-        }
         if let Some(parent) = map_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -2784,7 +2818,9 @@ async fn full_sync_inner(
                 identity: library_identity.as_ref(),
             },
         )?;
-        commit_library_pair(
+        let rebase_since = (format_upgrade_version.is_some() && !identity_switch)
+            .then_some(userdata_epoch_before);
+        commit_library_pair_with_rebase(
             &publication_id,
             &staging_swap,
             &target_swap,
@@ -2792,10 +2828,14 @@ async fn full_sync_inner(
             &map_path,
             identity_switch,
             &state_swap,
+            rebase_since,
         )
     })
     .await
     .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    if identity_switch {
+        state.clear_local_userdata_tracking();
+    }
     // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
     // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
     if !live_updated {
@@ -8547,5 +8587,139 @@ mod tests {
         assert!(st.pending);
         assert!(!block_delta);
         assert!(!confirmed_rebuild);
+    }
+
+    #[test]
+    fn format_upgrade_commit_rebases_recent_and_unsent_local_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, playCount, lastPlayed) VALUES (1, ?1, ?2)",
+                rusqlite::params![play_count, last_played],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+                .unwrap();
+        };
+        let init_map = |path: &Path, file_id: i64| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('m1', 'movie', 10, ?1)",
+                rusqlite::params![file_id],
+            )
+            .unwrap();
+        };
+
+        let app_state = AppState::new();
+
+        // Case 1: Stop write lands after userdata_epoch_before (even before swap lock).
+        init_video(&live_video, Some(1), Some("2027-01-01 12:00:00"));
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) \
+                 VALUES (1, 123.5, 600.0, 'VideoPlayer', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        init_map(&live_map, 1);
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map, 1);
+
+        let epoch_before = app_state.userdata_epoch();
+        app_state.record_local_userdata_write("m1", true);
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-1",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(epoch_before),
+        )
+        .unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:00:00"));
+            let bm: (f64, f64) = conn
+                .query_row(
+                    "SELECT timeInSeconds, totalTimeInSeconds FROM bookmark WHERE idFile = 1 AND type = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(bm, (123.5, 600.0));
+        }
+
+        // Case 2: Failed stop report (stopped_ok = false) survives a retry that
+        // captures a newer userdata_epoch_before while staged DB stays stale.
+        app_state.record_local_userdata_write("m1", false);
+        let retry_epoch_before = app_state.userdata_epoch();
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map, 1);
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-2",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(retry_epoch_before),
+        )
+        .unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:00:00"));
+        }
+
+        // A later confirmed stop report clears the unsent entry so future
+        // refreshes follow server state again.
+        app_state.record_local_userdata_write("m1", true);
+        let after_confirm_epoch = app_state.userdata_epoch();
+        assert!(
+            app_state
+                .local_userdata_ids_to_rebase(after_confirm_epoch)
+                .is_empty()
+        );
     }
 }

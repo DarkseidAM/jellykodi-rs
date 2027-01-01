@@ -939,8 +939,8 @@ async fn handle_event_inner(
                                 item = %iid,
                                 "skipping local stop write during transition or superseded account"
                             );
-                        } else if let Some(paths) = s.library_paths.read().await.clone() {
-                            apply_stop_local_update(StopLocalUpdate {
+                        } else if let Some(paths) = s.library_paths.read().await.clone()
+                            && let Some(written_id) = apply_stop_local_update(StopLocalUpdate {
                                 kodi_db_dir: &paths.kodi_db_dir,
                                 map_db_path: &paths.map_db_path,
                                 item_id: &iid,
@@ -951,7 +951,9 @@ async fn handle_event_inner(
                                 admitted_account_key: &admitted_key,
                                 admitted_library_server_id: task_server_id.as_deref(),
                             })
-                            .await;
+                            .await
+                        {
+                            s.record_local_userdata_write(&written_id, stopped_ok);
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
@@ -1022,7 +1024,7 @@ pub struct StopLocalUpdate<'a> {
     pub admitted_library_server_id: Option<&'a str>,
 }
 
-pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
+pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> Option<String> {
     let StopLocalUpdate {
         kodi_db_dir,
         map_db_path,
@@ -1039,12 +1041,12 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
     let iid_db = item_id.to_string();
     let admitted_account_key = admitted_account_key.to_string();
     let admitted_library_server_id = admitted_library_server_id.map(str::to_string);
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Option<String> {
         let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
             Ok(guard) => guard,
             Err(e) => {
                 warn!("map read guard: {e}");
-                return;
+                return None;
             }
         };
         let journal_path = crate::sync::publication_journal_path(&map_path);
@@ -1054,7 +1056,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                     item = %iid_db,
                     "skipping local stop write while publication recovery is pending"
                 );
-                return;
+                return None;
             }
             Ok(false) => {}
         }
@@ -1072,7 +1074,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                             stored = %identity.server_id,
                             "skipping local stop write: library identity changed"
                         );
-                        return;
+                        return None;
                     }
                 }
                 Ok(None) => {
@@ -1085,12 +1087,12 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                             item = %iid_db,
                             "skipping local stop write: library identity was removed"
                         );
-                        return;
+                        return None;
                     }
                 }
                 Err(e) => {
                     warn!("map identity check failed; skipping local stop write: {e}");
-                    return;
+                    return None;
                 }
             }
         }
@@ -1098,7 +1100,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
             Ok(p) => p,
             Err(e) => {
                 warn!("myvideos path: {e}");
-                return;
+                return None;
             }
         };
         let target_id = if crate::sync::schema::MapDb::lookup(&map_path, &iid_db)
@@ -1133,9 +1135,14 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
         };
         if let Err(e) = res {
             warn!("local playback update failed: {e}");
+            None
+        } else {
+            Some(target_id)
         }
     })
-    .await;
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
