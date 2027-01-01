@@ -389,6 +389,10 @@ pub async fn dispatch(
             }
             if !concurrent {
                 state.clear_unsent_local_userdata_with_aliases(&canonical_id, &aliases);
+                // Invalidate any in-flight delta snapshot fetched before PLAYED succeeded.
+                state
+                    .userdata_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }
         return Ok(json!({"ok": true}));
@@ -1753,5 +1757,52 @@ mod tests {
             );
             handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn played_clears_unsent_marker_and_bumps_userdata_epoch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        // Simulate a failed partial stop leaving an unsent marker.
+        state.record_local_userdata_write("m1", false);
+        assert!(state.has_unsent_local_userdata("m1"));
+        // Delta captures its epoch BEFORE PLAYED succeeds.
+        let delta_epoch_before_played = state.userdata_epoch();
+
+        let resp = dispatch("PLAYED m1", &client, &state).await.unwrap();
+        assert_eq!(resp, json!({"ok": true}));
+        server.abort();
+
+        // Marker is cleared and epoch advanced so the stale in-flight delta
+        // snapshot fetched before PLAYED cannot be applied.
+        assert!(!state.has_unsent_local_userdata("m1"));
+        assert!(
+            state.userdata_epoch() > delta_epoch_before_played,
+            "PLAYED must advance userdata_epoch to invalidate pre-PLAYED delta snapshots"
+        );
     }
 }
