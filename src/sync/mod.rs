@@ -2619,8 +2619,9 @@ async fn full_sync_inner(
         state.set_transition_identity_server_id(Some(probed.server_id.clone()));
         state.set_library_transition_pending(true);
     }
-    // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
+    // Capture delta boundary and userdata epoch before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+    let userdata_epoch_before = state.userdata_epoch();
     std::fs::create_dir_all(&cfg.staging_dir)?;
     std::fs::create_dir_all(&cfg.kodi_db_dir)?;
 
@@ -2756,6 +2757,15 @@ async fn full_sync_inner(
         let _publication_lock = acquire_swap_lock(&publication_lock_path(&map_path))?;
         let _swap_lock = acquire_swap_lock(&swap_lock_path)?;
         let _staging_cleanup = staging_cleanup;
+        if format_upgrade_version.is_some()
+            && !identity_switch
+            && state_swap.userdata_epoch() != userdata_epoch_before
+        {
+            return Err(JellyError::Deferred(
+                "local playback write occurred during library format upgrade; deferring publication"
+                    .into(),
+            ));
+        }
         if let Some(parent) = map_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }

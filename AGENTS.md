@@ -218,9 +218,10 @@ background full refresh that keeps the existing library usable until the staged
 rebuild swaps in atomically. Downgrades (stored version higher than the running
 binary) and corrupt/unparseable version values are skipped safely without
 forcing a rebuild or overwriting the stored stamp. Upgrade attempts are capped
-at 3 consecutive failures per process before stopping automatic retries; the
-outcome is surfaced via `STATUS` (`library_upgrade_gen` /
-`library_upgrade_notice`) and shown as a Kodi notification by the shim.
+at 3 hard failures per process; transient failures retry with backoff without
+consuming or resetting the cap before stopping automatic retries. The outcome is
+surfaced via `STATUS` (`library_upgrade_gen` / `library_upgrade_notice`) and
+shown as a Kodi notification by the shim.
 
 ## Hard rule: no real data in git
 

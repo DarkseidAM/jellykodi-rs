@@ -352,7 +352,7 @@ def test_offline_upgrade_defers_without_burning_cap_then_succeeds(
             seen = _deferred_upgrade_attempts() - baseline_deferred
             raise AssertionError(
                 f"expected >= 4 completed deferred upgrade attempts, saw {seen}\n"
-                f"{sc.log_tail()}"
+                f"{sc._log_tail()}"
             )
 
         admin_post(base, "/__admin/faults/clear")
