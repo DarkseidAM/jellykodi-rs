@@ -2001,6 +2001,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                                 LibraryFormatAction::DowngradeDetected { .. }
                                                 | LibraryFormatAction::InvalidOrUnreadable => {
                                                     format_upgrade.clear_silent();
+                                                    state.set_library_upgrade_pending(false);
                                                 }
                                             }
                                         }
@@ -2132,6 +2133,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             match sync_result {
                                 Ok(()) => {
                                     format_upgrade.clear_silent();
+                                    state.set_library_upgrade_pending(false);
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
@@ -3385,6 +3387,7 @@ async fn delta_sync(
             let targeted = state.take_pending_userdata_refreshes();
             if !targeted.is_empty() {
                 let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
+                let mut retry_any = false;
                 for id in targeted {
                     let ud_epoch = state.userdata_epoch();
                     match client.get_item(&id).await {
@@ -3408,13 +3411,20 @@ async fn delta_sync(
                                 );
                             }
                             Err(e) => {
-                                warn!("targeted userdata refresh for {id} skipped: {e}");
+                                warn!("targeted userdata refresh for {id} skipped; retaining for retry: {e}");
+                                state.queue_userdata_refresh(&id);
+                                retry_any = true;
                             }
                         },
                         Err(e) => {
-                            warn!("targeted userdata refresh fetch for {id} failed: {e}");
+                            warn!("targeted userdata refresh fetch for {id} failed; retaining for retry: {e}");
+                            state.queue_userdata_refresh(&id);
+                            retry_any = true;
                         }
                     }
+                }
+                if retry_any {
+                    state.mark_delta_pending();
                 }
             }
             Ok(DeltaChanges {

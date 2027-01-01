@@ -671,6 +671,10 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.pending_userdata_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub async fn begin_local_userdata(&self, item_id: &str) {
@@ -930,6 +934,7 @@ impl AppState {
         let (
             library_upgrade_notice,
             library_upgrade_gen,
+            library_upgrade_pending,
             last_full_sync,
             library_items,
             library_gen,
@@ -938,6 +943,7 @@ impl AppState {
             (
                 guard.clone(),
                 self.library_upgrade_gen.load(Ordering::SeqCst),
+                self.library_upgrade_pending.load(Ordering::SeqCst),
                 self.last_full_sync.read().await.clone(),
                 *self.library_items.read().await,
                 self.library_gen.load(Ordering::SeqCst),
@@ -953,7 +959,7 @@ impl AppState {
             widget_gen: self.widget_gen.load(Ordering::SeqCst),
             library_upgrade_gen,
             library_upgrade_notice,
-            library_upgrade_pending: self.library_upgrade_pending.load(Ordering::SeqCst),
+            library_upgrade_pending,
             needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }

@@ -341,6 +341,50 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.assertTrue(self.state["seen_needs_restart"])
         self.assertEqual(self.state["seen_library_upgrade_gen"], 1)
 
+    def test_pending_upgrade_defers_generic_restart_and_delta_without_consuming_baselines(self):
+        self.state["seen_library_gen"] = None
+        initial = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": False,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 13,
+            "library_upgrade_gen": 0,
+            "library_upgrade_notice": None,
+            "library_upgrade_pending": False,
+        }
+        self.service._process_status_notifications(initial, self.state)
+
+        # Between retries (syncing=False) with an unpolled delta gen and needs_restart=True.
+        pending_retry = {
+            **initial,
+            "library_gen": 2,
+            "needs_restart": True,
+            "library_upgrade_pending": True,
+        }
+        self.service._process_status_notifications(pending_retry, self.state)
+        self.dialog.notification.assert_not_called()
+        self.assertEqual(self.state["seen_library_gen"], 1)
+        self.assertFalse(self.state["seen_needs_restart"])
+
+        # After upgrade finishes with failure and pending=False, the generic
+        # restart notice is still preserved on the next poll.
+        failed = {
+            **pending_retry,
+            "library_upgrade_pending": False,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "failed",
+                "version": 1,
+                "attempts": 3,
+                "reason": "boom",
+            },
+        }
+        self.service._process_status_notifications(failed, self.state)
+        self.assertEqual(self.dialog.notification.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
