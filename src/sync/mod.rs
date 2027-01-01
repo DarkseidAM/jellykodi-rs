@@ -1559,6 +1559,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
     let mut format_upgrade = FormatUpgradeState::default();
+    let mut recovery_resync_owed = false;
     let mut logged_initial_idle_check = false;
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
@@ -1972,8 +1973,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         && !state.has_pending_resync()
                                     {
                                         // Let the format-upgrade branch perform the recovery
-                                        // full sync so it publishes its success notice; manual
-                                        // RESYNC and force_rebuild still take precedence.
+                                        // full sync so it publishes its success notice; track
+                                        // the obligation independently in case upgrade retries cap.
+                                        recovery_resync_owed = true;
                                     } else if resync_needed || map_empty || force_identity_rebuild {
                                         state.request_resync();
                                     } else {
@@ -2140,6 +2142,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             match sync_result {
                                 Ok(()) => {
                                     clear_format_upgrade_silent(&state, &mut format_upgrade);
+                                    recovery_resync_owed = false;
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
@@ -2313,6 +2316,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     // `full_sync_inner` via `complete_full_sync` before
                                     // post-sync widget refresh.
                                     format_upgrade.record_success();
+                                    recovery_resync_owed = false;
                                     busy_retry_pending = false;
                                     last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
                                         .ok()
@@ -2442,7 +2446,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             "library format upgrade refresh failed after {attempts} attempts; stopping automatic retries: {e}"
                                         );
                                         state.set_last_error(e.to_string()).await;
-                                        if identity_transition {
+                                        if identity_transition || recovery_resync_owed {
+                                            if recovery_resync_owed {
+                                                block_delta = true;
+                                                state.set_library_transition_pending(true);
+                                            }
                                             schedule_fenced_rebuild_retry(
                                                 &state,
                                                 &mut transition_retry_failures,
