@@ -1923,16 +1923,22 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                                 LibraryFormatAction::UpToDate => {
                                                     let items = MapDb::map_row_count(&cfg.map_db_path)
                                                         .unwrap_or(0);
+                                                    let last_full_sync = MapDb::get_meta(
+                                                        &cfg.map_db_path,
+                                                        "last_full_sync",
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .unwrap_or_else(|| Utc::now().to_rfc3339());
                                                     format_upgrade.record_success();
                                                     state
-                                                        .record_library_upgrade_notice(
-                                                            LibraryUpgradeNotice::Succeeded {
-                                                                version:
-                                                                    schema::LIBRARY_FORMAT_VERSION,
-                                                                items,
-                                                            },
+                                                        .complete_full_sync(
+                                                            items,
+                                                            last_full_sync,
+                                                            Some(schema::LIBRARY_FORMAT_VERSION),
                                                         )
                                                         .await;
+                                                    state.clear_last_error().await;
                                                 }
                                                 LibraryFormatAction::UpgradeNeeded { .. } => {
                                                     // Publication rolled back; keep format_upgrade.pending

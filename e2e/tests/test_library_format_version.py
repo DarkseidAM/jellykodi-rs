@@ -287,54 +287,65 @@ def test_offline_upgrade_defers_without_burning_cap_then_succeeds(
     mdb = map_db(kodi_home)
     _set_meta(mdb, "library_format_version", "0")
 
-    try:
-        admin_post(base, "/__admin/fault", {"path_needle": "/", "status": 503})
-        sc = build_sidecar(
-            repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base
+    # Fault only item fetches so /System/Info/Public stays reachable, identity
+    # resolves, and the format upgrade actually runs and hits transient 503s.
+    import json
+    import urllib.request
+
+    def _upgrade_item_attempts() -> int:
+        with urllib.request.urlopen(f"{base}/__admin/requests", timeout=5) as resp:
+            reqs = json.loads(resp.read().decode("utf-8"))["requests"]
+        return sum(
+            1
+            for r in reqs
+            if r.get("path", "").endswith("/Items")
+            and "Movie" in r.get("query", {}).get("IncludeItemTypes", "")
         )
-        try:
-            deadline = time.monotonic() + 30.0
-            offline = None
-            while time.monotonic() < deadline:
-                assert sc.is_running(), "sidecar exited while Jellyfin was offline"
-                try:
-                    st = sc.send("STATUS", timeout=5.0)
-                except (OSError, ValueError):
-                    time.sleep(0.05)
-                    continue
-                if isinstance(st, dict) and ((not st["online"]) or bool(st.get("last_error"))):
-                    offline = st
-                    break
-                time.sleep(0.05)
-            assert offline is not None, "timed out waiting for daemon IPC STATUS under 503 fault"
-            assert offline["library_upgrade_notice"] is None
 
-            # Wait past a single retry cycle to confirm transient 503s never
-            # trigger the failed cap notice.
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                st = sc.send("STATUS")
-                notice = st.get("library_upgrade_notice")
-                assert notice is None or notice.get("kind") != "failed"
+    admin_post(base, "/__admin/fault", {"path_needle": "/Items", "status": 503})
+    baseline_attempts = _upgrade_item_attempts()
+    sc = build_sidecar(
+        repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base
+    )
+    try:
+        # Wait past the 3s retry backoff until at least 4 upgrade item-fetch
+        # attempts occur (> the 3-hard-failure cap), proving transient 503s
+        # retry without burning the cap.
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            assert sc.is_running(), "sidecar exited while /Items returned 503"
+            try:
+                st = sc.send("STATUS", timeout=5.0)
+            except (OSError, ValueError):
                 time.sleep(0.1)
-
-            admin_post(base, "/__admin/faults/clear")
-
-            status = wait_status(
-                sc.send,
-                lambda s: isinstance(s.get("library_upgrade_notice"), dict)
-                and s["library_upgrade_notice"].get("kind") == "succeeded",
-                timeout=60,
-                what="deferred upgrade succeeds after offline fault clears",
+                continue
+            notice = st.get("library_upgrade_notice")
+            assert notice is None or notice.get("kind") != "failed", (
+                f"transient 503 prematurely tripped failure cap: {notice}"
             )
-            assert status["library_upgrade_gen"] == 1
-            assert status["library_upgrade_notice"]["version"] == 1
-            assert status["library_upgrade_notice"]["items"] == 13
-            assert status["online"] is True
-        finally:
-            sc.stop()
-    finally:
+            if _upgrade_item_attempts() - baseline_attempts >= 4:
+                break
+            time.sleep(0.2)
+        else:
+            seen = _upgrade_item_attempts() - baseline_attempts
+            raise AssertionError(
+                f"expected >= 4 transient upgrade /Items attempts, saw {seen}"
+            )
+
         admin_post(base, "/__admin/faults/clear")
-        admin_post(base, "/__admin/reset")
+
+        status = wait_status(
+            sc.send,
+            lambda s: isinstance(s.get("library_upgrade_notice"), dict)
+            and s["library_upgrade_notice"].get("kind") == "succeeded",
+            timeout=60,
+            what="deferred upgrade succeeds after /Items fault clears",
+        )
+        assert status["library_upgrade_gen"] == 1
+        assert status["library_upgrade_notice"]["version"] == 1
+        assert status["library_upgrade_notice"]["items"] == 13
+        assert status["online"] is True
+    finally:
+        sc.stop()
 
     assert _get_meta(mdb, "library_format_version") == "1"
