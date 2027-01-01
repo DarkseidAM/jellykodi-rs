@@ -1319,3 +1319,52 @@ async fn next_with_stale_account_key_is_ignored() {
         mock.paths()
     );
 }
+
+#[tokio::test]
+async fn status_exposes_library_upgrade_fields() {
+    use jellykodi_rs::state::LibraryUpgradeNotice;
+    use serde_json::json;
+
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+
+    let initial = ipc::dispatch("STATUS", &client, &state).await.unwrap();
+    assert_eq!(initial["library_upgrade_gen"], json!(0));
+    assert!(initial["library_upgrade_notice"].is_null(), "{initial}");
+
+    state
+        .record_library_upgrade_notice(LibraryUpgradeNotice::Succeeded {
+            version: 1,
+            items: 42,
+        })
+        .await;
+    let after_ok = ipc::dispatch("STATUS", &client, &state).await.unwrap();
+    assert_eq!(after_ok["library_upgrade_gen"], json!(1));
+    assert_eq!(
+        after_ok["library_upgrade_notice"],
+        json!({
+            "kind": "succeeded",
+            "version": 1,
+            "items": 42,
+        })
+    );
+
+    state
+        .record_library_upgrade_notice(LibraryUpgradeNotice::Failed {
+            version: 1,
+            attempts: 3,
+            reason: "boom".into(),
+        })
+        .await;
+    let after_fail = ipc::dispatch("STATUS", &client, &state).await.unwrap();
+    assert_eq!(after_fail["library_upgrade_gen"], json!(2));
+    assert_eq!(
+        after_fail["library_upgrade_notice"],
+        json!({
+            "kind": "failed",
+            "version": 1,
+            "attempts": 3,
+            "reason": "boom",
+        })
+    );
+}

@@ -320,6 +320,8 @@ pub async fn dispatch(
             "library_items": snap.library_items,
             "library_gen": snap.library_gen,
             "widget_gen": snap.widget_gen,
+            "library_upgrade_gen": snap.library_upgrade_gen,
+            "library_upgrade_notice": snap.library_upgrade_notice,
             "needs_restart": snap.needs_restart,
             "sync_progress": {
                 "pass": progress.pass,

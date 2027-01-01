@@ -1,4 +1,5 @@
 use crate::config::Config;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -191,6 +192,20 @@ const CW_OPTIMISTIC_MATCH_SECS: i64 = 2;
 /// not otherwise rate-limited).
 const CW_OPTIMISTIC_MAX_ENTRIES: usize = 32;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LibraryUpgradeNotice {
+    Succeeded {
+        version: u32,
+        items: u64,
+    },
+    Failed {
+        version: u32,
+        attempts: u32,
+        reason: String,
+    },
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct StatusSnapshot {
     pub online: bool,
@@ -200,6 +215,8 @@ pub struct StatusSnapshot {
     pub library_items: u64,
     pub library_gen: u64,
     pub widget_gen: u64,
+    pub library_upgrade_gen: u64,
+    pub library_upgrade_notice: Option<LibraryUpgradeNotice>,
     pub needs_restart: bool,
 }
 
@@ -221,6 +238,8 @@ pub struct AppState {
     last_error_gen: AtomicU64,
     pub last_full_sync: RwLock<Option<String>>,
     pub library_items: RwLock<u64>,
+    library_upgrade_gen: AtomicU64,
+    library_upgrade_notice: RwLock<Option<LibraryUpgradeNotice>>,
     /// Pre-serialized JSON arrays keyed by widget name.
     pub widgets: RwLock<HashMap<String, Value>>,
     /// Stop-time Continue Watching values that outrank server rebuilds until the
@@ -348,6 +367,8 @@ impl AppState {
             last_error_gen: AtomicU64::new(0),
             last_full_sync: RwLock::new(None),
             library_items: RwLock::new(0),
+            library_upgrade_gen: AtomicU64::new(0),
+            library_upgrade_notice: RwLock::new(None),
             widgets: RwLock::new(HashMap::new()),
             cw_optimistic: StdMutex::new(HashMap::new()),
             active_playback: StdMutex::new(None),
@@ -729,7 +750,20 @@ impl AppState {
         self.publication_recovery_pending.load(Ordering::SeqCst)
     }
 
+    pub async fn record_library_upgrade_notice(&self, notice: LibraryUpgradeNotice) {
+        let mut guard = self.library_upgrade_notice.write().await;
+        *guard = Some(notice);
+        self.library_upgrade_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub async fn status_snapshot(&self) -> StatusSnapshot {
+        let (library_upgrade_notice, library_upgrade_gen) = {
+            let guard = self.library_upgrade_notice.read().await;
+            (
+                guard.clone(),
+                self.library_upgrade_gen.load(Ordering::SeqCst),
+            )
+        };
         StatusSnapshot {
             online: self.is_online(),
             syncing: self.syncing.load(Ordering::SeqCst),
@@ -738,6 +772,8 @@ impl AppState {
             library_items: *self.library_items.read().await,
             library_gen: self.library_gen.load(Ordering::SeqCst),
             widget_gen: self.widget_gen.load(Ordering::SeqCst),
+            library_upgrade_gen,
+            library_upgrade_notice,
             needs_restart: self.needs_restart.load(Ordering::SeqCst),
         }
     }
@@ -2402,5 +2438,32 @@ mod tests {
                 "a stopped session must not remain active after both events"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn library_upgrade_notice_starts_empty_and_increments_gen() {
+        let state = AppState::new();
+        let initial = state.status_snapshot().await;
+        assert_eq!(initial.library_upgrade_gen, 0);
+        assert_eq!(initial.library_upgrade_notice, None);
+
+        let succeeded = LibraryUpgradeNotice::Succeeded {
+            version: 1,
+            items: 42,
+        };
+        state.record_library_upgrade_notice(succeeded.clone()).await;
+        let after_ok = state.status_snapshot().await;
+        assert_eq!(after_ok.library_upgrade_gen, 1);
+        assert_eq!(after_ok.library_upgrade_notice, Some(succeeded));
+
+        let failed = LibraryUpgradeNotice::Failed {
+            version: 1,
+            attempts: 3,
+            reason: "boom".into(),
+        };
+        state.record_library_upgrade_notice(failed.clone()).await;
+        let after_fail = state.status_snapshot().await;
+        assert_eq!(after_fail.library_upgrade_gen, 2);
+        assert_eq!(after_fail.library_upgrade_notice, Some(failed));
     }
 }
