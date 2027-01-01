@@ -472,6 +472,22 @@ fn schedule_transition_retry(
     state.request_resync();
 }
 
+/// Fence deltas and back off after a publication-recovery failure during a
+/// format upgrade without queuing a general manual resync, so recovery keeps
+/// format-upgrade ownership intact.
+fn schedule_format_upgrade_recovery_retry(
+    state: &Arc<AppState>,
+    recovery_pending: &mut bool,
+    block_delta: &mut bool,
+    failures: &mut u32,
+    retry_at: &mut Option<Instant>,
+) {
+    *recovery_pending = true;
+    *block_delta = true;
+    state.set_library_transition_pending(true);
+    schedule_retry_backoff(failures, retry_at);
+}
+
 fn schedule_fenced_rebuild_retry(
     state: &Arc<AppState>,
     failures: &mut u32,
@@ -1494,7 +1510,6 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
     let mut format_upgrade = FormatUpgradeState::default();
-    let mut pending_upgrade_success_notice: Option<LibraryUpgradeNotice> = None;
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
@@ -1951,9 +1966,6 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
                                     clear_transition_fence(&client, &state).await;
-                                    if let Some(notice) = pending_upgrade_success_notice.take() {
-                                        state.record_library_upgrade_notice(notice).await;
-                                    }
                                     if should_check_library_format_upgrade(
                                         format_upgrade.checked,
                                         map_empty,
@@ -2186,11 +2198,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             if let Err(e) = recover_unfinished_publication_async(&cfg).await {
                                 state.set_publication_recovery_pending(true);
                                 warn!("unfinished library publication recovery deferred: {e}");
-                                recovery_pending = true;
-                                block_delta = true;
-                                state.set_library_transition_pending(true);
-                                schedule_transition_retry(
+                                schedule_format_upgrade_recovery_retry(
                                     &state,
+                                    &mut recovery_pending,
+                                    &mut block_delta,
                                     &mut transition_retry_failures,
                                     &mut transition_retry_at,
                                 );
@@ -2229,7 +2240,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                             match sync_result {
                                 Ok(()) => {
-                                    let items = *state.library_items.read().await;
+                                    // The upgrade notice was published atomically inside
+                                    // `full_sync_inner` via `complete_full_sync` before
+                                    // post-sync widget refresh.
                                     format_upgrade.record_success();
                                     busy_retry_pending = false;
                                     last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
@@ -2244,14 +2257,6 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             force_identity_rebuild = false;
                                             transition_retry_at = None;
                                             transition_retry_failures = 0;
-                                            state
-                                                .record_library_upgrade_notice(
-                                                    LibraryUpgradeNotice::Succeeded {
-                                                        version: schema::LIBRARY_FORMAT_VERSION,
-                                                        items,
-                                                    },
-                                                )
-                                                .await;
                                             if state.take_delta_pending() {
                                                 state.delta_notify.notify_one();
                                             }
@@ -2264,20 +2269,12 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             // verification instead of discarding it.
                                             force_identity_rebuild = false;
                                             identity_unresolved = true;
-                                            pending_upgrade_success_notice =
-                                                Some(LibraryUpgradeNotice::Succeeded {
-                                                    version: schema::LIBRARY_FORMAT_VERSION,
-                                                    items,
-                                                });
                                             transition_retry_failures = 1;
                                             transition_retry_at =
                                                 Some(Instant::now() + retry_backoff_delay(1));
                                             state.set_library_transition_pending(true);
                                         }
                                     } else {
-                                        // Ordinary upgrade notice was published atomically inside
-                                        // `full_sync_inner` alongside `library_gen`/`last_full_sync`
-                                        // before post-sync widget refresh.
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
                                         if state.take_delta_pending() {
@@ -2294,13 +2291,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             "library format upgrade refresh deferred pending publication recovery: {e}"
                                         );
                                         state.set_last_error(e.to_string()).await;
-                                        recovery_pending = true;
-                                        block_delta = true;
-                                        state.set_library_transition_pending(true);
-                                        // Back off without requesting a general manual resync so
-                                        // recovery reconciles the stored version and preserves
-                                        // upgrade ownership.
-                                        schedule_retry_backoff(
+                                        schedule_format_upgrade_recovery_retry(
+                                            &state,
+                                            &mut recovery_pending,
+                                            &mut block_delta,
                                             &mut transition_retry_failures,
                                             &mut transition_retry_at,
                                         );
@@ -2780,9 +2774,12 @@ async fn full_sync_inner(
     // Only advertise a library generation change once both the Kodi DB and its
     // matching map were published successfully.
     let _ = MapDb::set_meta(&cfg.map_db_path, "needs_full_sync", "0");
-    let upgrade_version = format_upgrade_version.filter(|_| !identity_switch);
     state
-        .complete_full_sync(total_seen, Utc::now().to_rfc3339(), upgrade_version)
+        .complete_full_sync(
+            total_seen,
+            Utc::now().to_rfc3339(),
+            format_upgrade_version,
+        )
         .await;
     state.clear_last_error().await;
     info!(
@@ -8446,6 +8443,43 @@ mod tests {
         );
         assert!(st.pending);
         assert_eq!(st.hard_failures, 0);
+    }
+
+    #[test]
+    fn deferred_format_upgrade_recovery_failure_preserves_ownership_without_resync() {
+        let app_state = AppState::new();
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        assert_eq!(
+            st.record_error(&JellyError::Deferred("busy".into())),
+            FormatUpgradeErrorOutcome::Deferred
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        let mut recovery_pending = false;
+        let mut block_delta = false;
+        let mut failures = 0u32;
+        let mut retry_at = None;
+        schedule_format_upgrade_recovery_retry(
+            &app_state,
+            &mut recovery_pending,
+            &mut block_delta,
+            &mut failures,
+            &mut retry_at,
+        );
+
+        assert!(recovery_pending);
+        assert!(block_delta);
+        assert!(app_state.library_transition_pending());
+        assert!(!app_state.has_pending_resync());
+        assert_eq!(failures, 1);
+        assert!(retry_at.is_some());
+        assert!(st.pending);
     }
 
     #[test]
