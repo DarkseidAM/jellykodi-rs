@@ -25,6 +25,7 @@ rustc-ice-*.txt
 
 # Local-only design / impl docs (not published to remote)
 docs/internal/
+docs/superpowers/
 
 # Editor / OS
 .DS_Store
