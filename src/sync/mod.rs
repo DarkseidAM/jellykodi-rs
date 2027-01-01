@@ -3398,11 +3398,9 @@ async fn delta_sync(
                         for id in targeted {
                             state.queue_userdata_refresh(&id);
                         }
-                        state.mark_delta_pending();
                         return Err(e);
                     }
                 };
-                let mut retry_any = false;
                 for id in targeted {
                     let ud_epoch = state.userdata_epoch();
                     match client.get_item(&id).await {
@@ -3426,20 +3424,18 @@ async fn delta_sync(
                                 );
                             }
                             Err(e) => {
-                                warn!("targeted userdata refresh for {id} skipped; retaining for retry: {e}");
+                                warn!("targeted userdata refresh for {id} skipped; will retry on next poll: {e}");
                                 state.queue_userdata_refresh(&id);
-                                retry_any = true;
                             }
                         },
+                        Err(e) if is_missing_item(&e) => {
+                            warn!("targeted userdata refresh dropped missing item {id}: {e}");
+                        }
                         Err(e) => {
-                            warn!("targeted userdata refresh fetch for {id} failed; retaining for retry: {e}");
+                            warn!("targeted userdata refresh fetch for {id} failed; will retry on next poll: {e}");
                             state.queue_userdata_refresh(&id);
-                            retry_any = true;
                         }
                     }
-                }
-                if retry_any {
-                    state.mark_delta_pending();
                 }
             }
             Ok(DeltaChanges {
