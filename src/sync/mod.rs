@@ -591,6 +591,11 @@ enum FormatUpgradeErrorOutcome {
     },
 }
 
+fn clear_format_upgrade_silent(state: &Arc<AppState>, format_upgrade: &mut FormatUpgradeState) {
+    format_upgrade.clear_silent();
+    state.set_library_upgrade_pending(false);
+}
+
 #[derive(Debug, Default)]
 struct FormatUpgradeState {
     checked: bool,
@@ -2000,8 +2005,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                                 }
                                                 LibraryFormatAction::DowngradeDetected { .. }
                                                 | LibraryFormatAction::InvalidOrUnreadable => {
-                                                    format_upgrade.clear_silent();
-                                                    state.set_library_upgrade_pending(false);
+                                                    clear_format_upgrade_silent(
+                                                        &state,
+                                                        &mut format_upgrade,
+                                                    );
                                                 }
                                             }
                                         }
@@ -2132,8 +2139,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                             match sync_result {
                                 Ok(()) => {
-                                    format_upgrade.clear_silent();
-                                    state.set_library_upgrade_pending(false);
+                                    clear_format_upgrade_silent(&state, &mut format_upgrade);
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
@@ -9029,5 +9035,23 @@ mod tests {
             .unwrap();
         assert_eq!(pc, Some(1));
         assert_eq!(lp.as_deref(), Some("2027-01-01 12:30:00"));
+    }
+
+    #[tokio::test]
+    async fn manual_resync_silent_clear_resets_library_upgrade_pending() {
+        let state = AppState::new();
+        let mut format_upgrade = FormatUpgradeState::default();
+        format_upgrade.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        state.set_library_upgrade_pending(true);
+        assert!(format_upgrade.pending);
+        assert!(state.status_snapshot().await.library_upgrade_pending);
+
+        clear_format_upgrade_silent(&state, &mut format_upgrade);
+
+        assert!(!format_upgrade.pending);
+        assert!(!state.status_snapshot().await.library_upgrade_pending);
     }
 }

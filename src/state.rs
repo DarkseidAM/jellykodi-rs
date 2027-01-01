@@ -2673,4 +2673,29 @@ mod tests {
         assert!(!after_clear.library_upgrade_pending);
         assert!(after_clear.needs_restart);
     }
+
+    #[tokio::test]
+    async fn status_snapshot_never_exposes_restart_without_pending_during_upgrade_start() {
+        for _ in 0..200 {
+            let state = AppState::new();
+            let writer_state = Arc::clone(&state);
+            let reader_state = Arc::clone(&state);
+            let writer = tokio::spawn(async move {
+                writer_state.set_library_upgrade_pending(true);
+                writer_state.needs_restart.store(true, Ordering::SeqCst);
+            });
+            let reader = tokio::spawn(async move {
+                let snap = reader_state.status_snapshot().await;
+                assert!(
+                    !(snap.needs_restart
+                        && !snap.library_upgrade_pending
+                        && snap.library_upgrade_gen == 0),
+                    "observed needs_restart=true with library_upgrade_pending=false before notice"
+                );
+            });
+            let (w, r) = tokio::join!(writer, reader);
+            w.unwrap();
+            r.unwrap();
+        }
+    }
 }
