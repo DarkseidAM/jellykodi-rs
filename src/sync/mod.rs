@@ -1903,6 +1903,32 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     if resync_needed || map_empty || force_identity_rebuild {
                                         state.request_resync();
                                     } else {
+                                        if format_upgrade.pending {
+                                            match evaluate_library_format_upgrade(&cfg) {
+                                                LibraryFormatAction::UpToDate => {
+                                                    let items = MapDb::map_row_count(&cfg.map_db_path)
+                                                        .unwrap_or(0);
+                                                    format_upgrade.record_success();
+                                                    state
+                                                        .record_library_upgrade_notice(
+                                                            LibraryUpgradeNotice::Succeeded {
+                                                                version:
+                                                                    schema::LIBRARY_FORMAT_VERSION,
+                                                                items,
+                                                            },
+                                                        )
+                                                        .await;
+                                                }
+                                                LibraryFormatAction::UpgradeNeeded { .. } => {
+                                                    // Publication rolled back; keep format_upgrade.pending
+                                                    // so the upgrade branch resumes after identity check.
+                                                }
+                                                LibraryFormatAction::DowngradeDetected { .. }
+                                                | LibraryFormatAction::InvalidOrUnreadable => {
+                                                    format_upgrade.clear_silent();
+                                                }
+                                            }
+                                        }
                                         identity_unresolved = true;
                                     }
                                 }
@@ -2188,9 +2214,13 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                         }
                         if proceed {
-                            let sync_result =
-                                full_sync_with_options(&client, &cfg, &state, false, false, None)
-                                    .await;
+                            let sync_result = full_sync_for_format_upgrade(
+                                &client,
+                                &cfg,
+                                &state,
+                                schema::LIBRARY_FORMAT_VERSION,
+                            )
+                            .await;
                             let identity_transition = state.transition_identity_server_id().is_some()
                                 && state.library_transition_pending();
                             if identity_transition {
@@ -2245,16 +2275,11 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             state.set_library_transition_pending(true);
                                         }
                                     } else {
+                                        // Ordinary upgrade notice was published atomically inside
+                                        // `full_sync_inner` alongside `library_gen`/`last_full_sync`
+                                        // before post-sync widget refresh.
                                         transition_retry_at = None;
                                         transition_retry_failures = 0;
-                                        state
-                                            .record_library_upgrade_notice(
-                                                LibraryUpgradeNotice::Succeeded {
-                                                    version: schema::LIBRARY_FORMAT_VERSION,
-                                                    items,
-                                                },
-                                            )
-                                            .await;
                                         if state.take_delta_pending() {
                                             state.delta_notify.notify_one();
                                         }
@@ -2272,8 +2297,10 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                         recovery_pending = true;
                                         block_delta = true;
                                         state.set_library_transition_pending(true);
-                                        schedule_transition_retry(
-                                            &state,
+                                        // Back off without requesting a general manual resync so
+                                        // recovery reconciles the stored version and preserves
+                                        // upgrade ownership.
+                                        schedule_retry_backoff(
                                             &mut transition_retry_failures,
                                             &mut transition_retry_at,
                                         );
@@ -2478,7 +2505,41 @@ async fn full_sync_with_options(
     }
     state.clear_cancel();
     let _guard = state.begin_sync();
-    let result = full_sync_inner(client, cfg, state, force_rebuild, confirmed_rebuild, identity).await;
+    let result = full_sync_inner(
+        client,
+        cfg,
+        state,
+        force_rebuild,
+        confirmed_rebuild,
+        identity,
+        None,
+    )
+    .await;
+    state.clear_sync_progress();
+    result
+}
+
+async fn full_sync_for_format_upgrade(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+    format_upgrade_version: u32,
+) -> Result<()> {
+    if state.is_shutting_down() {
+        return Err(JellyError::Cancelled);
+    }
+    state.clear_cancel();
+    let _guard = state.begin_sync();
+    let result = full_sync_inner(
+        client,
+        cfg,
+        state,
+        false,
+        false,
+        None,
+        Some(format_upgrade_version),
+    )
+    .await;
     state.clear_sync_progress();
     result
 }
@@ -2490,6 +2551,7 @@ async fn full_sync_inner(
     force_rebuild: bool,
     confirmed_rebuild: bool,
     identity: Option<LibraryIdentity>,
+    format_upgrade_version: Option<u32>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
     let journal_path = publication_journal_path(&cfg.map_db_path);
@@ -2718,9 +2780,10 @@ async fn full_sync_inner(
     // Only advertise a library generation change once both the Kodi DB and its
     // matching map were published successfully.
     let _ = MapDb::set_meta(&cfg.map_db_path, "needs_full_sync", "0");
-    state.bump_library_gen();
-    *state.library_items.write().await = total_seen;
-    *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
+    let upgrade_version = format_upgrade_version.filter(|_| !identity_switch);
+    state
+        .complete_full_sync(total_seen, Utc::now().to_rfc3339(), upgrade_version)
+        .await;
     state.clear_last_error().await;
     info!(
         live_updated,

@@ -21,6 +21,8 @@ import pathlib
 import sqlite3
 import time
 
+import pytest
+
 from e2e.harness.kodi_db import scalar
 from e2e.harness.sidecar import build_sidecar
 from e2e.tests.test_sync_full import (
@@ -219,49 +221,57 @@ def test_corrupt_format_version_skips_rebuild(repo_root, kodi_home, fake_jellyfi
     )
 
 
-def test_shrink_guard_blocks_upgrade_and_hits_failure_cap(
-    repo_root, kodi_home, fake_jellyfin
-):
+@pytest.fixture
+def clean_fake(fake_jellyfin):
+    """Reset the shared fake and clear faults in both setup and teardown."""
     base = fake_jellyfin.base_url
+    admin_post(base, "/__admin/faults/clear")
+    admin_post(base, "/__admin/reset")
+    try:
+        yield fake_jellyfin
+    finally:
+        admin_post(base, "/__admin/faults/clear")
+        admin_post(base, "/__admin/reset")
+
+
+def test_shrink_guard_blocks_upgrade_and_hits_failure_cap(
+    repo_root, kodi_home, clean_fake
+):
+    base = clean_fake.base_url
     _, pre_counts = _seed_library(repo_root, kodi_home, base)
     assert pre_counts["movie"] == 3 and pre_counts["episode"] == 6
 
     mdb = map_db(kodi_home)
     _set_meta(mdb, "library_format_version", "0")
 
-    try:
-        admin_post(base, "/__admin/reset")
-        for item_id in SHRINK_DROP:
-            admin_post(base, "/__admin/mutate", {"op": "remove_item", "id": item_id})
-        # Freeze KodiSyncQueue so startup delta catch-up does not prune map
-        # rows before the upgrade's shrink check evaluates the baseline.
-        admin_post(
-            base, "/__admin/fault", {"path_needle": "KodiSyncQueue", "status": 500}
-        )
+    for item_id in SHRINK_DROP:
+        admin_post(base, "/__admin/mutate", {"op": "remove_item", "id": item_id})
+    # Freeze KodiSyncQueue so startup delta catch-up does not prune map
+    # rows before the upgrade's shrink check evaluates the baseline.
+    admin_post(
+        base, "/__admin/fault", {"path_needle": "KodiSyncQueue", "status": 500}
+    )
 
-        sc = build_sidecar(
-            repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base
+    sc = build_sidecar(
+        repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base
+    )
+    try:
+        sc.wait_ready()
+        status = wait_status(
+            sc.send,
+            lambda s: isinstance(s.get("library_upgrade_notice"), dict)
+            and s["library_upgrade_notice"].get("kind") == "failed",
+            timeout=90,
+            what="library upgrade failure cap after shrink-guard blocks",
         )
-        try:
-            sc.wait_ready()
-            status = wait_status(
-                sc.send,
-                lambda s: isinstance(s.get("library_upgrade_notice"), dict)
-                and s["library_upgrade_notice"].get("kind") == "failed",
-                timeout=90,
-                what="library upgrade failure cap after shrink-guard blocks",
-            )
-            notice = status["library_upgrade_notice"]
-            assert notice["kind"] == "failed"
-            assert notice["version"] == 1
-            assert notice["attempts"] == 3
-            assert "aborted swap" in notice["reason"]
-            assert status["online"] is True
-        finally:
-            sc.stop()
+        notice = status["library_upgrade_notice"]
+        assert notice["kind"] == "failed"
+        assert notice["version"] == 1
+        assert notice["attempts"] == 3
+        assert "aborted swap" in notice["reason"]
+        assert status["online"] is True
     finally:
-        admin_post(base, "/__admin/faults/clear")
-        admin_post(base, "/__admin/reset")
+        sc.stop()
 
     assert table_counts(live_db(kodi_home)) == pre_counts
     assert _get_meta(mdb, "library_format_version") == "0"
@@ -269,9 +279,9 @@ def test_shrink_guard_blocks_upgrade_and_hits_failure_cap(
 
 
 def test_offline_upgrade_defers_without_burning_cap_then_succeeds(
-    repo_root, kodi_home, fake_jellyfin
+    repo_root, kodi_home, clean_fake
 ):
-    base = fake_jellyfin.base_url
+    base = clean_fake.base_url
     _seed_library(repo_root, kodi_home, base)
 
     mdb = map_db(kodi_home)

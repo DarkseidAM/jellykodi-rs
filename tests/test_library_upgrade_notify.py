@@ -33,7 +33,7 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
             "seen_library_gen": 0,
             "seen_full_sync": None,
             "seen_needs_restart": False,
-            "seen_daemon_pid": None,
+            "seen_daemon_id": None,
             "seen_library_upgrade_gen": 0,
         }
 
@@ -57,7 +57,7 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
 
         self.dialog.notification.assert_not_called()
         self.xbmc.executebuiltin.assert_not_called()
-        self.assertEqual(self.state["seen_daemon_pid"], 101)
+        self.assertEqual(self.state["seen_daemon_id"], "101")
         self.assertEqual(self.state["seen_library_upgrade_gen"], 0)
 
     def test_succeeded_in_place_toasts_and_updates_library_without_duplicate(self):
@@ -210,13 +210,13 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.service._process_status_notifications(new_daemon_st, self.state)
         self.dialog.notification.assert_called_once()
         self.assertIn("12", self.dialog.notification.call_args.args[1])
-        self.assertEqual(self.state["seen_daemon_pid"], 202)
+        self.assertEqual(self.state["seen_daemon_id"], "202")
         self.assertEqual(self.state["seen_library_upgrade_gen"], 1)
 
     def test_failed_notice_does_not_swallow_delta_library_gen_change(self):
         self.state["seen_library_gen"] = 1
         self.state["seen_full_sync"] = "2027-01-01T00:00:00Z"
-        self.state["seen_daemon_pid"] = 101
+        self.state["seen_daemon_id"] = "101"
         self.state["seen_library_upgrade_gen"] = 0
 
         st = {
@@ -249,6 +249,7 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
             try:
                 st = {
                     "pid": 303,
+                    "instance_id": "inst-a",
                     "library_gen": 2,
                     "last_full_sync": "2027-01-01T00:00:00Z",
                     "needs_restart": False,
@@ -268,13 +269,13 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
                 self.xbmc.executebuiltin.reset_mock()
 
                 # Simulate fresh shim adopting the same still-running daemon.
-                pid, gen = self.service._load_library_upgrade_seen()
-                self.assertEqual((pid, gen), (303, 1))
+                daemon_id, gen = self.service._load_library_upgrade_seen()
+                self.assertEqual((daemon_id, gen), ("inst-a", 1))
                 restarted_state = {
                     "seen_library_gen": 2,
                     "seen_full_sync": "2027-01-01T00:00:00Z",
                     "seen_needs_restart": False,
-                    "seen_daemon_pid": pid,
+                    "seen_daemon_id": daemon_id,
                     "seen_library_upgrade_gen": gen,
                 }
                 self.service._process_status_notifications(
@@ -283,13 +284,13 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
                 self.dialog.notification.assert_not_called()
                 self.xbmc.executebuiltin.assert_not_called()
 
-                # A new daemon PID still displays its notice once.
-                new_st = dict(st, pid=404)
+                # A new daemon reusing the same PID after reboot still displays its notice once.
+                new_st = dict(st, instance_id="inst-b")
                 self.service._process_status_notifications(
                     new_st, restarted_state, persist_upgrade_seen=self.service._save_library_upgrade_seen
                 )
                 self.dialog.notification.assert_called_once()
-                self.assertEqual(self.service._load_library_upgrade_seen(), (404, 1))
+                self.assertEqual(self.service._load_library_upgrade_seen(), ("inst-b", 1))
             finally:
                 self.service.profile = orig_profile
 

@@ -181,31 +181,46 @@ def library_upgrade_seen_path() -> str:
     return os.path.join(profile(), "library_upgrade_seen.json")
 
 
-def _load_library_upgrade_seen() -> tuple[int | None, int]:
-    """Load the last displayed (daemon_pid, library_upgrade_gen) pair from profile state."""
+def _daemon_instance_id(st: dict) -> str | None:
+    """Return a per-run daemon identifier so PID reuse across reboots resets upgrade state."""
+    instance_id = st.get("instance_id")
+    if isinstance(instance_id, str) and instance_id:
+        return instance_id
+    pid = st.get("pid")
+    if pid is not None and not isinstance(pid, bool):
+        return str(pid)
+    return None
+
+
+def _load_library_upgrade_seen() -> tuple[str | None, int]:
+    """Load the last displayed (daemon_id, library_upgrade_gen) pair from profile state."""
     try:
         with open(library_upgrade_seen_path(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, dict):
-            pid = data.get("pid")
+            daemon_id = data.get("daemon_id")
+            if daemon_id is None:
+                pid = data.get("pid")
+                if isinstance(pid, int) and not isinstance(pid, bool):
+                    daemon_id = str(pid)
             gen = int(data.get("gen") or 0)
-            if isinstance(pid, int) and not isinstance(pid, bool) and gen >= 0:
-                return pid, gen
+            if isinstance(daemon_id, str) and daemon_id and gen >= 0:
+                return daemon_id, gen
     except (OSError, ValueError, TypeError):
         pass
     return None, 0
 
 
-def _save_library_upgrade_seen(pid: int | None, gen: int) -> None:
-    """Persist the last displayed (daemon_pid, library_upgrade_gen) pair atomically."""
-    if pid is None:
+def _save_library_upgrade_seen(daemon_id: str | None, gen: int) -> None:
+    """Persist the last displayed (daemon_id, library_upgrade_gen) pair atomically."""
+    if not daemon_id:
         return
     try:
         path = library_upgrade_seen_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"pid": pid, "gen": int(gen)}, fh)
+            json.dump({"daemon_id": daemon_id, "gen": int(gen)}, fh)
         os.replace(tmp, path)
     except Exception as exc:
         xbmc.log(f"[jellykodi] failed to persist library upgrade seen state: {exc}", xbmc.LOGWARNING)
@@ -213,9 +228,9 @@ def _save_library_upgrade_seen(pid: int | None, gen: int) -> None:
 
 def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=None) -> None:
     """Process library sync and format-upgrade notifications from a STATUS payload."""
-    cur_pid = st.get("pid")
-    if cur_pid is not None and cur_pid != state.get("seen_daemon_pid"):
-        state["seen_daemon_pid"] = cur_pid
+    cur_daemon_id = _daemon_instance_id(st)
+    if cur_daemon_id is not None and cur_daemon_id != state.get("seen_daemon_id"):
+        state["seen_daemon_id"] = cur_daemon_id
         state["seen_library_upgrade_gen"] = 0
 
     cur_gen = int(st.get("library_gen") or 0)
@@ -229,7 +244,7 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
     ):
         state["seen_library_upgrade_gen"] = cur_upgrade_gen
         if persist_upgrade_seen is not None:
-            persist_upgrade_seen(state.get("seen_daemon_pid"), cur_upgrade_gen)
+            persist_upgrade_seen(state.get("seen_daemon_id"), cur_upgrade_gen)
         _handle_library_upgrade_notice(upgrade_notice, cur_restart)
         if upgrade_notice.get("kind") == "succeeded":
             state["seen_library_gen"] = cur_gen
@@ -1020,7 +1035,7 @@ def run_service() -> None:
         "seen_library_gen": None,
         "seen_full_sync": None,
         "seen_needs_restart": False,
-        "seen_daemon_pid": saved_upgrade_pid,
+        "seen_daemon_id": saved_upgrade_pid,
         "seen_library_upgrade_gen": saved_upgrade_gen,
     }
     seen_widget_gen = None

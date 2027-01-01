@@ -345,6 +345,8 @@ pub struct AppState {
     tuning: Tuning,
     /// Process start, for `STATUS` uptime reporting.
     started_at: Instant,
+    /// Random per-process identifier so PID reuse across reboots cannot suppress upgrade notices.
+    pub instance_id: String,
 }
 
 impl AppState {
@@ -421,6 +423,7 @@ impl AppState {
             widget_gen: AtomicU64::new(0),
             tuning,
             started_at: Instant::now(),
+            instance_id: uuid::Uuid::new_v4().simple().to_string(),
         })
     }
 
@@ -756,21 +759,50 @@ impl AppState {
         self.library_upgrade_gen.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Publish full-sync completion fields and (when `upgrade_version` is `Some`)
+    /// the matching `LibraryUpgradeNotice::Succeeded` under the same lock that
+    /// `status_snapshot` reads, so a polling shim can never observe the bumped
+    /// `library_gen`/`last_full_sync` before the upgrade notice.
+    pub async fn complete_full_sync(
+        &self,
+        items: u64,
+        full_sync_at: String,
+        upgrade_version: Option<u32>,
+    ) {
+        let mut notice_guard = self.library_upgrade_notice.write().await;
+        if let Some(version) = upgrade_version {
+            *notice_guard = Some(LibraryUpgradeNotice::Succeeded { version, items });
+            self.library_upgrade_gen.fetch_add(1, Ordering::SeqCst);
+        }
+        *self.library_items.write().await = items;
+        *self.last_full_sync.write().await = Some(full_sync_at);
+        self.bump_library_gen();
+    }
+
     pub async fn status_snapshot(&self) -> StatusSnapshot {
-        let (library_upgrade_notice, library_upgrade_gen) = {
+        let (
+            library_upgrade_notice,
+            library_upgrade_gen,
+            last_full_sync,
+            library_items,
+            library_gen,
+        ) = {
             let guard = self.library_upgrade_notice.read().await;
             (
                 guard.clone(),
                 self.library_upgrade_gen.load(Ordering::SeqCst),
+                self.last_full_sync.read().await.clone(),
+                *self.library_items.read().await,
+                self.library_gen.load(Ordering::SeqCst),
             )
         };
         StatusSnapshot {
             online: self.is_online(),
             syncing: self.syncing.load(Ordering::SeqCst),
             last_error: self.last_error.read().await.clone(),
-            last_full_sync: self.last_full_sync.read().await.clone(),
-            library_items: *self.library_items.read().await,
-            library_gen: self.library_gen.load(Ordering::SeqCst),
+            last_full_sync,
+            library_items,
+            library_gen,
             widget_gen: self.widget_gen.load(Ordering::SeqCst),
             library_upgrade_gen,
             library_upgrade_notice,
