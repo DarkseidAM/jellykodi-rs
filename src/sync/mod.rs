@@ -3528,6 +3528,8 @@ async fn apply_kodisync(
                                 let _guard = state.userdata_lock.lock().await;
                                 if state.is_local_userdata_in_flight(pid).await
                                     || state.is_local_userdata_in_flight(id).await
+                                    || state.has_unsent_local_userdata(pid)
+                                    || state.has_unsent_local_userdata(id)
                                     || state.userdata_epoch() != ud_epoch
                                 {
                                     record_err(JellyError::Other(format!(
@@ -3622,6 +3624,8 @@ async fn apply_kodisync(
                                         let _guard = state.userdata_lock.lock().await;
                                         if state.is_local_userdata_in_flight(&mapped_sib).await
                                             || state.is_local_userdata_in_flight(id).await
+                                            || state.has_unsent_local_userdata(&mapped_sib)
+                                            || state.has_unsent_local_userdata(id)
                                             || state.userdata_epoch() != ud_epoch
                                         {
                                             record_err(JellyError::Other(format!(
@@ -8750,5 +8754,141 @@ mod tests {
                 .local_userdata_ids_to_rebase(after_confirm_epoch)
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn apply_kodisync_alternate_item_preserves_unsent_primary_playback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, playCount, lastPlayed) VALUES (1, ?1, ?2)",
+                rusqlite::params![play_count, last_played],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+                .unwrap();
+        };
+        let init_map = |path: &Path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('primary1', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        };
+
+        // Live primary has an unsent local stop write (playCount=1, lastPlayed set).
+        init_video(&live_video, Some(1), Some("2027-01-01 12:30:00"));
+        init_map(&live_map);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/Items/alt1") {
+                    r#"{"Id":"alt1","Name":"Alt","Type":"Movie","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
+                } else {
+                    r#"{"Id":"primary1","Name":"Primary","Type":"Movie","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: dir.path().to_path_buf(),
+            map_db_path: live_map.clone(),
+            staging_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let app_state = AppState::new();
+        app_state.record_local_userdata_write("primary1", false);
+        let retry_epoch_before = app_state.userdata_epoch();
+
+        let queue_items = vec![crate::jellyfin::types::KodiSyncQueueItem {
+            item_id: Some("alt1".into()),
+            item_type: Some("Movie".into()),
+            change_type: Some("UserDataChanged".into()),
+        }];
+        let res = apply_kodisync(&client, &cfg, &app_state, &queue_items).await;
+        assert!(
+            res.is_err(),
+            "stale alternate KodiSync delta must not overwrite unsent primary playback"
+        );
+        server.abort();
+
+        // Live DB must still contain the unsent local playback state.
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:30:00"));
+        }
+
+        // Subsequent upgrade retry with stale staged DB must still preserve it.
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map);
+        let _ = commit_library_pair_with_rebase(
+            "pub-alt",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(retry_epoch_before),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let (pc, lp): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pc, Some(1));
+        assert_eq!(lp.as_deref(), Some("2027-01-01 12:30:00"));
     }
 }
