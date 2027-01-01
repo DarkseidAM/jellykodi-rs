@@ -1,0 +1,218 @@
+"""Unit tests for Kodi library format upgrade notifications in service.py."""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+ADDON_DIR = Path(__file__).resolve().parents[1] / "plugin.video.jellykodi"
+
+
+class LibraryUpgradeNotifyTest(unittest.TestCase):
+    def setUp(self):
+        kodi = {
+            name: Mock(name=name)
+            for name in ("xbmc", "xbmcaddon", "xbmcgui", "xbmcplugin", "xbmcvfs")
+        }
+        kodi["xbmc"].Player = object
+        kodi["xbmc"].Monitor = object
+        kodi["xbmc"].LOGINFO = 1
+        kodi["xbmc"].LOGWARNING = 2
+        kodi["xbmc"].LOGERROR = 3
+        kodi["xbmc"].getCondVisibility.return_value = True
+        kodi["xbmcgui"].NOTIFICATION_INFO = "info"
+        kodi["xbmcgui"].NOTIFICATION_WARNING = "warning"
+        self.xbmc = kodi["xbmc"]
+        self.gui = kodi["xbmcgui"]
+        self.dialog = self.gui.Dialog.return_value
+        self.enterContext(patch.dict(sys.modules, kodi))
+        self.enterContext(patch.object(sys, "path", sys.path.copy()))
+        self.service = self._load_service()
+        self.state = {
+            "seen_library_gen": 0,
+            "seen_full_sync": None,
+            "seen_needs_restart": False,
+            "seen_daemon_pid": None,
+            "seen_library_upgrade_gen": 0,
+        }
+
+    def _load_service(self):
+        spec = importlib.util.spec_from_file_location("service", ADDON_DIR / "service.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_gen_zero_shows_no_upgrade_notification(self):
+        st = {
+            "pid": 101,
+            "library_gen": 0,
+            "last_full_sync": None,
+            "needs_restart": False,
+            "library_items": 0,
+            "library_upgrade_gen": 0,
+            "library_upgrade_notice": None,
+        }
+        self.service._process_status_notifications(st, self.state)
+
+        self.dialog.notification.assert_not_called()
+        self.xbmc.executebuiltin.assert_not_called()
+        self.assertEqual(self.state["seen_daemon_pid"], 101)
+        self.assertEqual(self.state["seen_library_upgrade_gen"], 0)
+
+    def test_succeeded_in_place_toasts_and_updates_library_without_duplicate(self):
+        st = {
+            "pid": 101,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 1234,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 2,
+                "items": 1234,
+            },
+        }
+        self.service._process_status_notifications(st, self.state)
+
+        self.dialog.notification.assert_called_once()
+        title, msg, icon = self.dialog.notification.call_args.args[:3]
+        self.assertEqual(title, "JellyKodi")
+        self.assertIn("v2", msg)
+        self.assertIn("1,234", msg)
+        self.assertEqual(icon, self.gui.NOTIFICATION_INFO)
+
+        builtins = [call.args[0] for call in self.xbmc.executebuiltin.call_args_list]
+        self.assertEqual(builtins.count("UpdateLibrary(video)"), 1)
+        self.assertIn("Container.Refresh", builtins)
+        self.assertEqual(self.state["seen_library_upgrade_gen"], 1)
+        self.assertEqual(self.state["seen_library_gen"], 1)
+        self.assertEqual(self.state["seen_full_sync"], "2027-01-01T00:00:00Z")
+
+    def test_succeeded_needs_restart_skips_update_library(self):
+        st = {
+            "pid": 101,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": True,
+            "library_items": 500,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 3,
+                "items": 500,
+            },
+        }
+        self.service._process_status_notifications(st, self.state)
+
+        self.dialog.notification.assert_called_once()
+        _, msg, icon = self.dialog.notification.call_args.args[:3]
+        self.assertIn("v3", msg)
+        self.assertIn("restart Kodi", msg)
+        self.assertEqual(icon, self.gui.NOTIFICATION_INFO)
+
+        builtins = [call.args[0] for call in self.xbmc.executebuiltin.call_args_list]
+        self.assertNotIn("UpdateLibrary(video)", builtins)
+
+    def test_failed_logs_full_reason_and_toasts_warning_without_update_library(self):
+        full_reason = "HTTP 503 Service Unavailable while fetching /Items page 4 after timeout"
+        st = {
+            "pid": 101,
+            "library_gen": 0,
+            "last_full_sync": None,
+            "needs_restart": False,
+            "library_items": 100,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "failed",
+                "version": 2,
+                "attempts": 3,
+                "reason": full_reason,
+            },
+        }
+        self.service._process_status_notifications(st, self.state)
+
+        self.dialog.notification.assert_called_once()
+        _, msg, icon = self.dialog.notification.call_args.args[:3]
+        self.assertIn("3", msg)
+        self.assertIn("failed", msg.lower())
+        self.assertEqual(icon, self.gui.NOTIFICATION_WARNING)
+
+        builtins = [call.args[0] for call in self.xbmc.executebuiltin.call_args_list]
+        self.assertNotIn("UpdateLibrary(video)", builtins)
+
+        warning_logs = [
+            call.args[0]
+            for call in self.xbmc.log.call_args_list
+            if len(call.args) >= 2 and call.args[1] == self.xbmc.LOGWARNING
+        ]
+        self.assertTrue(
+            any(full_reason in line for line in warning_logs),
+            f"Expected full reason in LOGWARNING calls, got: {warning_logs}",
+        )
+
+    def test_subsequent_polls_do_not_repeat_toast(self):
+        st = {
+            "pid": 101,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 42,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 2,
+                "items": 42,
+            },
+        }
+        self.service._process_status_notifications(st, self.state)
+        self.dialog.notification.assert_called_once()
+        self.dialog.notification.reset_mock()
+        self.xbmc.executebuiltin.reset_mock()
+
+        self.service._process_status_notifications(st, self.state)
+        self.dialog.notification.assert_not_called()
+        self.xbmc.executebuiltin.assert_not_called()
+
+    def test_new_daemon_pid_resets_seen_upgrade_gen_and_shows_once(self):
+        first_st = {
+            "pid": 101,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 10,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 2,
+                "items": 10,
+            },
+        }
+        self.service._process_status_notifications(first_st, self.state)
+        self.dialog.notification.assert_called_once()
+        self.dialog.notification.reset_mock()
+
+        # New daemon starts with gen == 1 again.
+        new_daemon_st = {
+            "pid": 202,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 12,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "succeeded",
+                "version": 2,
+                "items": 12,
+            },
+        }
+        self.service._process_status_notifications(new_daemon_st, self.state)
+        self.dialog.notification.assert_called_once()
+        self.assertIn("12", self.dialog.notification.call_args.args[1])
+        self.assertEqual(self.state["seen_daemon_pid"], 202)
+        self.assertEqual(self.state["seen_library_upgrade_gen"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

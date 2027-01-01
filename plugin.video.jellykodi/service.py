@@ -141,6 +141,87 @@ def _notify_kodi_library_updated(full_sync: bool, items: int, needs_restart: boo
         xbmc.log(f"[jellykodi] library refresh notify failed: {exc}", xbmc.LOGWARNING)
 
 
+def _handle_library_upgrade_notice(notice: dict, needs_restart: bool) -> None:
+    """Show a single Kodi notification for a completed or failed library format upgrade."""
+    try:
+        kind = notice.get("kind")
+        if kind == "succeeded":
+            version = int(notice.get("version") or 0)
+            items = int(notice.get("items") or 0)
+            if needs_restart:
+                msg = f"Library updated (format v{version}) \u2014 restart Kodi to load"
+                xbmc.log(f"[jellykodi] {msg}", xbmc.LOGINFO)
+                xbmcgui.Dialog().notification(
+                    "JellyKodi", msg, xbmcgui.NOTIFICATION_INFO, 5000, False
+                )
+                return
+            xbmc.executebuiltin("UpdateLibrary(video)")
+            _refresh_visible_container()
+            msg = f"Library updated (format v{version}, {items:,} items)"
+            xbmc.log(f"[jellykodi] {msg}; triggered UpdateLibrary(video)", xbmc.LOGINFO)
+            xbmcgui.Dialog().notification(
+                "JellyKodi", msg, xbmcgui.NOTIFICATION_INFO, 5000, False
+            )
+        elif kind == "failed":
+            attempts = int(notice.get("attempts") or 0)
+            reason = str(notice.get("reason") or "")
+            xbmc.log(
+                f"[jellykodi] library format upgrade failed after {attempts} tries: {reason}",
+                xbmc.LOGWARNING,
+            )
+            msg = f"Library update failed after {attempts} tries; keeping current library"
+            xbmcgui.Dialog().notification(
+                "JellyKodi", msg, xbmcgui.NOTIFICATION_WARNING, 5000, False
+            )
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] library upgrade notify failed: {exc}", xbmc.LOGWARNING)
+
+
+def _process_status_notifications(st: dict, state: dict) -> None:
+    """Process library sync and format-upgrade notifications from a STATUS payload."""
+    cur_pid = st.get("pid")
+    if cur_pid is not None and cur_pid != state.get("seen_daemon_pid"):
+        state["seen_daemon_pid"] = cur_pid
+        state["seen_library_upgrade_gen"] = 0
+
+    cur_gen = int(st.get("library_gen") or 0)
+    cur_full = st.get("last_full_sync")
+    cur_restart = bool(st.get("needs_restart"))
+    cur_upgrade_gen = int(st.get("library_upgrade_gen") or 0)
+    upgrade_notice = st.get("library_upgrade_notice")
+
+    if cur_upgrade_gen > state.get("seen_library_upgrade_gen", 0) and isinstance(
+        upgrade_notice, dict
+    ):
+        state["seen_library_upgrade_gen"] = cur_upgrade_gen
+        state["seen_library_gen"] = cur_gen
+        state["seen_full_sync"] = cur_full
+        state["seen_needs_restart"] = cur_restart
+        _handle_library_upgrade_notice(upgrade_notice, cur_restart)
+        return
+
+    if state.get("seen_library_gen") is None:
+        state["seen_library_gen"] = cur_gen
+        state["seen_full_sync"] = cur_full
+        state["seen_needs_restart"] = cur_restart
+    else:
+        restart_flipped = cur_restart and not state.get("seen_needs_restart", False)
+        gen_changed = cur_gen != state["seen_library_gen"]
+        full_changed = bool(cur_full and cur_full != state.get("seen_full_sync"))
+        if restart_flipped or gen_changed or full_changed:
+            is_full = full_changed or restart_flipped
+            state["seen_library_gen"] = cur_gen
+            state["seen_full_sync"] = cur_full
+            state["seen_needs_restart"] = cur_restart
+            _notify_kodi_library_updated(
+                full_sync=is_full,
+                items=int(st.get("library_items") or 0),
+                needs_restart=cur_restart,
+            )
+        elif not cur_restart:
+            state["seen_needs_restart"] = False
+
+
 def daemon_pid_path() -> str:
     return os.path.join(profile(), "jellykodi.pid")
 
@@ -897,9 +978,13 @@ def run_service() -> None:
     monitor = UpNextMonitor()
     widgets_primed = False
     pid_registered = False
-    seen_library_gen = None
-    seen_full_sync = None
-    seen_needs_restart = False
+    notif_state = {
+        "seen_library_gen": None,
+        "seen_full_sync": None,
+        "seen_needs_restart": False,
+        "seen_daemon_pid": None,
+        "seen_library_upgrade_gen": 0,
+    }
     seen_widget_gen = None
     force_widget_refresh = True
     next_prime_attempt = 0.0
@@ -935,12 +1020,12 @@ def run_service() -> None:
                 pid_registered = True
             # Capture library baseline before widget prime (which can block up to 90s)
             # so a sync that finishes during startup still triggers refresh + notification.
-            if seen_library_gen is None:
+            if notif_state["seen_library_gen"] is None:
                 st0 = daemon_status()
                 if st0 is not None:
-                    seen_library_gen = int(st0.get("library_gen") or 0)
-                    seen_full_sync = st0.get("last_full_sync")
-                    seen_needs_restart = bool(st0.get("needs_restart"))
+                    notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
+                    notif_state["seen_full_sync"] = st0.get("last_full_sync")
+                    notif_state["seen_needs_restart"] = bool(st0.get("needs_restart"))
                     seen_widget_gen = int(st0.get("widget_gen") or 0)
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
@@ -1082,29 +1167,7 @@ def run_service() -> None:
             if _tick % 3 == 0 and not player.isPlayingVideo():
                 st = daemon_status()
                 if st is not None:
-                    cur_gen = int(st.get("library_gen") or 0)
-                    cur_full = st.get("last_full_sync")
-                    cur_restart = bool(st.get("needs_restart"))
-                    if seen_library_gen is None:
-                        seen_library_gen = cur_gen
-                        seen_full_sync = cur_full
-                        seen_needs_restart = cur_restart
-                    else:
-                        restart_flipped = cur_restart and not seen_needs_restart
-                        gen_changed = cur_gen != seen_library_gen
-                        full_changed = bool(cur_full and cur_full != seen_full_sync)
-                        if restart_flipped or gen_changed or full_changed:
-                            is_full = full_changed or restart_flipped
-                            seen_library_gen = cur_gen
-                            seen_full_sync = cur_full
-                            seen_needs_restart = cur_restart
-                            _notify_kodi_library_updated(
-                                full_sync=is_full,
-                                items=int(st.get("library_items") or 0),
-                                needs_restart=cur_restart,
-                            )
-                        elif not cur_restart:
-                            seen_needs_restart = False
+                    _process_status_notifications(st, notif_state)
                     # A stop fast path may publish after the first widget read was
                     # served. Refresh once more when its generation advances.
                     cur_widget_gen = int(st.get("widget_gen") or 0)
