@@ -375,18 +375,29 @@ pub async fn dispatch(
         let (canonical_id, aliases, map_path, _map_guard) =
             resolve_userdata_aliases(state, item_id).await?;
         client.mark_played(item_id).await?;
-        // Re-read sibling aliases after mark_played so concurrent reconcile_siblings
-        // updates during the HTTP request are included in the concurrency check and clear.
-        let (canonical_id, aliases) = match map_path {
-            Some(path) => match refresh_userdata_aliases(path, item_id).await {
-                Ok(refreshed) => refreshed,
+        // Re-read sibling aliases after mark_played and merge them into the initial set so
+        // concurrent reconcile_siblings additions or removals during the HTTP request cannot
+        // drop either old or newly merged IDs from the concurrency check and clear.
+        let mut aliases = aliases;
+        if let Some(path) = map_path {
+            match refresh_userdata_aliases(path, item_id).await {
+                Ok((refreshed_canon, refreshed_aliases)) => {
+                    if refreshed_canon != canonical_id
+                        && !aliases.iter().any(|a| a == &refreshed_canon)
+                    {
+                        aliases.push(refreshed_canon);
+                    }
+                    for alias in refreshed_aliases {
+                        if alias != canonical_id && !aliases.iter().any(|a| a == &alias) {
+                            aliases.push(alias);
+                        }
+                    }
+                }
                 Err(e) => {
                     warn!(item_id, "failed to refresh userdata aliases after PLAYED: {e}");
-                    (canonical_id, aliases)
                 }
-            },
-            None => (canonical_id, aliases),
-        };
+            }
+        }
         let _guard = state.userdata_lock.lock().await;
         if !state.library_transition_pending() && client.account_key_matches(&admitted_key) {
             let mut concurrent = state.is_local_userdata_in_flight(&canonical_id).await
