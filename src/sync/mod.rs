@@ -1511,6 +1511,7 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
     let mut format_upgrade = FormatUpgradeState::default();
+    let mut logged_initial_idle_check = false;
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
@@ -2392,6 +2393,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 break;
                             }
                         }
+                    }
+                    if !logged_initial_idle_check
+                        && format_upgrade.checked
+                        && !state.is_playing()
+                        && !state.has_pending_resync()
+                        && retry_ready
+                        && !recovery_pending
+                        && !identity_unresolved
+                        && !force_identity_rebuild
+                    {
+                        logged_initial_idle_check = true;
+                        info!("sync worker completed initial idle check");
                     }
                 }
             }

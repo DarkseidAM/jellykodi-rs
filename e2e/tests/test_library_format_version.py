@@ -85,6 +85,9 @@ def _seed_library(repo_root, kodi_home, base_url: str) -> tuple[str, dict[str, i
     return last_full_sync, table_counts(live_db(kodi_home))
 
 
+IDLE_CHECK_LOG_MARKER = "sync worker completed initial idle check"
+
+
 def _assert_no_upgrade_on_restart(
     repo_root,
     kodi_home,
@@ -95,29 +98,28 @@ def _assert_no_upgrade_on_restart(
     expected_log_marker: str,
 ) -> None:
     """Restart the sidecar and verify no automatic format upgrade runs."""
+    log_path = kodi_home.profile / "daemon.log"
+    before_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+    classification_baseline = before_text.count(expected_log_marker)
+    idle_baseline = before_text.count(IDLE_CHECK_LOG_MARKER)
     sc = build_sidecar(repo_root=repo_root, kodi_home=kodi_home, fake_base_url=base_url)
-    baseline = (
-        sc.log_path.read_text(errors="replace").count(expected_log_marker)
-        if sc.log_path.exists()
-        else 0
-    )
     try:
         sc.wait_ready()
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
-            assert sc.is_running(), f"sidecar exited before format check\n{sc.log_tail()}"
-            count = (
-                sc.log_path.read_text(errors="replace").count(expected_log_marker)
-                if sc.log_path.exists()
-                else 0
-            )
-            if count > baseline:
+            assert sc.is_running(), f"sidecar exited before format check\n{sc._log_tail()}"
+            text = sc.log_path.read_text(errors="replace") if sc.log_path.exists() else ""
+            if (
+                text.count(expected_log_marker) > classification_baseline
+                and text.count(IDLE_CHECK_LOG_MARKER) > idle_baseline
+            ):
                 break
             time.sleep(0.1)
         else:
             raise AssertionError(
-                f"timed out waiting for format-check log marker {expected_log_marker!r}\n"
-                f"{sc.log_tail()}"
+                f"timed out waiting for format-check log marker {expected_log_marker!r} "
+                f"and idle-check marker {IDLE_CHECK_LOG_MARKER!r}\n"
+                f"{sc._log_tail()}"
             )
         status = sc.send("STATUS")
         assert status["online"] is True
