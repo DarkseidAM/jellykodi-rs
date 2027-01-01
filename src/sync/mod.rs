@@ -3528,8 +3528,6 @@ async fn apply_kodisync(
                                 let _guard = state.userdata_lock.lock().await;
                                 if state.is_local_userdata_in_flight(pid).await
                                     || state.is_local_userdata_in_flight(id).await
-                                    || state.has_unsent_local_userdata(pid)
-                                    || state.has_unsent_local_userdata(id)
                                     || state.userdata_epoch() != ud_epoch
                                 {
                                     record_err(JellyError::Other(format!(
@@ -3537,12 +3535,24 @@ async fn apply_kodisync(
                                     )));
                                     continue;
                                 }
+                                let protect_unsent = state.has_unsent_local_userdata(pid)
+                                    || state.has_unsent_local_userdata(id);
+                                if protect_unsent {
+                                    info!(
+                                        item = %pid,
+                                        "preserving unsent local playback on delta primary refresh"
+                                    );
+                                }
                                 let videos_v = videos.clone();
                                 let map_v = map_path.clone();
                                 let pid_owned = pid.to_string();
                                 let res = tokio::task::spawn_blocking(move || -> Result<()> {
                                     refresh_item_versions(&videos_v, &map_v, &primary)?;
-                                    apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
+                                    if protect_unsent {
+                                        Ok(())
+                                    } else {
+                                        apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
+                                    }
                                 })
                                 .await
                                 .map_err(|e| JellyError::Other(format!("version join: {e}")))
@@ -3566,11 +3576,18 @@ async fn apply_kodisync(
                     }
                     continue;
                 }
-                if let Err(e) =
-                    apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await
-                {
-                    record_err(e);
-                    continue;
+                match apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await {
+                    Ok(UserDataGuardOutcome::Applied) => {}
+                    Ok(UserDataGuardOutcome::ProtectedUnsent) => {
+                        info!(
+                            item = %id,
+                            "preserving unsent local playback while applying delta metadata"
+                        );
+                    }
+                    Err(e) => {
+                        record_err(e);
+                        continue;
+                    }
                 }
                 let known = match map_lookup(&map_path, id).await {
                     Ok(row) => row.is_some(),
@@ -3624,14 +3641,21 @@ async fn apply_kodisync(
                                         let _guard = state.userdata_lock.lock().await;
                                         if state.is_local_userdata_in_flight(&mapped_sib).await
                                             || state.is_local_userdata_in_flight(id).await
-                                            || state.has_unsent_local_userdata(&mapped_sib)
-                                            || state.has_unsent_local_userdata(id)
                                             || state.userdata_epoch() != ud_epoch
                                         {
                                             record_err(JellyError::Other(format!(
                                                 "delta sibling {mapped_sib} userdata superseded by local playback"
                                             )));
                                             continue;
+                                        }
+                                        let protect_unsent =
+                                            state.has_unsent_local_userdata(&mapped_sib)
+                                                || state.has_unsent_local_userdata(id);
+                                        if protect_unsent {
+                                            info!(
+                                                item = %mapped_sib,
+                                                "preserving unsent local playback on delta sibling refresh"
+                                            );
                                         }
                                         let videos_v = videos.clone();
                                         let map_v = map_path.clone();
@@ -3640,6 +3664,9 @@ async fn apply_kodisync(
                                         let res = tokio::task::spawn_blocking(
                                             move || -> Result<()> {
                                                 refresh_item_versions(&videos_v, &map_v, &primary)?;
+                                                if protect_unsent {
+                                                    return Ok(());
+                                                }
                                                 let ud_src = if item_ud.user_data.is_some() {
                                                     &item_ud
                                                 } else {
@@ -3965,6 +3992,12 @@ fn related_userdata_ids(
     ids
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserDataGuardOutcome {
+    Applied,
+    ProtectedUnsent,
+}
+
 async fn apply_userdata_guarded(
     state: &Arc<AppState>,
     videos: &std::path::Path,
@@ -3972,7 +4005,7 @@ async fn apply_userdata_guarded(
     target_id: &str,
     item: &JellyfinItem,
     expected_epoch: u64,
-) -> Result<()> {
+) -> Result<UserDataGuardOutcome> {
     let related = related_userdata_ids(map_path, target_id, item);
     let _guard = state.userdata_lock.lock().await;
     let mut alias_in_flight = false;
@@ -3984,13 +4017,15 @@ async fn apply_userdata_guarded(
         }
         if state.has_unsent_local_userdata(id) {
             alias_unsent = true;
-            break;
         }
     }
-    if alias_in_flight || alias_unsent || state.userdata_epoch() != expected_epoch {
+    if alias_in_flight || state.userdata_epoch() != expected_epoch {
         return Err(JellyError::Other(format!(
             "delta userdata for {target_id} superseded by local playback"
         )));
+    }
+    if alias_unsent {
+        return Ok(UserDataGuardOutcome::ProtectedUnsent);
     }
     let videos_pb = videos.to_path_buf();
     let map_pb = map_path.to_path_buf();
@@ -4001,7 +4036,7 @@ async fn apply_userdata_guarded(
     })
     .await
     .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
-    Ok(())
+    Ok(UserDataGuardOutcome::Applied)
 }
 
 async fn ensure_parent_seasons<F, Fut>(
@@ -8609,13 +8644,13 @@ mod tests {
         let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
             let conn = rusqlite::Connection::open(path).unwrap();
             conn.execute_batch(
-                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, playCount INTEGER, lastPlayed TEXT);
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
                  CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
                  CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO files (idFile, playCount, lastPlayed) VALUES (1, ?1, ?2)",
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'movie.mkv', ?1, ?2)",
                 rusqlite::params![play_count, last_played],
             )
             .unwrap();
@@ -8714,7 +8749,12 @@ mod tests {
             &stale_item,
             delta_epoch,
         ));
-        assert!(delta_res.is_err(), "stale delta must not overwrite unsent stop");
+        assert_eq!(
+            delta_res.unwrap(),
+            UserDataGuardOutcome::ProtectedUnsent,
+            "stale delta must protect unsent stop without failing delta processing"
+        );
+        assert!(app_state.has_unsent_local_userdata("m1"));
 
         let retry_epoch_before = app_state.userdata_epoch();
         init_video(&staging_video, Some(0), None);
@@ -8754,6 +8794,22 @@ mod tests {
                 .local_userdata_ids_to_rebase(after_confirm_epoch)
                 .is_empty()
         );
+
+        // Equivalent alias markers are cleared together on confirmation.
+        app_state.record_local_userdata_write("alias1", false);
+        assert!(app_state.has_unsent_local_userdata("alias1"));
+        app_state.record_local_userdata_write_with_aliases(
+            "m1",
+            &["alias1".to_string()],
+            true,
+        );
+        assert!(!app_state.has_unsent_local_userdata("alias1"));
+        assert!(!app_state.has_unsent_local_userdata("m1"));
+
+        // Unmapped item write returns Ok(false) so IPC never records an unsent marker.
+        let skipped = schema::apply_playback(&live_video, &live_map, "missing-item", 120.0, 600.0)
+            .unwrap();
+        assert!(!skipped);
     }
 
     #[tokio::test]
@@ -8768,19 +8824,18 @@ mod tests {
         let staging_map = dir.path().join("map.staging.db");
 
         let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
-            let conn = rusqlite::Connection::open(path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, playCount INTEGER, lastPlayed TEXT);
-                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
-                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            let (conn, _) = open_staging_db(path, None).unwrap();
+            conn.execute(
+                "INSERT INTO path (idPath, strPath) VALUES (1, 'http://example.invalid/')",
+                [],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO files (idFile, playCount, lastPlayed) VALUES (1, ?1, ?2)",
+                "INSERT INTO files (idFile, idPath, strFilename, playCount, lastPlayed) VALUES (1, 1, 'primary1.mkv', ?1, ?2)",
                 rusqlite::params![play_count, last_played],
             )
             .unwrap();
-            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+            conn.execute("INSERT INTO movie (idMovie, idFile, c00) VALUES (10, 1, 'Primary')", [])
                 .unwrap();
         };
         let init_map = |path: &Path| {
@@ -8844,13 +8899,14 @@ mod tests {
             item_type: Some("Movie".into()),
             change_type: Some("UserDataChanged".into()),
         }];
-        let err = apply_kodisync(&client, &cfg, &app_state, &queue_items)
-            .await
-            .expect_err("stale alternate KodiSync delta must not overwrite unsent primary playback");
+        let res = apply_kodisync(&client, &cfg, &app_state, &queue_items).await;
         assert!(
-            err.to_string()
-                .contains("delta primary primary1 userdata superseded by local playback"),
-            "expected alternate-primary guard error, got: {err}"
+            res.is_ok(),
+            "stale alternate KodiSync delta must preserve unsent playback without failing delta_sync: {res:?}"
+        );
+        assert!(
+            app_state.has_unsent_local_userdata("primary1"),
+            "unsent marker must remain set after protected delta"
         );
         server.abort();
 

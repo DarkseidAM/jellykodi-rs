@@ -540,6 +540,15 @@ impl AppState {
     }
 
     pub fn record_local_userdata_write(&self, item_id: &str, stopped_ok: bool) {
+        self.record_local_userdata_write_with_aliases(item_id, &[], stopped_ok);
+    }
+
+    pub fn record_local_userdata_write_with_aliases(
+        &self,
+        item_id: &str,
+        aliases: &[String],
+        stopped_ok: bool,
+    ) {
         if item_id.is_empty() {
             return;
         }
@@ -554,6 +563,9 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner());
         if stopped_ok {
             unsent.remove(item_id);
+            for alias in aliases {
+                unsent.remove(alias);
+            }
         } else {
             unsent.insert(item_id.to_string());
         }

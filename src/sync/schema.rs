@@ -3658,19 +3658,36 @@ fn resolve_file_id(conn: &Connection, map_path: &Path, jellyfin_id: &str) -> Res
     Ok(None)
 }
 
+/// Resolve a Jellyfin item ID (or sibling alias) to the canonical mapped item ID.
+pub fn canonical_mapped_id(map_path: &Path, jellyfin_id: &str) -> Result<Option<String>> {
+    if MapDb::lookup(map_path, jellyfin_id)?.is_some() {
+        return Ok(Some(jellyfin_id.to_string()));
+    }
+    MapDb::lookup_sibling(map_path, jellyfin_id)
+}
+
 pub fn apply_item_userdata(
     videos: &Path,
     map_path: &Path,
     jellyfin_id: &str,
     item: &JellyfinItem,
 ) -> Result<()> {
+    apply_item_userdata_checked(videos, map_path, jellyfin_id, item).map(|_| ())
+}
+
+pub fn apply_item_userdata_checked(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    item: &JellyfinItem,
+) -> Result<bool> {
     if item.user_data.is_none() || !videos.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
     let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let (play_count, last_played, pos) = userdata(item);
     let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
@@ -3690,7 +3707,7 @@ pub fn apply_item_userdata(
         )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn apply_playback(
@@ -3699,7 +3716,7 @@ pub fn apply_playback(
     jellyfin_id: &str,
     pos_secs: f64,
     duration_secs: f64,
-) -> Result<()> {
+) -> Result<bool> {
     apply_playback_inner(videos, map_path, jellyfin_id, pos_secs, duration_secs, true)
 }
 
@@ -3709,7 +3726,7 @@ pub fn apply_playback_without_increment(
     jellyfin_id: &str,
     pos_secs: f64,
     duration_secs: f64,
-) -> Result<()> {
+) -> Result<bool> {
     apply_playback_inner(
         videos,
         map_path,
@@ -3727,18 +3744,18 @@ fn apply_playback_inner(
     pos_secs: f64,
     duration_secs: f64,
     allow_increment: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !videos.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
     let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
-    if played {
+    let applied = if played {
         let sql = if allow_increment {
             "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1"
         } else {
@@ -3749,6 +3766,7 @@ fn apply_playback_inner(
             "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
             params![file_id],
         )?;
+        true
     } else if pos_secs > 0.0 {
         tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
@@ -3762,9 +3780,12 @@ fn apply_playback_inner(
             "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
             params![file_id, pos_secs, duration_secs],
         )?;
-    }
+        true
+    } else {
+        false
+    };
     tx.commit()?;
-    Ok(())
+    Ok(applied)
 }
 
 /// Copy exact local playback state (`files.playCount`, `files.lastPlayed`, and

@@ -940,20 +940,25 @@ async fn handle_event_inner(
                                 "skipping local stop write during transition or superseded account"
                             );
                         } else if let Some(paths) = s.library_paths.read().await.clone()
-                            && let Some(written_id) = apply_stop_local_update(StopLocalUpdate {
-                                kodi_db_dir: &paths.kodi_db_dir,
-                                map_db_path: &paths.map_db_path,
-                                item_id: &iid,
-                                pos,
-                                duration,
-                                stopped_ok,
-                                fetched_item,
-                                admitted_account_key: &admitted_key,
-                                admitted_library_server_id: task_server_id.as_deref(),
-                            })
-                            .await
+                            && let Some((written_id, aliases)) =
+                                apply_stop_local_update(StopLocalUpdate {
+                                    kodi_db_dir: &paths.kodi_db_dir,
+                                    map_db_path: &paths.map_db_path,
+                                    item_id: &iid,
+                                    pos,
+                                    duration,
+                                    stopped_ok,
+                                    fetched_item,
+                                    admitted_account_key: &admitted_key,
+                                    admitted_library_server_id: task_server_id.as_deref(),
+                                })
+                                .await
                         {
-                            s.record_local_userdata_write(&written_id, stopped_ok);
+                            s.record_local_userdata_write_with_aliases(
+                                &written_id,
+                                &aliases,
+                                stopped_ok,
+                            );
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
@@ -1024,7 +1029,9 @@ pub struct StopLocalUpdate<'a> {
     pub admitted_library_server_id: Option<&'a str>,
 }
 
-pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> Option<String> {
+pub async fn apply_stop_local_update(
+    update: StopLocalUpdate<'_>,
+) -> Option<(String, Vec<String>)> {
     let StopLocalUpdate {
         kodi_db_dir,
         map_db_path,
@@ -1041,7 +1048,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> Option<Stri
     let iid_db = item_id.to_string();
     let admitted_account_key = admitted_account_key.to_string();
     let admitted_library_server_id = admitted_library_server_id.map(str::to_string);
-    tokio::task::spawn_blocking(move || -> Option<String> {
+    tokio::task::spawn_blocking(move || -> Option<(String, Vec<String>)> {
         let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
             Ok(guard) => guard,
             Err(e) => {
@@ -1103,29 +1110,31 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> Option<Stri
                 return None;
             }
         };
+        let mut aliases = vec![iid_db.clone()];
         let target_id = if crate::sync::schema::MapDb::lookup(&map_path, &iid_db)
             .ok()
             .flatten()
             .is_some()
         {
-            iid_db
+            iid_db.clone()
         } else if let Some(ref item) = fetched_item {
-            crate::jellyfin::sibling_version_ids(&iid_db, Some(item), &[])
-                .into_iter()
+            let sibs = crate::jellyfin::sibling_version_ids(&iid_db, Some(item), &[]);
+            aliases.extend(sibs.iter().cloned());
+            sibs.into_iter()
                 .find(|sib| {
                     crate::sync::schema::MapDb::lookup(&map_path, sib)
                         .ok()
                         .flatten()
                         .is_some()
                 })
-                .unwrap_or(iid_db)
+                .unwrap_or_else(|| iid_db.clone())
         } else {
-            iid_db
+            iid_db.clone()
         };
         let res = if let Some(ref item) = fetched_item
             && item.user_data.is_some()
         {
-            crate::sync::schema::apply_item_userdata(&videos, &map_path, &target_id, item)
+            crate::sync::schema::apply_item_userdata_checked(&videos, &map_path, &target_id, item)
         } else if stopped_ok {
             crate::sync::schema::apply_playback_without_increment(
                 &videos, &map_path, &target_id, pos, duration,
@@ -1133,11 +1142,22 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> Option<Stri
         } else {
             crate::sync::schema::apply_playback(&videos, &map_path, &target_id, pos, duration)
         };
-        if let Err(e) = res {
-            warn!("local playback update failed: {e}");
-            None
-        } else {
-            Some(target_id)
+        match res {
+            Ok(true) => {
+                let canonical_id = crate::sync::schema::canonical_mapped_id(&map_path, &target_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| target_id.clone());
+                if canonical_id != target_id {
+                    aliases.push(target_id);
+                }
+                Some((canonical_id, aliases))
+            }
+            Ok(false) => None,
+            Err(e) => {
+                warn!("local playback update failed: {e}");
+                None
+            }
         }
     })
     .await
