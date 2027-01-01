@@ -3386,7 +3386,16 @@ async fn delta_sync(
             }
             let targeted = state.take_pending_userdata_refreshes();
             if !targeted.is_empty() {
-                let videos = find_or_create_myvideos_path(&cfg.kodi_db_dir)?;
+                let videos = match find_or_create_myvideos_path(&cfg.kodi_db_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for id in targeted {
+                            state.queue_userdata_refresh(&id);
+                        }
+                        state.mark_delta_pending();
+                        return Err(e);
+                    }
+                };
                 let mut retry_any = false;
                 for id in targeted {
                     let ud_epoch = state.userdata_epoch();

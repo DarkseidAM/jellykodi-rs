@@ -932,6 +932,7 @@ impl AppState {
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
         let (
+            needs_restart,
             library_upgrade_notice,
             library_upgrade_gen,
             library_upgrade_pending,
@@ -940,7 +941,13 @@ impl AppState {
             library_gen,
         ) = {
             let guard = self.library_upgrade_notice.read().await;
+            // Read `needs_restart` before `library_upgrade_pending` (both SeqCst)
+            // under the notice read lock so a snapshot that observes `needs_restart`
+            // set during an upgrade also sees `library_upgrade_pending == true` or
+            // the completed upgrade notice.
+            let needs_restart = self.needs_restart.load(Ordering::SeqCst);
             (
+                needs_restart,
                 guard.clone(),
                 self.library_upgrade_gen.load(Ordering::SeqCst),
                 self.library_upgrade_pending.load(Ordering::SeqCst),
@@ -960,7 +967,7 @@ impl AppState {
             library_upgrade_gen,
             library_upgrade_notice,
             library_upgrade_pending,
-            needs_restart: self.needs_restart.load(Ordering::SeqCst),
+            needs_restart,
         }
     }
 
@@ -2651,5 +2658,19 @@ mod tests {
         let after_fail = state.status_snapshot().await;
         assert_eq!(after_fail.library_upgrade_gen, 2);
         assert_eq!(after_fail.library_upgrade_notice, Some(failed));
+        assert!(!after_fail.library_upgrade_pending);
+
+        // Coherent snapshot across upgrade start + restart flag.
+        state.set_library_upgrade_pending(true);
+        state.needs_restart.store(true, Ordering::SeqCst);
+        let during_upgrade = state.status_snapshot().await;
+        assert!(during_upgrade.library_upgrade_pending);
+        assert!(during_upgrade.needs_restart);
+
+        // Manual clear resets pending flag while preserving needs_restart.
+        state.set_library_upgrade_pending(false);
+        let after_clear = state.status_snapshot().await;
+        assert!(!after_clear.library_upgrade_pending);
+        assert!(after_clear.needs_restart);
     }
 }
