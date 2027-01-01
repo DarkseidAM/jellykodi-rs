@@ -8813,7 +8813,7 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
                 let body = if first_line.contains("/Items/alt1") {
-                    r#"{"Id":"alt1","Name":"Alt","Type":"Movie","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
+                    r#"{"Id":"alt1","Name":"Alt","Type":"Movie","PrimaryVersionId":"primary1","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
                 } else {
                     r#"{"Id":"primary1","Name":"Primary","Type":"Movie","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
                 };
@@ -8844,10 +8844,13 @@ mod tests {
             item_type: Some("Movie".into()),
             change_type: Some("UserDataChanged".into()),
         }];
-        let res = apply_kodisync(&client, &cfg, &app_state, &queue_items).await;
+        let err = apply_kodisync(&client, &cfg, &app_state, &queue_items)
+            .await
+            .expect_err("stale alternate KodiSync delta must not overwrite unsent primary playback");
         assert!(
-            res.is_err(),
-            "stale alternate KodiSync delta must not overwrite unsent primary playback"
+            err.to_string()
+                .contains("delta primary primary1 userdata superseded by local playback"),
+            "expected alternate-primary guard error, got: {err}"
         );
         server.abort();
 
