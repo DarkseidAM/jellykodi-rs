@@ -3966,6 +3966,14 @@ pub fn rewrite_art_urls_in_place(
     Ok(updated)
 }
 
+/// Manual schema/content version of the generated Kodi video DB and map DB.
+/// Bump this integer whenever the contents or schema written into the Kodi DB
+/// or map DB change in a way that requires existing libraries to rebuild.
+pub const LIBRARY_FORMAT_VERSION: u32 = 1;
+
+/// Meta key in the map DB storing the stamped [`LIBRARY_FORMAT_VERSION`].
+pub const LIBRARY_FORMAT_VERSION_META_KEY: &str = "library_format_version";
+
 pub struct MapDb;
 
 impl MapDb {
@@ -4122,6 +4130,13 @@ impl MapDb {
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
             params![delta_boundary],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+            params![
+                LIBRARY_FORMAT_VERSION_META_KEY,
+                LIBRARY_FORMAT_VERSION.to_string()
+            ],
         )?;
         if sibling_map_complete {
             tx.execute(
@@ -6185,6 +6200,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(primary, "jf1");
+    }
+
+    #[test]
+    fn rebuild_and_finalize_stamps_library_format_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let rows = vec![MapEntry {
+            jellyfin_id: "jf1".into(),
+            kind: "movie".into(),
+            kodi_id: 7,
+            file_id: 9,
+        }];
+
+        MapDb::rebuild_and_finalize(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+
+        assert_eq!(
+            MapDb::get_meta_strict(&map_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some(LIBRARY_FORMAT_VERSION.to_string())
+        );
+    }
+
+    #[test]
+    fn stage_map_rebuild_preserves_live_version_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let live_path = temp.path().join("map.db");
+        let staging_path = temp.path().join("map.db.staging");
+
+        MapDb::set_meta(&live_path, LIBRARY_FORMAT_VERSION_META_KEY, "0").unwrap();
+
+        let rows = vec![MapEntry {
+            jellyfin_id: "jf1".into(),
+            kind: "movie".into(),
+            kodi_id: 7,
+            file_id: 9,
+        }];
+        let plan = MapRebuildPlan {
+            publication_id: "pub-1",
+            count: 1,
+            rows: &rows,
+            siblings: &[],
+            sibling_map_complete: false,
+            delta_boundary: "2026-01-01T00:00:00Z",
+            identity: None,
+        };
+
+        stage_map_rebuild(&live_path, &staging_path, &plan).unwrap();
+
+        // New version is written only to staging; live stays at "0" until published.
+        assert_eq!(
+            MapDb::get_meta_strict(&staging_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some(LIBRARY_FORMAT_VERSION.to_string())
+        );
+        assert_eq!(
+            MapDb::get_meta_strict(&live_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some("0".to_string())
+        );
     }
 
     #[test]
