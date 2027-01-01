@@ -372,8 +372,21 @@ pub async fn dispatch(
         let item_id = id.trim();
         let admitted_key = client.account_key();
         let played_epoch_before = state.userdata_epoch();
-        let (canonical_id, aliases, _map_guard) = resolve_userdata_aliases(state, item_id).await?;
+        let (canonical_id, aliases, map_path, _map_guard) =
+            resolve_userdata_aliases(state, item_id).await?;
         client.mark_played(item_id).await?;
+        // Re-read sibling aliases after mark_played so concurrent reconcile_siblings
+        // updates during the HTTP request are included in the concurrency check and clear.
+        let (canonical_id, aliases) = match map_path {
+            Some(path) => match refresh_userdata_aliases(path, item_id).await {
+                Ok(refreshed) => refreshed,
+                Err(e) => {
+                    warn!(item_id, "failed to refresh userdata aliases after PLAYED: {e}");
+                    (canonical_id, aliases)
+                }
+            },
+            None => (canonical_id, aliases),
+        };
         let _guard = state.userdata_lock.lock().await;
         if !state.library_transition_pending() && client.account_key_matches(&admitted_key) {
             let mut concurrent = state.is_local_userdata_in_flight(&canonical_id).await
@@ -1073,27 +1086,53 @@ pub struct StopLocalUpdate<'a> {
     pub admitted_library_server_id: Option<&'a str>,
 }
 
+fn read_userdata_aliases(map_path: &Path, item_id: &str) -> Result<(String, Vec<String>)> {
+    let mut aliases = vec![item_id.to_string()];
+    let canon = crate::sync::schema::canonical_mapped_id(map_path, item_id)?
+        .unwrap_or_else(|| item_id.to_string());
+    let extra = crate::sync::schema::MapDb::sibling_ids(map_path, &canon)?;
+    aliases.extend(extra);
+    Ok((canon, aliases))
+}
+
+async fn refresh_userdata_aliases(
+    map_path: std::path::PathBuf,
+    item_id: &str,
+) -> Result<(String, Vec<String>)> {
+    let item_owned = item_id.to_string();
+    tokio::task::spawn_blocking(move || read_userdata_aliases(&map_path, &item_owned))
+        .await
+        .map_err(|e| {
+            crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}"))
+        })?
+}
+
 async fn resolve_userdata_aliases(
     state: &Arc<AppState>,
     item_id: &str,
-) -> Result<(String, Vec<String>, Option<std::fs::File>)> {
-    let mut aliases = vec![item_id.to_string()];
+) -> Result<(
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
     let Some(paths) = state.library_paths.read().await.clone() else {
-        return Ok((item_id.to_string(), aliases, None));
+        return Ok((item_id.to_string(), vec![item_id.to_string()], None, None));
     };
     let map_path = paths.map_db_path;
+    let map_path_for_task = map_path.clone();
     let item_owned = item_id.to_string();
-    let (canon, extra, map_guard) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let map_guard = crate::sync::schema::acquire_map_read_guard(&map_path)?;
-        let canon = crate::sync::schema::canonical_mapped_id(&map_path, &item_owned)?
-            .unwrap_or_else(|| item_owned.clone());
-        let extra = crate::sync::schema::MapDb::sibling_ids(&map_path, &canon)?;
-        Ok((canon, extra, map_guard))
-    })
-    .await
-    .map_err(|e| crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}")))??;
-    aliases.extend(extra);
-    Ok((canon, aliases, Some(map_guard)))
+    let ((canon, aliases), map_guard) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let map_guard = crate::sync::schema::acquire_map_read_guard(&map_path_for_task)?;
+            let resolved = read_userdata_aliases(&map_path_for_task, &item_owned)?;
+            Ok((resolved, map_guard))
+        })
+        .await
+        .map_err(|e| {
+            crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}"))
+        })??;
+    Ok((canon, aliases, Some(map_path), Some(map_guard)))
 }
 
 #[derive(Debug, Clone)]
