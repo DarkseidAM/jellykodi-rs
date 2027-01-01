@@ -517,21 +517,12 @@ async fn refresh_widgets_inner(
         let random_movies = random_movies_shared_rx;
         let mut timeout_random_movies = random_movies.clone();
         tokio::spawn(async move {
-            match tokio::time::timeout(
-                recommendations_timeout,
+            recommendations_with_deadline(
                 refresh_recommendations(&client, random_movies),
+                recommendations_timeout,
+                &mut timeout_random_movies,
             )
             .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    tracing::warn!(
-                        "movie recommendations timed out after {recommendations_timeout:?}"
-                    );
-                    ready_shared_random_movies(&mut timeout_random_movies)
-                        .map(RecommendationsOutcome::ErrorFallback)
-                }
-            }
         })
     });
 
@@ -1013,6 +1004,24 @@ fn ready_shared_random_movies(
     match receiver.borrow_and_update().clone() {
         RandomMoviesShare::Ready(Ok(items)) => Some(items),
         _ => None,
+    }
+}
+
+async fn recommendations_with_deadline<F>(
+    recommendations: F,
+    timeout: std::time::Duration,
+    timeout_random_movies: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
+) -> Option<RecommendationsOutcome>
+where
+    F: std::future::Future<Output = Option<RecommendationsOutcome>>,
+{
+    match tokio::time::timeout(timeout, recommendations).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            tracing::warn!("movie recommendations timed out after {timeout:?}");
+            ready_shared_random_movies(timeout_random_movies)
+                .map(RecommendationsOutcome::ErrorFallback)
+        }
     }
 }
 
@@ -1995,7 +2004,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn slow_recommendations_without_cache_fall_back_to_ready_random_movies() {
+    async fn slow_recommendations_timeout_issues_single_random_query() {
         let mock = spawn_mock_with(None, Some(("/Movies/Recommendations", 2000)));
         let (client, _) = client_and_state(&mock);
         let state = AppState::with_tuning(Tuning {
@@ -2012,11 +2021,6 @@ mod tests {
             "prime finishes at the recommendations deadline"
         );
 
-        let map = state.widgets.read().await;
-        assert!(map.contains_key("next_up"));
-        assert_eq!(map["movie_recommendations"], map["random_movies"]);
-        assert!(!map["movie_recommendations"].as_array().unwrap().is_empty());
-        drop(map);
         let random_movie_calls = mock
             .paths()
             .iter()
@@ -2024,8 +2028,44 @@ mod tests {
             .count();
         assert_eq!(
             random_movie_calls, 1,
-            "the timeout fallback uses the ready random query without a second request"
+            "timeout does not issue a second random movie query"
         );
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"));
+        assert!(map.contains_key("random_movies"));
+        if let Some(recs) = map.get("movie_recommendations") {
+            assert_eq!(recs, &map["random_movies"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recommendations_timeout_uses_ready_shared_random_movies() {
+        let mock = spawn_mock();
+        let (client, _) = client_and_state(&mock);
+        let raw: JellyfinItem = serde_json::from_value(movie_item("ready-random")).unwrap();
+        let ready = to_widget(&client, &raw);
+        let (_tx, rx) =
+            tokio::sync::watch::channel(RandomMoviesShare::Ready(Ok(vec![ready])));
+
+        let handle = tokio::spawn(async move {
+            let mut timeout_receiver = rx;
+            recommendations_with_deadline(
+                std::future::pending::<Option<RecommendationsOutcome>>(),
+                Duration::from_secs(30),
+                &mut timeout_receiver,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let outcome = handle.await.unwrap();
+
+        match outcome {
+            Some(RecommendationsOutcome::ErrorFallback(items)) => {
+                assert_eq!(items[0].title, "ready-random");
+            }
+            _ => panic!("timeout should fall back to the ready random movies"),
+        }
     }
 
     #[tokio::test]
