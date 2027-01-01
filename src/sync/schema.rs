@@ -3692,10 +3692,13 @@ pub fn apply_item_userdata_checked(
     let (play_count, last_played, pos) = userdata(item);
     let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let tx = conn.transaction()?;
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
         params![play_count, last_played, file_id],
     )?;
+    if updated == 0 {
+        return Ok(false);
+    }
     tx.execute(
         "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
         params![file_id],
@@ -3761,26 +3764,34 @@ fn apply_playback_inner(
         } else {
             "UPDATE files SET playCount = COALESCE(NULLIF(playCount,0),1), lastPlayed = datetime('now') WHERE idFile=?1"
         };
-        tx.execute(sql, params![file_id])?;
-        tx.execute(
-            "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![file_id],
-        )?;
-        true
+        let updated = tx.execute(sql, params![file_id])?;
+        if updated == 0 {
+            false
+        } else {
+            tx.execute(
+                "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+                params![file_id],
+            )?;
+            true
+        }
     } else if pos_secs > 0.0 {
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
             params![file_id],
         )?;
-        tx.execute(
-            "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![file_id],
-        )?;
-        tx.execute(
-            "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
-            params![file_id, pos_secs, duration_secs],
-        )?;
-        true
+        if updated == 0 {
+            false
+        } else {
+            tx.execute(
+                "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+                params![file_id],
+            )?;
+            tx.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
+                params![file_id, pos_secs, duration_secs],
+            )?;
+            true
+        }
     } else {
         false
     };

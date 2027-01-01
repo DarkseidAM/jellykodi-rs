@@ -372,8 +372,8 @@ pub async fn dispatch(
         let item_id = id.trim();
         let admitted_key = client.account_key();
         let played_epoch_before = state.userdata_epoch();
+        let (canonical_id, aliases, _map_guard) = resolve_userdata_aliases(state, item_id).await?;
         client.mark_played(item_id).await?;
-        let (canonical_id, aliases) = resolve_userdata_aliases(state, item_id).await;
         let _guard = state.userdata_lock.lock().await;
         if !state.library_transition_pending() && client.account_key_matches(&admitted_key) {
             let mut concurrent = state.is_local_userdata_in_flight(&canonical_id).await
@@ -1073,25 +1073,27 @@ pub struct StopLocalUpdate<'a> {
     pub admitted_library_server_id: Option<&'a str>,
 }
 
-async fn resolve_userdata_aliases(state: &Arc<AppState>, item_id: &str) -> (String, Vec<String>) {
+async fn resolve_userdata_aliases(
+    state: &Arc<AppState>,
+    item_id: &str,
+) -> Result<(String, Vec<String>, Option<std::fs::File>)> {
     let mut aliases = vec![item_id.to_string()];
     let Some(paths) = state.library_paths.read().await.clone() else {
-        return (item_id.to_string(), aliases);
+        return Ok((item_id.to_string(), aliases, None));
     };
     let map_path = paths.map_db_path;
     let item_owned = item_id.to_string();
-    let (canon, extra) = tokio::task::spawn_blocking(move || {
-        let canon = crate::sync::schema::canonical_mapped_id(&map_path, &item_owned)
-            .ok()
-            .flatten()
+    let (canon, extra, map_guard) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let map_guard = crate::sync::schema::acquire_map_read_guard(&map_path)?;
+        let canon = crate::sync::schema::canonical_mapped_id(&map_path, &item_owned)?
             .unwrap_or_else(|| item_owned.clone());
-        let extra = crate::sync::schema::MapDb::sibling_ids(&map_path, &canon).unwrap_or_default();
-        (canon, extra)
+        let extra = crate::sync::schema::MapDb::sibling_ids(&map_path, &canon)?;
+        Ok((canon, extra, map_guard))
     })
     .await
-    .unwrap_or_else(|_| (item_id.to_string(), Vec::new()));
+    .map_err(|e| crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}")))??;
     aliases.extend(extra);
-    (canon, aliases)
+    Ok((canon, aliases, Some(map_guard)))
 }
 
 #[derive(Debug, Clone)]
