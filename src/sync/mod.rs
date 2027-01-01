@@ -3972,13 +3972,18 @@ async fn apply_userdata_guarded(
     let related = related_userdata_ids(map_path, target_id, item);
     let _guard = state.userdata_lock.lock().await;
     let mut alias_in_flight = false;
+    let mut alias_unsent = false;
     for id in &related {
         if state.is_local_userdata_in_flight(id).await {
             alias_in_flight = true;
             break;
         }
+        if state.has_unsent_local_userdata(id) {
+            alias_unsent = true;
+            break;
+        }
     }
-    if alias_in_flight || state.userdata_epoch() != expected_epoch {
+    if alias_in_flight || alias_unsent || state.userdata_epoch() != expected_epoch {
         return Err(JellyError::Other(format!(
             "delta userdata for {target_id} superseded by local playback"
         )));
@@ -8680,9 +8685,33 @@ mod tests {
             assert_eq!(bm, (123.5, 600.0));
         }
 
-        // Case 2: Failed stop report (stopped_ok = false) survives a retry that
+        // Case 2: Failed stop report (stopped_ok = false) must be protected from
+        // a stale KodiSync delta during retry backoff AND survive a retry that
         // captures a newer userdata_epoch_before while staged DB stays stale.
         app_state.record_local_userdata_write("m1", false);
+        let delta_epoch = app_state.userdata_epoch();
+        let stale_item = JellyfinItem {
+            id: "m1".into(),
+            item_type: "Movie".into(),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let delta_res = rt.block_on(apply_userdata_guarded(
+            &app_state,
+            &live_video,
+            &live_map,
+            "m1",
+            &stale_item,
+            delta_epoch,
+        ));
+        assert!(delta_res.is_err(), "stale delta must not overwrite unsent stop");
+
         let retry_epoch_before = app_state.userdata_epoch();
         init_video(&staging_video, Some(0), None);
         init_map(&staging_map, 1);

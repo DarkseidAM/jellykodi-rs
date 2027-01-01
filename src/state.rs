@@ -586,6 +586,13 @@ impl AppState {
         out
     }
 
+    pub fn has_unsent_local_userdata(&self, item_id: &str) -> bool {
+        self.unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(item_id)
+    }
+
     pub fn clear_local_userdata_tracking(&self) {
         self.recent_local_userdata
             .lock()
