@@ -2184,29 +2184,67 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                         }
                         if proceed {
-                            match full_sync_with_options(&client, &cfg, &state, false, false, None)
-                                .await
-                            {
+                            let sync_result =
+                                full_sync_with_options(&client, &cfg, &state, false, false, None)
+                                    .await;
+                            let identity_transition = state.transition_identity_server_id().is_some()
+                                && state.library_transition_pending();
+                            if identity_transition {
+                                block_delta = true;
+                                force_identity_rebuild = true;
+                            }
+                            match sync_result {
                                 Ok(()) => {
                                     let items = *state.library_items.read().await;
                                     format_upgrade.record_success();
                                     busy_retry_pending = false;
-                                    transition_retry_at = None;
-                                    transition_retry_failures = 0;
                                     last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
                                         .ok()
                                         .flatten()
                                         .unwrap_or_else(|| Utc::now().to_rfc3339());
-                                    state
-                                        .record_library_upgrade_notice(
-                                            LibraryUpgradeNotice::Succeeded {
-                                                version: schema::LIBRARY_FORMAT_VERSION,
-                                                items,
-                                            },
-                                        )
-                                        .await;
-                                    if state.take_delta_pending() {
-                                        state.delta_notify.notify_one();
+                                    if identity_transition {
+                                        if sync_client_identity_from_map(&client, &cfg, &state).await
+                                        {
+                                            clear_transition_fence(&client, &state).await;
+                                            block_delta = false;
+                                            force_identity_rebuild = false;
+                                            transition_retry_at = None;
+                                            transition_retry_failures = 0;
+                                            state
+                                                .record_library_upgrade_notice(
+                                                    LibraryUpgradeNotice::Succeeded {
+                                                        version: schema::LIBRARY_FORMAT_VERSION,
+                                                        items,
+                                                    },
+                                                )
+                                                .await;
+                                            if state.take_delta_pending() {
+                                                state.delta_notify.notify_one();
+                                            }
+                                        } else {
+                                            warn!(
+                                                "published library identity unavailable after format upgrade; deferring"
+                                            );
+                                            identity_unresolved = true;
+                                            transition_retry_failures = 1;
+                                            transition_retry_at =
+                                                Some(Instant::now() + retry_backoff_delay(1));
+                                            state.set_library_transition_pending(true);
+                                        }
+                                    } else {
+                                        transition_retry_at = None;
+                                        transition_retry_failures = 0;
+                                        state
+                                            .record_library_upgrade_notice(
+                                                LibraryUpgradeNotice::Succeeded {
+                                                    version: schema::LIBRARY_FORMAT_VERSION,
+                                                    items,
+                                                },
+                                            )
+                                            .await;
+                                        if state.take_delta_pending() {
+                                            state.delta_notify.notify_one();
+                                        }
                                     }
                                 }
                                 Err(e) => match format_upgrade.record_error(&e) {
@@ -2253,15 +2291,33 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                             "library format upgrade refresh failed (attempt {attempts}/{LIBRARY_FORMAT_UPGRADE_MAX_FAILURES}); will retry: {e}"
                                         );
                                         state.set_last_error(e.to_string()).await;
-                                        transition_retry_at = Some(Instant::now() + delay);
+                                        if identity_transition {
+                                            schedule_fenced_rebuild_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                                &e,
+                                            );
+                                        } else {
+                                            transition_retry_at = Some(Instant::now() + delay);
+                                        }
                                     }
                                     FormatUpgradeErrorOutcome::Capped { attempts } => {
                                         warn!(
                                             "library format upgrade refresh failed after {attempts} attempts; stopping automatic retries: {e}"
                                         );
                                         state.set_last_error(e.to_string()).await;
-                                        transition_retry_at = None;
-                                        transition_retry_failures = 0;
+                                        if identity_transition {
+                                            schedule_fenced_rebuild_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                                &e,
+                                            );
+                                        } else {
+                                            transition_retry_at = None;
+                                            transition_retry_failures = 0;
+                                        }
                                         state
                                             .record_library_upgrade_notice(
                                                 LibraryUpgradeNotice::Failed {

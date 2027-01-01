@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024 (`rusqlite`, `tokio`, `serde_json`), Python 3.12 (`pytest`, `unittest`), existing `e2e/` harness (`fakejellyfin`, `sidecar`, `ipc`).
 
-**Spec:** [2027-01-01-library-format-version-design.md](file:///home/antigravity/DarkseidAM/jellykodi-rs/docs/superpowers/specs/2027-01-01-library-format-version-design.md)
+**Spec:** [2027-01-01-library-format-version-design.md](../specs/2027-01-01-library-format-version-design.md)
 
 ## Global Constraints
 

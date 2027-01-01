@@ -177,7 +177,41 @@ def _handle_library_upgrade_notice(notice: dict, needs_restart: bool) -> None:
         xbmc.log(f"[jellykodi] library upgrade notify failed: {exc}", xbmc.LOGWARNING)
 
 
-def _process_status_notifications(st: dict, state: dict) -> None:
+def library_upgrade_seen_path() -> str:
+    return os.path.join(profile(), "library_upgrade_seen.json")
+
+
+def _load_library_upgrade_seen() -> tuple[int | None, int]:
+    """Load the last displayed (daemon_pid, library_upgrade_gen) pair from profile state."""
+    try:
+        with open(library_upgrade_seen_path(), "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            gen = int(data.get("gen") or 0)
+            if isinstance(pid, int) and not isinstance(pid, bool) and gen >= 0:
+                return pid, gen
+    except (OSError, ValueError, TypeError):
+        pass
+    return None, 0
+
+
+def _save_library_upgrade_seen(pid: int | None, gen: int) -> None:
+    """Persist the last displayed (daemon_pid, library_upgrade_gen) pair atomically."""
+    if pid is None:
+        return
+    try:
+        path = library_upgrade_seen_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pid": pid, "gen": int(gen)}, fh)
+        os.replace(tmp, path)
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] failed to persist library upgrade seen state: {exc}", xbmc.LOGWARNING)
+
+
+def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=None) -> None:
     """Process library sync and format-upgrade notifications from a STATUS payload."""
     cur_pid = st.get("pid")
     if cur_pid is not None and cur_pid != state.get("seen_daemon_pid"):
@@ -194,11 +228,14 @@ def _process_status_notifications(st: dict, state: dict) -> None:
         upgrade_notice, dict
     ):
         state["seen_library_upgrade_gen"] = cur_upgrade_gen
-        state["seen_library_gen"] = cur_gen
-        state["seen_full_sync"] = cur_full
-        state["seen_needs_restart"] = cur_restart
+        if persist_upgrade_seen is not None:
+            persist_upgrade_seen(state.get("seen_daemon_pid"), cur_upgrade_gen)
         _handle_library_upgrade_notice(upgrade_notice, cur_restart)
-        return
+        if upgrade_notice.get("kind") == "succeeded":
+            state["seen_library_gen"] = cur_gen
+            state["seen_full_sync"] = cur_full
+            state["seen_needs_restart"] = cur_restart
+            return
 
     if state.get("seen_library_gen") is None:
         state["seen_library_gen"] = cur_gen
@@ -978,12 +1015,13 @@ def run_service() -> None:
     monitor = UpNextMonitor()
     widgets_primed = False
     pid_registered = False
+    saved_upgrade_pid, saved_upgrade_gen = _load_library_upgrade_seen()
     notif_state = {
         "seen_library_gen": None,
         "seen_full_sync": None,
         "seen_needs_restart": False,
-        "seen_daemon_pid": None,
-        "seen_library_upgrade_gen": 0,
+        "seen_daemon_pid": saved_upgrade_pid,
+        "seen_library_upgrade_gen": saved_upgrade_gen,
     }
     seen_widget_gen = None
     force_widget_refresh = True
@@ -1167,7 +1205,11 @@ def run_service() -> None:
             if _tick % 3 == 0 and not player.isPlayingVideo():
                 st = daemon_status()
                 if st is not None:
-                    _process_status_notifications(st, notif_state)
+                    _process_status_notifications(
+                        st,
+                        notif_state,
+                        persist_upgrade_seen=_save_library_upgrade_seen,
+                    )
                     # A stop fast path may publish after the first widget read was
                     # served. Refresh once more when its generation advances.
                     cur_widget_gen = int(st.get("widget_gen") or 0)
