@@ -598,6 +598,21 @@ impl AppState {
         out
     }
 
+    pub fn clear_unsent_local_userdata_with_aliases(&self, item_id: &str, aliases: &[String]) {
+        let mut unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !item_id.is_empty() {
+            unsent.remove(item_id);
+        }
+        for alias in aliases {
+            if !alias.is_empty() {
+                unsent.remove(alias);
+            }
+        }
+    }
+
     pub fn has_unsent_local_userdata(&self, item_id: &str) -> bool {
         self.unsent_local_userdata
             .lock()
