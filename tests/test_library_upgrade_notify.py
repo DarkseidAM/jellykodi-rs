@@ -385,6 +385,35 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.service._process_status_notifications(failed, self.state)
         self.assertEqual(self.dialog.notification.call_count, 2)
 
+    def test_pending_upgrade_backoff_allows_independent_delta_refresh(self):
+        self.state["seen_library_gen"] = None
+        initial = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": False,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": False,
+            "library_items": 13,
+            "library_upgrade_gen": 0,
+            "library_upgrade_notice": None,
+            "library_upgrade_pending": False,
+        }
+        self.service._process_status_notifications(initial, self.state)
+
+        delta_during_backoff = {
+            **initial,
+            "library_gen": 2,
+            "last_full_sync": "2027-01-01T00:01:00Z",
+            "library_upgrade_pending": True,
+        }
+        self.service._process_status_notifications(delta_during_backoff, self.state)
+        self.xbmc.executebuiltin.assert_any_call("UpdateLibrary(video)")
+        self.assertEqual(self.state["seen_library_gen"], 2)
+        # Full-sync baseline stays unconsumed for the upgrade notice.
+        self.assertEqual(self.state["seen_full_sync"], "2027-01-01T00:00:00Z")
+        self.assertFalse(self.state["seen_needs_restart"])
+
 
 if __name__ == "__main__":
     unittest.main()

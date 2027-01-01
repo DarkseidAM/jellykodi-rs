@@ -257,23 +257,30 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
         state["seen_full_sync"] = cur_full
         state["seen_needs_restart"] = cur_restart
     else:
-        if bool(st.get("library_upgrade_pending")):
-            # Defer generic library/restart notifications until the pending
-            # upgrade emits its outcome notice, without consuming baselines.
-            return
+        cur_upgrade_pending = bool(st.get("library_upgrade_pending"))
         cur_syncing = bool(st.get("syncing"))
+        if cur_upgrade_pending and (cur_syncing or cur_restart):
+            # Defer generic library/restart notifications while the pending
+            # upgrade is actively syncing or requires a restart, without
+            # consuming baselines.
+            return
         restart_flipped = (
             cur_restart
             and not state.get("seen_needs_restart", False)
             and not cur_syncing
+            and not cur_upgrade_pending
         )
         gen_changed = cur_gen != state["seen_library_gen"]
-        full_changed = bool(cur_full and cur_full != state.get("seen_full_sync"))
+        full_changed = (
+            bool(cur_full and cur_full != state.get("seen_full_sync"))
+            and not cur_upgrade_pending
+        )
         if restart_flipped or gen_changed or full_changed:
             is_full = full_changed or restart_flipped
             state["seen_library_gen"] = cur_gen
-            state["seen_full_sync"] = cur_full
-            state["seen_needs_restart"] = cur_restart
+            if not cur_upgrade_pending:
+                state["seen_full_sync"] = cur_full
+                state["seen_needs_restart"] = cur_restart
             _notify_kodi_library_updated(
                 full_sync=is_full,
                 items=int(st.get("library_items") or 0),

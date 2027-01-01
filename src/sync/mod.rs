@@ -2852,8 +2852,7 @@ async fn full_sync_inner(
                 identity: library_identity.as_ref(),
             },
         )?;
-        let rebase_since = (format_upgrade_version.is_some() && !identity_switch)
-            .then_some(userdata_epoch_before);
+        let rebase_since = (!identity_switch).then_some(userdata_epoch_before);
         commit_library_pair_with_rebase(
             &publication_id,
             &staging_swap,

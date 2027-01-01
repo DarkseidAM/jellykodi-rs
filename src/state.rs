@@ -579,16 +579,14 @@ impl AppState {
     }
 
     pub fn local_userdata_ids_to_rebase(&self, since_epoch: u64) -> Vec<String> {
-        let mut ids = std::collections::HashSet::new();
-        {
-            let recent = self
-                .recent_local_userdata
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (id, epoch) in recent.iter() {
-                if *epoch > since_epoch {
-                    ids.insert(id.clone());
-                }
+        let mut by_id: HashMap<String, u64> = HashMap::new();
+        let recent = self
+            .recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, epoch) in recent.iter() {
+            if *epoch > since_epoch {
+                by_id.insert(id.clone(), *epoch);
             }
         }
         {
@@ -597,12 +595,17 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for id in unsent.iter() {
-                ids.insert(id.clone());
+                by_id
+                    .entry(id.clone())
+                    .or_insert_with(|| recent.get(id).copied().unwrap_or(0));
             }
         }
-        let mut out: Vec<String> = ids.into_iter().collect();
+        drop(recent);
+        // Order oldest -> newest write epoch so when aliases converge onto a
+        // single staged file, the newest protected local write wins.
+        let mut out: Vec<(u64, String)> = by_id.into_iter().map(|(id, ep)| (ep, id)).collect();
         out.sort();
-        out
+        out.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn clear_unsent_local_userdata_with_aliases(
