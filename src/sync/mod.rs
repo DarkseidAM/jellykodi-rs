@@ -3624,8 +3624,11 @@ async fn apply_kodisync(
                                     )));
                                     continue;
                                 }
-                                let protect_unsent = state.has_unsent_local_userdata(pid)
-                                    || state.has_unsent_local_userdata(id);
+                                let related = related_userdata_ids(&map_path, pid, &primary);
+                                let protect_unsent = state.has_unsent_local_userdata(id)
+                                    || related
+                                        .iter()
+                                        .any(|rid| state.has_unsent_local_userdata(rid));
                                 if protect_unsent {
                                     info!(
                                         item = %pid,
@@ -3737,9 +3740,15 @@ async fn apply_kodisync(
                                             )));
                                             continue;
                                         }
-                                        let protect_unsent =
-                                            state.has_unsent_local_userdata(&mapped_sib)
-                                                || state.has_unsent_local_userdata(id);
+                                        let related = related_userdata_ids(
+                                            &map_path,
+                                            &mapped_sib,
+                                            &primary,
+                                        );
+                                        let protect_unsent = state.has_unsent_local_userdata(id)
+                                            || related
+                                                .iter()
+                                                .any(|rid| state.has_unsent_local_userdata(rid));
                                         if protect_unsent {
                                             info!(
                                                 item = %mapped_sib,
