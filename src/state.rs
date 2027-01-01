@@ -27,6 +27,7 @@ pub struct SyncProgress {
 pub struct Tuning {
     pub widget_now_timeout: Duration,
     pub widget_prime_timeout: Duration,
+    pub widget_recommendations_timeout: Duration,
     pub ws_reconnect_initial: Duration,
     pub ws_reconnect_max: Duration,
     pub kodisync_publish_delay_secs: i64,
@@ -37,6 +38,7 @@ impl Default for Tuning {
         Self {
             widget_now_timeout: Duration::from_secs(25),
             widget_prime_timeout: Duration::from_secs(80),
+            widget_recommendations_timeout: Duration::from_secs(10),
             ws_reconnect_initial: Duration::from_secs(1),
             ws_reconnect_max: Duration::from_secs(60),
             kodisync_publish_delay_secs: 5,
@@ -49,6 +51,7 @@ impl Tuning {
         Self {
             widget_now_timeout: Duration::from_secs(cfg.widget_now_timeout_secs),
             widget_prime_timeout: Duration::from_secs(cfg.widget_prime_timeout_secs),
+            widget_recommendations_timeout: Duration::from_secs(10),
             ws_reconnect_initial: Duration::from_millis(cfg.ws_reconnect_initial_ms),
             ws_reconnect_max: Duration::from_millis(cfg.ws_reconnect_max_ms),
             kodisync_publish_delay_secs: cfg.kodisync_publish_delay_secs,
@@ -1604,6 +1607,7 @@ mod tests {
         let t = Tuning::default();
         assert_eq!(t.widget_now_timeout, Duration::from_secs(25));
         assert_eq!(t.widget_prime_timeout, Duration::from_secs(80));
+        assert_eq!(t.widget_recommendations_timeout, Duration::from_secs(10));
         assert_eq!(t.ws_reconnect_initial, Duration::from_millis(1000));
         assert_eq!(t.ws_reconnect_max, Duration::from_millis(60_000));
         assert_eq!(t.kodisync_publish_delay_secs, 5);
@@ -1622,6 +1626,7 @@ mod tests {
         let t = Tuning::from_config(&cfg);
         assert_eq!(t.widget_now_timeout, Duration::from_secs(1));
         assert_eq!(t.widget_prime_timeout, Duration::from_secs(2));
+        assert_eq!(t.widget_recommendations_timeout, Duration::from_secs(10));
         assert_eq!(t.ws_reconnect_initial, Duration::from_millis(3));
         assert_eq!(t.ws_reconnect_max, Duration::from_millis(4));
         assert_eq!(t.kodisync_publish_delay_secs, 0);

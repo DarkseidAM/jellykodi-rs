@@ -821,10 +821,13 @@ impl JellyfinClient {
         limit: u32,
         fields: &str,
     ) -> Result<Vec<JellyfinItem>> {
+        const CATEGORY_LIMIT: u32 = 5;
+        const ITEMS_PER_CATEGORY: u32 = 10;
         let q = format!(
-            "/Movies/Recommendations?UserId={}&CategoryLimit=15&ItemLimit={}&Fields={}",
+            "/Movies/Recommendations?UserId={}&CategoryLimit={}&ItemLimit={}&Fields={}",
             self.user_id,
-            limit,
+            CATEGORY_LIMIT,
+            ITEMS_PER_CATEGORY,
             urlencoding(fields),
         );
         let groups: Vec<RecommendationGroup> = self.get_json_retry(&q).await?;
