@@ -1960,7 +1960,16 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     recovery_pending = false;
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
-                                    if resync_needed || map_empty || force_identity_rebuild {
+                                    if resync_needed
+                                        && format_upgrade.pending
+                                        && !map_empty
+                                        && !force_identity_rebuild
+                                        && !state.has_pending_resync()
+                                    {
+                                        // Let the format-upgrade branch perform the recovery
+                                        // full sync so it publishes its success notice; manual
+                                        // RESYNC and force_rebuild still take precedence.
+                                    } else if resync_needed || map_empty || force_identity_rebuild {
                                         state.request_resync();
                                     } else {
                                         if format_upgrade.pending {

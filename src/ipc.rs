@@ -376,11 +376,13 @@ pub async fn dispatch(
         let _guard = state.userdata_lock.lock().await;
         if !state.library_transition_pending() && client.account_key_matches(&admitted_key) {
             let mut concurrent = state.is_local_userdata_in_flight(&canonical_id).await
-                || state.userdata_begun_epoch(&canonical_id) > played_epoch_before;
+                || state.userdata_begun_epoch(&canonical_id) > played_epoch_before
+                || state.last_local_userdata_write_epoch(&canonical_id) > played_epoch_before;
             if !concurrent {
                 for alias in &aliases {
                     if state.is_local_userdata_in_flight(alias).await
                         || state.userdata_begun_epoch(alias) > played_epoch_before
+                        || state.last_local_userdata_write_epoch(alias) > played_epoch_before
                     {
                         concurrent = true;
                         break;
@@ -1863,6 +1865,76 @@ mod tests {
                 .to_string()
                 .contains("superseded by local playback"),
             "unexpected error: {delta_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn played_preserves_stop_that_began_before_and_finished_during_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let seen_tx = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            if let Some(tx) = seen_tx.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        // Stop begins BEFORE PLAYED captures its epoch snapshot.
+        state.begin_local_userdata("m1").await;
+
+        let played_client = client.clone();
+        let played_state = Arc::clone(&state);
+        let played_task =
+            tokio::spawn(async move { dispatch("PLAYED m1", &played_client, &played_state).await });
+
+        // Wait until PLAYED is in flight to the server (after epoch snapshot).
+        seen_rx.await.unwrap();
+
+        // Stop finishes writing with a failed server report while PLAYED is in flight.
+        {
+            let _g = state.userdata_lock.lock().await;
+            state.record_local_userdata_write("m1", false);
+            state.end_local_userdata_locked("m1").await;
+        }
+        assert!(state.has_unsent_local_userdata("m1"));
+
+        // Release PLAYED response.
+        let _ = release_tx.send(());
+        assert_eq!(
+            played_task.await.unwrap().unwrap(),
+            json!({"ok": true})
+        );
+        server.abort();
+
+        // The unsent marker from the stop that completed during PLAYED must survive.
+        assert!(
+            state.has_unsent_local_userdata("m1"),
+            "PLAYED must not clear an unsent marker written after its epoch snapshot"
         );
     }
 }

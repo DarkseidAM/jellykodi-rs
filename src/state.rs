@@ -613,6 +613,15 @@ impl AppState {
         }
     }
 
+    pub fn last_local_userdata_write_epoch(&self, item_id: &str) -> u64 {
+        self.recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(item_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub fn has_unsent_local_userdata(&self, item_id: &str) -> bool {
         self.unsent_local_userdata
             .lock()
