@@ -255,7 +255,9 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
     if state.get("seen_library_gen") is None:
         state["seen_library_gen"] = cur_gen
         state["seen_full_sync"] = cur_full
-        state["seen_needs_restart"] = cur_restart
+        state["seen_needs_restart"] = (
+            False if st.get("library_upgrade_pending") else cur_restart
+        )
     else:
         cur_upgrade_pending = bool(st.get("library_upgrade_pending"))
         cur_syncing = bool(st.get("syncing"))
@@ -1094,7 +1096,11 @@ def run_service() -> None:
                 if st0 is not None:
                     notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
                     notif_state["seen_full_sync"] = st0.get("last_full_sync")
-                    notif_state["seen_needs_restart"] = bool(st0.get("needs_restart"))
+                    notif_state["seen_needs_restart"] = (
+                        False
+                        if st0.get("library_upgrade_pending")
+                        else bool(st0.get("needs_restart"))
+                    )
                     seen_widget_gen = int(st0.get("widget_gen") or 0)
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.

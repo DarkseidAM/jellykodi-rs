@@ -1313,20 +1313,64 @@ fn commit_library_pair_with_rebase(
     if let Some(since_epoch) = rebase_local_userdata_since {
         let dirty_ids = state.local_userdata_ids_to_rebase(since_epoch);
         if !dirty_ids.is_empty() {
+            // Compare all local write epochs (including confirmed writes older
+            // than since_epoch) that converge onto the same staged canonical ID
+            // so an older unsent alias write can never overwrite a newer write.
+            let all_epochs = state.all_local_userdata_write_epochs();
+            let mut dirty_canons: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for id in &dirty_ids {
+                let canon = schema::canonical_mapped_id(map_staging, id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id.clone());
+                dirty_canons.insert(canon);
+            }
+            let mut by_canon: std::collections::HashMap<String, Vec<(u64, String)>> =
+                std::collections::HashMap::new();
+            for (id, ep) in all_epochs {
+                let canon = schema::canonical_mapped_id(map_staging, &id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id.clone());
+                if dirty_canons.contains(&canon) {
+                    by_canon.entry(canon).or_default().push((ep, id));
+                }
+            }
+            let mut winners: Vec<(u64, String)> = Vec::new();
+            let mut superseded: Vec<(String, u64)> = Vec::new();
+            for entries in by_canon.into_values() {
+                if let Some((win_ep, win_id)) =
+                    entries.iter().max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                {
+                    let win_ep = *win_ep;
+                    for (ep, id) in &entries {
+                        if id != win_id && *ep < win_ep {
+                            superseded.push((id.clone(), win_ep));
+                        }
+                    }
+                    winners.push((win_ep, win_id.clone()));
+                }
+            }
+            winners.sort();
+            let winning_ids: Vec<String> = winners.into_iter().map(|(_, id)| id).collect();
             let rebased = schema::rebase_local_playback_state(
                 target_swap,
                 map_path,
                 staging_swap,
                 map_staging,
-                &dirty_ids,
+                &winning_ids,
             )?;
             if rebased > 0 {
-                for id in &dirty_ids {
+                for id in &winning_ids {
                     if let Ok(Some(new_canon)) = schema::canonical_mapped_id(map_staging, id)
                         && new_canon != *id
                     {
                         rebased_redirects.push((id.clone(), new_canon));
                     }
+                }
+                for (old_id, win_ep) in superseded {
+                    state.discard_superseded_unsent_local_userdata(&old_id, win_ep);
                 }
                 info!(
                     rebased,
@@ -3384,6 +3428,19 @@ async fn reconcile_pending_stopped_reports(
         if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
             continue;
         }
+        // Hold the item's stop gate (keyed by report.item_id, matching the stop path)
+        // across the live-queue epoch check and POST so a newer stop or PLAYED cannot
+        // supersede this report between the check and the network send.
+        let gate = state.stop_gate(&report.item_id).await;
+        let stop_guard = gate.lock().await;
+        if state.library_transition_pending()
+            || !client.account_key_matches(&report.account_key)
+            || !state.pending_stopped_report_matches_epoch(&canonical_id, report.write_epoch)
+        {
+            drop(stop_guard);
+            state.release_stop_gate(&report.item_id, &gate).await;
+            continue;
+        }
         let outcome = client
             .reporting_stopped(
                 &report.item_id,
@@ -3396,6 +3453,8 @@ async fn reconcile_pending_stopped_reports(
                 &report.next_media_type,
             )
             .await;
+        drop(stop_guard);
+        state.release_stop_gate(&report.item_id, &gate).await;
         let terminal_missing = matches!(&outcome, Err(e) if is_missing_item(e));
         match outcome {
             Ok(()) => {
@@ -9411,5 +9470,217 @@ mod tests {
         assert!(!state.has_unsent_local_userdata("A"));
         assert!(state.has_unsent_local_userdata("B"));
         assert_eq!(state.last_local_userdata_write_epoch("B"), write_epoch);
+    }
+
+    #[test]
+    fn rebase_prefers_newer_confirmed_canonical_write_over_older_unsent_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 2, '2027-01-01 12:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        // Unsent write on A gets epoch 1.
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        state.record_pending_stopped_report(
+            "A",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: a_epoch,
+            },
+        );
+        // Newer confirmed write on B gets epoch 2 BEFORE snapshot.
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], true);
+        assert!(b_epoch > a_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-superseded",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let play_count: i64 = conn
+            .query_row("SELECT playCount FROM files WHERE idFile = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(play_count, 2, "newer confirmed write on B must win over older unsent A");
+        assert!(!state.has_unsent_local_userdata("A"));
+        assert!(!state.has_unsent_local_userdata("B"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty(),
+            "superseded pending stop report on A must be discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_stop_report_superseded_while_earlier_post_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_ids: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ids_srv = Arc::clone(&sent_ids);
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_started_srv = Arc::clone(&first_started);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_first_srv = Arc::clone(&release_first);
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(body_start) = req.find("\r\n\r\n") {
+                    let body = &req[body_start + 4..];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                        && let Some(id) = v.get("ItemId").and_then(|x| x.as_str())
+                    {
+                        sent_ids_srv.lock().unwrap().push(id.to_string());
+                    }
+                }
+                if first {
+                    first = false;
+                    first_started_srv.notify_one();
+                    release_first_srv.notified().await;
+                }
+                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let key = client.account_key();
+        let state = AppState::new();
+
+        for id in ["item-a", "item-b"] {
+            let ep = state.record_local_userdata_write_with_aliases(id, &[], false);
+            state.record_pending_stopped_report(
+                id,
+                crate::state::PendingStoppedReport {
+                    item_id: id.into(),
+                    media_source_id: id.into(),
+                    play_session_id: format!("ps-{id}"),
+                    position_ticks: 100,
+                    duration_ticks: 1000,
+                    play_method: "DirectPlay".into(),
+                    failed: false,
+                    next_media_type: "Movie".into(),
+                    account_key: key.clone(),
+                    write_epoch: ep,
+                },
+            );
+        }
+
+        let client_task = client.clone();
+        let cfg_task = cfg.clone();
+        let state_task = Arc::clone(&state);
+        let reconcile = tokio::spawn(async move {
+            reconcile_pending_stopped_reports(&client_task, &cfg_task, &state_task).await;
+        });
+
+        // Wait until the first POST is in flight, then supersede the second item.
+        first_started.notified().await;
+        let remaining_id = {
+            let sent = sent_ids.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            if sent[0] == "item-a" {
+                "item-b"
+            } else {
+                "item-a"
+            }
+        };
+        state.record_local_userdata_write_with_aliases(remaining_id, &[], true);
+        release_first.notify_one();
+
+        reconcile.await.unwrap();
+        server.abort();
+
+        let sent = sent_ids.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            1,
+            "superseded pending stop report must not be sent; got {sent:?}"
+        );
     }
 }

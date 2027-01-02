@@ -657,23 +657,51 @@ impl AppState {
         cleared
     }
 
-    /// Carry unsent playback protection and its write epoch from a former
-    /// canonical item ID to the newly published canonical ID after rebase.
-    pub fn transfer_unsent_local_userdata(&self, from_id: &str, to_id: &str) {
-        if from_id.is_empty() || to_id.is_empty() || from_id == to_id {
-            return;
+    pub fn pending_stopped_report_matches_epoch(
+        &self,
+        canonical_id: &str,
+        write_epoch: u64,
+    ) -> bool {
+        self.pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(canonical_id)
+            .map(|r| r.write_epoch)
+            == Some(write_epoch)
+    }
+
+    pub fn all_local_userdata_write_epochs(&self) -> HashMap<String, u64> {
+        let mut out = self
+            .recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for id in unsent.iter() {
+            out.entry(id.clone()).or_insert(0);
         }
-        {
-            let mut recent = self
-                .recent_local_userdata
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(ep) = recent.get(from_id).copied() {
-                recent
-                    .entry(to_id.to_string())
-                    .and_modify(|existing| *existing = (*existing).max(ep))
-                    .or_insert(ep);
-            }
+        out
+    }
+
+    /// Discard an unsent marker and pending stop report if its write epoch is
+    /// strictly older than `superseded_by_epoch`.
+    pub fn discard_superseded_unsent_local_userdata(
+        &self,
+        item_id: &str,
+        superseded_by_epoch: u64,
+    ) -> bool {
+        let item_epoch = self
+            .recent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(item_id)
+            .copied()
+            .unwrap_or(0);
+        if item_epoch >= superseded_by_epoch {
+            return false;
         }
         let mut unsent = self
             .unsent_local_userdata
@@ -683,6 +711,54 @@ impl AppState {
             .pending_stopped_reports
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let removed_unsent = unsent.remove(item_id);
+        let removed_pending = if pending
+            .get(item_id)
+            .is_some_and(|r| r.write_epoch < superseded_by_epoch)
+        {
+            pending.remove(item_id).is_some()
+        } else {
+            false
+        };
+        removed_unsent || removed_pending
+    }
+
+    /// Carry unsent playback protection and its write epoch from a former
+    /// canonical item ID to the newly published canonical ID after rebase.
+    pub fn transfer_unsent_local_userdata(&self, from_id: &str, to_id: &str) {
+        if from_id.is_empty() || to_id.is_empty() || from_id == to_id {
+            return;
+        }
+        let (from_epoch, to_epoch) = {
+            let mut recent = self
+                .recent_local_userdata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let from_ep = recent.get(from_id).copied().unwrap_or(0);
+            let to_ep = recent.get(to_id).copied().unwrap_or(0);
+            if from_ep > 0 && from_ep >= to_ep {
+                recent.insert(to_id.to_string(), from_ep);
+            }
+            (from_ep, to_ep)
+        };
+        let mut unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if from_epoch < to_epoch {
+            unsent.remove(from_id);
+            if pending
+                .get(from_id)
+                .is_some_and(|r| r.write_epoch < to_epoch)
+            {
+                pending.remove(from_id);
+            }
+            return;
+        }
         if unsent.remove(from_id) {
             unsent.insert(to_id.to_string());
         }

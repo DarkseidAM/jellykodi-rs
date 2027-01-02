@@ -371,10 +371,15 @@ pub async fn dispatch(
         ensure_no_library_transition(state, "played update")?;
         let item_id = id.trim();
         let admitted_key = client.account_key();
-        let played_epoch_before = state.userdata_epoch();
-        let (canonical_id, aliases, map_path, _map_guard) =
-            resolve_userdata_aliases(state, item_id).await?;
-        client.mark_played(item_id).await?;
+        // Acquire the stop gate before the map guard to match the stop path's lock order
+        // and serialize PLAYED against pending stop-report reconciliation for the same item.
+        let play_gate = state.stop_gate(item_id).await;
+        let play_stop = play_gate.lock().await;
+        let played_res: Result<()> = async {
+            let played_epoch_before = state.userdata_epoch();
+            let (canonical_id, aliases, map_path, _map_guard) =
+                resolve_userdata_aliases(state, item_id).await?;
+            client.mark_played(item_id).await?;
         // Re-read sibling aliases after mark_played and merge them into the initial set so
         // concurrent reconcile_siblings additions or removals during the HTTP request cannot
         // drop either old or newly merged IDs from the concurrency check and clear.
@@ -430,6 +435,12 @@ pub async fn dispatch(
                 }
             }
         }
+            Ok(())
+        }
+        .await;
+        drop(play_stop);
+        state.release_stop_gate(item_id, &play_gate).await;
+        played_res?;
         return Ok(json!({"ok": true}));
     }
     if let Some(id) = line.strip_prefix("FAVORITE ") {

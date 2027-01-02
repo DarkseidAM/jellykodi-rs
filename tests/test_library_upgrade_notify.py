@@ -414,6 +414,38 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.assertEqual(self.state["seen_full_sync"], "2027-01-01T00:00:00Z")
         self.assertFalse(self.state["seen_needs_restart"])
 
+    def test_startup_during_pending_upgrade_preserves_restart_notice(self):
+        self.state["seen_library_gen"] = None
+        during_upgrade = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": False,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": True,
+            "library_items": 13,
+            "library_upgrade_gen": 0,
+            "library_upgrade_notice": None,
+            "library_upgrade_pending": True,
+        }
+        self.service._process_status_notifications(during_upgrade, self.state)
+        self.dialog.notification.assert_not_called()
+        self.assertFalse(self.state["seen_needs_restart"])
+
+        failed = {
+            **during_upgrade,
+            "library_upgrade_pending": False,
+            "library_upgrade_gen": 1,
+            "library_upgrade_notice": {
+                "kind": "failed",
+                "version": 1,
+                "attempts": 3,
+                "reason": "boom",
+            },
+        }
+        self.service._process_status_notifications(failed, self.state)
+        self.assertEqual(self.dialog.notification.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
