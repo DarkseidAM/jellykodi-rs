@@ -1310,6 +1310,7 @@ fn commit_library_pair_with_rebase(
     // replacement databases.
     let _map_swap_lock = schema::acquire_map_swap_lock(map_path)?;
     let mut rebased_redirects: Vec<(String, String)> = Vec::new();
+    let mut deferred_superseded: Vec<(String, u64)> = Vec::new();
     if let Some(since_epoch) = rebase_local_userdata_since {
         let dirty_ids = state.local_userdata_ids_to_rebase(since_epoch);
         if !dirty_ids.is_empty() {
@@ -1369,9 +1370,7 @@ fn commit_library_pair_with_rebase(
                         rebased_redirects.push((id.clone(), new_canon));
                     }
                 }
-                for (old_id, win_ep) in superseded {
-                    state.discard_superseded_unsent_local_userdata(&old_id, win_ep);
-                }
+                deferred_superseded = superseded;
                 info!(
                     rebased,
                     "rebased local playback writes onto staged library before format-upgrade swap"
@@ -1496,10 +1495,13 @@ fn commit_library_pair_with_rebase(
         )));
     }
     // Both video and map DBs are now published; transfer rebased unsent markers
-    // before journal removal so a post-publish journal-removal failure cannot
-    // strand protection under a former canonical ID.
+    // and discard superseded ones before journal removal so a post-publish
+    // journal-removal failure cannot strand protection or keep stale markers.
     for (from_id, to_id) in rebased_redirects {
         state.transfer_unsent_local_userdata(&from_id, &to_id);
+    }
+    for (old_id, win_ep) in deferred_superseded {
+        state.discard_superseded_unsent_local_userdata(&old_id, win_ep);
     }
     cleanup_publication_staging(&journal);
     if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
@@ -9574,6 +9576,106 @@ mod tests {
                 .pending_stopped_reports_matching(|_| true)
                 .is_empty(),
             "superseded pending stop report on A must be discarded"
+        );
+    }
+
+    #[test]
+    fn rebase_retains_superseded_unsent_marker_when_publication_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 2, '2027-01-01 12:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        state.record_pending_stopped_report(
+            "A",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: a_epoch,
+            },
+        );
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], true);
+        assert!(b_epoch > a_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        // Fail publication before swapping so the old live map (separate A and B) stays active.
+        FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = Some(dir.path().to_path_buf()));
+        let res = commit_library_pair_with_rebase(
+            "pub-superseded-fail",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        );
+        FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = None);
+        assert!(res.is_err(), "expected injected publication failure");
+
+        assert!(
+            state.has_unsent_local_userdata("A"),
+            "unsent marker on A must be retained when publication fails"
+        );
+        assert_eq!(
+            state.pending_stopped_reports_matching(|_| true).len(),
+            1,
+            "pending stop report on A must be retained when publication fails"
         );
     }
 
