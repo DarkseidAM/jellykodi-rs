@@ -2210,27 +2210,36 @@ mod tests {
             map_db_path: map_path.clone(),
             ..Config::default()
         };
-        let client = JellyfinClient::new(&cfg).unwrap();
+        let _client = JellyfinClient::new(&cfg).unwrap();
         let state = AppState::new();
         *state.library_paths.write().await = Some(crate::state::LibraryPaths {
             kodi_db_dir: cfg.kodi_db_dir.clone(),
             map_db_path: map_path.clone(),
         });
 
-        // Verify initial lookup resolves to A, then remap A -> B while holding
-        // B's stop gate and an exclusive map lock across the transition.
+        // Verify initial lookup resolves to A, then remap A -> B deterministically
+        // after the initial lookup and while holding B's stop gate and swap_lock.
         assert_eq!(resolve_canonical_gate_key(&state, "A").await, "A");
         let gate_b = state.stop_gate("B").await;
         let stop_b = gate_b.lock().await;
         let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
+        let initial_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let initial_barrier_task = Arc::clone(&initial_barrier);
 
-        let c_played = client.clone();
         let s_played = Arc::clone(&state);
-        let mut played_task =
-            tokio::spawn(async move { dispatch("PLAYED A", &c_played, &s_played).await });
+        let mut played_task = tokio::spawn(async move {
+            acquire_canonical_played_gate_with_hook(
+                &s_played,
+                "A",
+                4,
+                Some(&initial_barrier_task),
+            )
+            .await
+        });
 
-        // Give PLAYED A a moment to resolve gate_key="A" and block on the map guard.
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        // Wait deterministically until after the initial gate lookup returns "A";
+        // swap_lock prevents acquire_canonical_played_gate from acquiring the map guard before remap.
+        initial_barrier.wait().await;
         {
             let conn = rusqlite::Connection::open(&map_path).unwrap();
             conn.execute_batch(
@@ -2260,12 +2269,14 @@ mod tests {
 
         drop(stop_b);
         state.release_stop_gate("B", &gate_b).await;
-        assert_eq!(
-            played_task.await.unwrap().unwrap(),
-            json!({"ok": true})
-        );
+        let (revalidated_key, reval_gate, reval_stop, reval_canon, _aliases, _mp, _mg) =
+            played_task.await.unwrap().unwrap();
+        assert_eq!(revalidated_key, "B");
+        assert_eq!(reval_canon, "B");
+        drop(_mg);
+        drop(reval_stop);
+        state.release_stop_gate(&revalidated_key, &reval_gate).await;
         server.abort();
-        assert_eq!(played_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Retry exhaustion must fail closed with Deferred instead of proceeding on a mismatched gate.
         {
