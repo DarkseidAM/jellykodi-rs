@@ -8,7 +8,7 @@ import os
 import socket
 import sys
 import time
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 import xbmc
 import xbmcaddon
@@ -309,12 +309,31 @@ def render_widget(widget_type: str) -> None:
     render_items(items, content=_widget_content(widget_type))
 
 
-def render_browse(item_id: str) -> None:
-    if not item_id:
-        _fail_dir()
-        return
+def render_browse(params: dict) -> None:
+    browse_type = str(params.get("type") or "").strip().lower()
+    start = _page_int(params, "start", 0)
+    limit = min(_page_int(params, "limit", _BROWSE_DEFAULT_LIMIT), _BROWSE_MAX_LIMIT)
+    if limit <= 0:
+        limit = _BROWSE_DEFAULT_LIMIT
+    if browse_type == "collections":
+        command = f"BROWSE collections {start} {limit}"
+    elif browse_type == "favorites":
+        kind = str(params.get("kind") or "all").strip().lower() or "all"
+        command = f"BROWSE favorites {kind} {start} {limit}"
+    elif browse_type == "library":
+        item_id = str(params.get("id") or "").strip()
+        if not item_id:
+            _fail_dir()
+            return
+        command = f"BROWSE library {item_id} {start} {limit}"
+    else:
+        item_id = str(params.get("id") or "").strip()
+        if not item_id:
+            _fail_dir()
+            return
+        command = f"BROWSE {item_id}"
     try:
-        items = ipc_call(f"BROWSE {item_id}", timeout=30.0)
+        items = ipc_call(command, timeout=30.0)
     except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
         _fail_dir()
         return
@@ -331,6 +350,99 @@ def render_browse(item_id: str) -> None:
                 "set": "sets",
             }.get(mt, "videos")
     render_items(items, content=content)
+
+
+_BROWSE_DEFAULT_LIMIT = 100
+_BROWSE_MAX_LIMIT = 200
+
+
+def _page_int(params: dict, key: str, default: int) -> int:
+    try:
+        value = int(str(params.get(key) or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
+def _plugin_url(**params) -> str:
+    return "plugin://plugin.video.jellykodi/?" + urlencode(params)
+
+
+def _render_menu(entries) -> None:
+    try:
+        xbmcplugin.setContent(HANDLE, "files")
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_menu setContent failed: {exc}", xbmc.LOGDEBUG)
+    dir_items = []
+    for title, url in entries:
+        if not url:
+            continue
+        li = xbmcgui.ListItem(label=title, offscreen=True)
+        li.setProperty("IsPlayable", "false")
+        li.setProperty("IsFolder", "true")
+        dir_items.append((url, li, True))
+    try:
+        if dir_items:
+            xbmcplugin.addDirectoryItems(HANDLE, dir_items, len(dir_items))
+        try:
+            xbmcplugin.addSortMethod(HANDLE, xbmcplugin.SORT_METHOD_UNSORTED)
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] render_menu addSortMethod failed: {exc}", xbmc.LOGDEBUG)
+        xbmcplugin.endOfDirectory(
+            HANDLE,
+            cacheToDisc=False,
+            succeeded=True,
+            updateListing=False,
+        )
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_menu endOfDirectory failed: {exc}", xbmc.LOGDEBUG)
+        _fail_dir()
+
+
+def _library_entries() -> list[tuple[str, str]]:
+    try:
+        views = ipc_call("LIBRARIES", timeout=20.0, wait_daemon=8.0)
+    except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
+        return []
+    entries = []
+    if isinstance(views, list):
+        for view in views:
+            if not isinstance(view, dict):
+                continue
+            view_id = str(view.get("id") or "").strip()
+            name = str(view.get("name") or "").strip()
+            if view_id and name:
+                entries.append(
+                    (name, _plugin_url(mode="browse", type="library", id=view_id))
+                )
+    return entries
+
+
+def _favorites_entries() -> list[tuple[str, str]]:
+    return [
+        ("All", _plugin_url(mode="browse", type="favorites", kind="all")),
+        ("Movies", _plugin_url(mode="browse", type="favorites", kind="movies")),
+        ("Shows", _plugin_url(mode="browse", type="favorites", kind="shows")),
+        ("Collections", _plugin_url(mode="browse", type="favorites", kind="collections")),
+    ]
+
+
+def render_menu(menu: str = "") -> None:
+    if (menu or "").strip().lower() == "favorites":
+        _render_menu(_favorites_entries())
+        return
+    entries = _library_entries()
+    entries.extend(
+        [
+            ("All Collections", _plugin_url(mode="browse", type="collections")),
+            ("Favorites", _plugin_url(mode="menu", menu="favorites")),
+            ("Recently Added", _plugin_url(mode="widget", type="recent_all")),
+            ("Continue Watching", _plugin_url(mode="widget", type="continue_watching")),
+            ("Next Up", _plugin_url(mode="widget", type="next_up")),
+            ("Search", _plugin_url(mode="search")),
+        ]
+    )
+    _render_menu(entries)
 
 
 def _default_unique_id(unique_ids: dict) -> str:
@@ -802,11 +914,15 @@ def _apply_server_settings() -> None:
 
 def main() -> None:
     params = dict(parse_qsl(sys.argv[2].lstrip("?"))) if len(sys.argv) > 2 else {}
-    mode = params.get("mode", "widget")
+    mode = params.get("mode", "")
+    if not mode:
+        mode = "widget" if params.get("type") else "root"
     if mode == "play":
         resolve_play(params.get("id", ""))
+    elif mode in ("root", "menu"):
+        render_menu(params.get("menu", ""))
     elif mode == "browse":
-        render_browse(params.get("id", ""))
+        render_browse(params)
     elif mode == "search":
         run_search(params.get("q", ""))
     elif mode == "status":

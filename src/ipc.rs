@@ -207,9 +207,14 @@ pub async fn dispatch(
         let items = widgets::search_items(client, state, term.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
-    if let Some(id) = line.strip_prefix("BROWSE ") {
+    if line == "LIBRARIES" {
+        ensure_no_library_transition(state, "libraries")?;
+        let views = widgets::library_views(client).await?;
+        return Ok(serde_json::to_value(views)?);
+    }
+    if let Some(args) = line.strip_prefix("BROWSE ") {
         ensure_no_library_transition(state, "browse")?;
-        let items = widgets::browse_items(client, id.trim()).await?;
+        let items = widgets::browse_query(client, args.trim()).await?;
         return Ok(serde_json::to_value(items)?);
     }
     if let Some(rest) = line.strip_prefix("PLAY ") {

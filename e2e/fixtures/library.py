@@ -259,7 +259,7 @@ def _jf12_fields(item: dict) -> None:
     if item_type == "Movie":
         item["Taglines"] = ["jf tagline"]
         item["Tags"] = ["jf-tag"]
-        item.setdefault("ParentId", "jf-boxset")
+        item.setdefault("ParentId", "jf-lib-movies")
         item.update({
             "Width": 1920,
             "Height": 1080,
@@ -305,7 +305,7 @@ def _jf12_fields(item: dict) -> None:
     if item_type == "Series":
         item["Tags"] = ["jf-tag"]
         item.update({
-            "ParentId": "jf-root",
+            "ParentId": "jf-lib-tv",
             "Status": "Continuing",
             "EndDate": "2025-01-01T00:00:00.000Z",
             "AirDays": ["Monday"],
@@ -323,7 +323,7 @@ def _jf12_fields(item: dict) -> None:
         })
     if item_type == "BoxSet":
         item.update({
-            "ParentId": "jf-root",
+            "ParentId": "jf-lib-boxsets",
             "DisplayOrder": "PremiereDate",
             "OfficialRating": "PG-13",
             "ProductionYear": 2025,
@@ -685,7 +685,74 @@ def build_library() -> Library:
             for stream in source["MediaStreams"]
         ]
 
-    items.extend([movie_1080, movie_2160, movie_multi, show, *seasons, *episodes, boxset])
+    views = [
+        {
+            "Id": "jf-lib-movies",
+            "Type": "CollectionFolder",
+            "MediaType": "Unknown",
+            "Name": "JF Movies",
+            "SortName": "JF Movies",
+            "CollectionType": "movies",
+            "ParentId": None,
+            "IsFolder": True,
+            "UserData": _user_data(),
+            "People": [],
+            "Studios": [],
+            "ImageTags": {"Primary": "jf-img-lib-movies"},
+        },
+        {
+            "Id": "jf-lib-tv",
+            "Type": "CollectionFolder",
+            "MediaType": "Unknown",
+            "Name": "JF TV Shows",
+            "SortName": "JF TV Shows",
+            "CollectionType": "tvshows",
+            "ParentId": None,
+            "IsFolder": True,
+            "UserData": _user_data(),
+            "People": [],
+            "Studios": [],
+            "ImageTags": {"Primary": "jf-img-lib-tv"},
+        },
+        {
+            "Id": "jf-lib-boxsets",
+            "Type": "CollectionFolder",
+            "MediaType": "Unknown",
+            "Name": "JF Collections",
+            "SortName": "JF Collections",
+            "CollectionType": "boxsets",
+            "ParentId": None,
+            "IsFolder": True,
+            "UserData": _user_data(),
+            "People": [],
+            "Studios": [],
+            "ImageTags": {"Primary": "jf-img-lib-boxsets"},
+        },
+        {
+            "Id": "jf-lib-music",
+            "Type": "CollectionFolder",
+            "MediaType": "Unknown",
+            "Name": "JF Music",
+            "SortName": "JF Music",
+            "CollectionType": "music",
+            "ParentId": None,
+            "IsFolder": True,
+            "UserData": _user_data(),
+            "People": [],
+            "Studios": [],
+        },
+    ]
+
+    items.extend([
+        movie_1080,
+        movie_2160,
+        movie_multi,
+        show,
+        *seasons,
+        *episodes,
+        boxset,
+        *views,
+    ])
     for item in items:
         _jf12_fields(item)
     return Library(items=items)

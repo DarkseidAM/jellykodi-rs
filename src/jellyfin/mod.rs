@@ -795,6 +795,12 @@ impl JellyfinClient {
         }
     }
 
+    pub async fn views(&self) -> Result<Vec<LibraryView>> {
+        let q = format!("/Users/{}/Views", self.user_id);
+        let env: ViewsEnvelope = self.get_json_retry(&q).await?;
+        Ok(env.items)
+    }
+
     pub async fn resume(&self, limit: u32, fields: &str) -> Result<ItemsEnvelope> {
         let q = format!(
             "/UserItems/Resume?UserId={}&Limit={}&Fields={}&MediaTypes=Video&EnableTotalRecordCount=false",
@@ -952,6 +958,45 @@ impl JellyfinClient {
             limit,
             urlencoding(fields),
         );
+        self.get_json_retry(&q).await
+    }
+
+    /// Paged children of a library view or parent folder.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn items_by_parent_page(
+        &self,
+        parent_id: &str,
+        include_types: &str,
+        filters: &str,
+        sort_by: &str,
+        sort_order: &str,
+        limit: u32,
+        start_index: u32,
+        fields: &str,
+    ) -> Result<ItemsEnvelope> {
+        let mut q = format!(
+            "/Users/{}/Items?ParentId={}&Recursive=true&IncludeItemTypes={}&StartIndex={}&Limit={}&Fields={}&EnableTotalRecordCount=false&IsMissing=false",
+            self.user_id,
+            urlencoding(parent_id),
+            urlencoding(include_types),
+            start_index,
+            limit,
+            urlencoding(fields),
+        );
+        if !filters.is_empty() {
+            q.push_str(&format!("&Filters={}", urlencoding(filters)));
+        }
+        if !sort_by.is_empty() {
+            q.push_str(&format!(
+                "&SortBy={}&SortOrder={}",
+                urlencoding(sort_by),
+                urlencoding(if sort_order.is_empty() {
+                    "Descending"
+                } else {
+                    sort_order
+                })
+            ));
+        }
         self.get_json_retry(&q).await
     }
 

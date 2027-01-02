@@ -1,6 +1,6 @@
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
-use crate::jellyfin::types::JellyfinItem;
+use crate::jellyfin::types::{JellyfinItem, LibraryView};
 use crate::state::{AppState, StopRefreshGuard, StopWidgetGroup, WidgetScope};
 use futures_util::FutureExt;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -78,7 +78,7 @@ pub struct KodiWidgetItem {
     pub series_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KodiArt {
     pub poster: String,
     pub fanart: String,
@@ -1330,6 +1330,256 @@ pub async fn browse_items(client: &JellyfinClient, parent_id: &str) -> Result<Ve
         .into_iter()
         .map(|it| to_widget(client, &it))
         .collect())
+}
+
+const BROWSE_DEFAULT_LIMIT: u32 = 100;
+const BROWSE_MAX_LIMIT: u32 = 200;
+
+fn library_query_kind(collection_type: Option<&str>) -> Option<(&'static str, &'static str)> {
+    match collection_type
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "mixed" => Some(("Movie,Series,BoxSet", "video")),
+        "movies" => Some(("Movie", "movie")),
+        "tvshows" => Some(("Series", "tvshow")),
+        "boxsets" => Some(("BoxSet", "set")),
+        _ => None,
+    }
+}
+
+pub async fn library_views(client: &JellyfinClient) -> Result<Vec<LibraryView>> {
+    let mut views = client.views().await?;
+    views.retain(|view| library_query_kind(view.collection_type.as_deref()).is_some());
+    Ok(views)
+}
+
+fn browse_plugin_url(params: &[(&str, &str)]) -> String {
+    let query = params
+        .iter()
+        .map(|(key, value)| format!("{key}={}", urlencoding_min(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("plugin://plugin.video.jellykodi/?{query}")
+}
+
+fn next_page_item(plugin_url: String, media_type: &str) -> KodiWidgetItem {
+    KodiWidgetItem {
+        title: "Next page".into(),
+        plot: String::new(),
+        year: 0,
+        duration: 0,
+        resume_pos: 0,
+        media_type: media_type.into(),
+        plugin_url,
+        is_folder: true,
+        is_playable: false,
+        sort_ts: String::new(),
+        art: KodiArt::default(),
+        streams: None,
+        genres: Vec::new(),
+        studios: Vec::new(),
+        mpaa: String::new(),
+        community_rating: 0.0,
+        votes: 0,
+        sort_title: "Next page".into(),
+        tagline: String::new(),
+        cast: Vec::new(),
+        unique_ids: std::collections::HashMap::new(),
+        season: None,
+        episode: None,
+        series_id: None,
+        series_name: None,
+    }
+}
+
+fn with_next_page(
+    mut items: Vec<KodiWidgetItem>,
+    full_page: bool,
+    next_url: String,
+    media_type: &str,
+) -> Vec<KodiWidgetItem> {
+    if full_page {
+        items.push(next_page_item(next_url, media_type));
+    }
+    items
+}
+
+fn parse_browse_page(start: Option<&str>, limit: Option<&str>) -> Result<(u32, u32)> {
+    let parse = |value: Option<&str>, name: &str, default: u32| -> Result<u32> {
+        match value {
+            None => Ok(default),
+            Some(raw) => raw
+                .parse::<u32>()
+                .map_err(|_| JellyError::Other(format!("invalid browse {name}: {raw}"))),
+        }
+    };
+    let start = parse(start, "start", 0)?;
+    let limit = parse(limit, "limit", BROWSE_DEFAULT_LIMIT)?;
+    if limit == 0 || limit > BROWSE_MAX_LIMIT {
+        return Err(JellyError::Other(format!(
+            "browse limit must be 1..={BROWSE_MAX_LIMIT}"
+        )));
+    }
+    Ok((start, limit))
+}
+
+async fn browse_collections(
+    client: &JellyfinClient,
+    start: u32,
+    limit: u32,
+) -> Result<Vec<KodiWidgetItem>> {
+    let env = client
+        .items_filtered(
+            "BoxSet",
+            "",
+            "SortName",
+            "Ascending",
+            limit,
+            start,
+            WIDGET_FIELDS,
+        )
+        .await?;
+    let full_page = env.items.len() == limit as usize;
+    let items = env
+        .items
+        .into_iter()
+        .map(|it| to_widget(client, &it))
+        .collect();
+    let next_start = start
+        .checked_add(limit)
+        .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
+        .to_string();
+    let limit_text = limit.to_string();
+    let next_url = browse_plugin_url(&[
+        ("mode", "browse"),
+        ("type", "collections"),
+        ("start", &next_start),
+        ("limit", &limit_text),
+    ]);
+    Ok(with_next_page(items, full_page, next_url, "set"))
+}
+
+async fn browse_favorites(
+    client: &JellyfinClient,
+    kind: &str,
+    start: u32,
+    limit: u32,
+) -> Result<Vec<KodiWidgetItem>> {
+    let (include_types, media_type) = match kind {
+        "all" => ("Movie,Series", "video"),
+        "movies" => ("Movie", "movie"),
+        "shows" => ("Series", "tvshow"),
+        "collections" => ("BoxSet", "set"),
+        other => {
+            return Err(JellyError::Other(format!(
+                "unknown favorites kind: {other}"
+            )));
+        }
+    };
+    let env = client
+        .items_filtered(
+            include_types,
+            "IsFavorite",
+            "SortName",
+            "Ascending",
+            limit,
+            start,
+            WIDGET_FIELDS,
+        )
+        .await?;
+    let full_page = env.items.len() == limit as usize;
+    let items = env
+        .items
+        .into_iter()
+        .map(|it| to_widget(client, &it))
+        .collect();
+    let next_start = start
+        .checked_add(limit)
+        .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
+        .to_string();
+    let limit_text = limit.to_string();
+    let next_url = browse_plugin_url(&[
+        ("mode", "browse"),
+        ("type", "favorites"),
+        ("kind", kind),
+        ("start", &next_start),
+        ("limit", &limit_text),
+    ]);
+    Ok(with_next_page(items, full_page, next_url, media_type))
+}
+
+async fn browse_library(
+    client: &JellyfinClient,
+    library_id: &str,
+    start: u32,
+    limit: u32,
+) -> Result<Vec<KodiWidgetItem>> {
+    let views = library_views(client).await?;
+    let view = views
+        .into_iter()
+        .find(|view| view.id == library_id)
+        .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
+    let (include_types, media_type) = library_query_kind(view.collection_type.as_deref())
+        .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
+    let env = client
+        .items_by_parent_page(
+            library_id,
+            include_types,
+            "",
+            "SortName",
+            "Ascending",
+            limit,
+            start,
+            WIDGET_FIELDS,
+        )
+        .await?;
+    let full_page = env.items.len() == limit as usize;
+    let items = env
+        .items
+        .into_iter()
+        .map(|it| to_widget(client, &it))
+        .collect();
+    let next_start = start
+        .checked_add(limit)
+        .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
+        .to_string();
+    let limit_text = limit.to_string();
+    let next_url = browse_plugin_url(&[
+        ("mode", "browse"),
+        ("type", "library"),
+        ("id", library_id),
+        ("start", &next_start),
+        ("limit", &limit_text),
+    ]);
+    Ok(with_next_page(items, full_page, next_url, media_type))
+}
+
+pub async fn browse_query(client: &JellyfinClient, args: &str) -> Result<Vec<KodiWidgetItem>> {
+    let mut parts = args.split_whitespace();
+    let first = parts.next().unwrap_or("");
+    match first {
+        "collections" => {
+            let (start, limit) = parse_browse_page(parts.next(), parts.next())?;
+            browse_collections(client, start, limit).await
+        }
+        "favorites" => {
+            let kind = parts.next().unwrap_or("all");
+            let (start, limit) = parse_browse_page(parts.next(), parts.next())?;
+            browse_favorites(client, kind, start, limit).await
+        }
+        "library" => {
+            let library_id = parts
+                .next()
+                .ok_or_else(|| JellyError::Other("browse library requires an id".into()))?;
+            let (start, limit) = parse_browse_page(parts.next(), parts.next())?;
+            browse_library(client, library_id, start, limit).await
+        }
+        "" => Err(JellyError::Other("browse requires an id or type".into())),
+        id => browse_items(client, id).await,
+    }
 }
 
 fn image_tag<'a>(raw: &'a JellyfinItem, key: &str) -> Option<&'a str> {
@@ -3007,5 +3257,145 @@ mod tests {
         assert_eq!(merged.len(), 2, "one entry per series");
         assert!(merged[0].plugin_url.contains("ep1"), "newest first");
         assert!(merged[1].plugin_url.contains("ep3"));
+    }
+
+    #[tokio::test]
+    async fn library_views_filter_supported_collection_types() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let views = library_views(&client).await.unwrap();
+
+        let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["lib-movies", "lib-tv", "lib-boxsets"]);
+        assert!(mock.saw("/Users/u1/Views"));
+    }
+
+    #[tokio::test]
+    async fn browse_collections_pages_and_appends_next_page() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let page = browse_query(&client, "collections 0 2").await.unwrap();
+
+        assert_eq!(page.len(), 3, "two collections plus a next-page folder");
+        assert_eq!(page[0].title, "Collection 0");
+        assert_eq!(page[1].title, "Collection 1");
+        let next = &page[2];
+        assert_eq!(next.title, "Next page");
+        assert!(next.is_folder);
+        assert!(!next.is_playable);
+        assert!(next.plugin_url.contains("mode=browse"));
+        assert!(next.plugin_url.contains("type=collections"));
+        assert!(next.plugin_url.contains("start=2"));
+        assert!(next.plugin_url.contains("limit=2"));
+
+        let second = browse_query(&client, "collections 2 2").await.unwrap();
+        assert_eq!(second.len(), 1, "last partial page has no next-page item");
+        assert_eq!(second[0].title, "Collection 2");
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("IncludeItemTypes=BoxSet")
+                    && p.contains("SortBy=SortName")
+                    && p.contains("StartIndex=2")
+                    && p.contains("Limit=2"))
+        );
+
+        assert!(browse_query(&client, "collections 0 0").await.is_err());
+        assert!(browse_query(&client, "collections bad 10").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn browse_favorites_supports_kinds() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let titles = |items: &[KodiWidgetItem]| -> Vec<String> {
+            items.iter().map(|it| it.title.clone()).collect()
+        };
+
+        let all = browse_favorites(&client, "all", 0, 10).await.unwrap();
+        assert_eq!(titles(&all), vec!["fav-movie", "fav-show"]);
+
+        let movies = browse_favorites(&client, "movies", 0, 10).await.unwrap();
+        assert_eq!(titles(&movies), vec!["fav-movie"]);
+
+        let shows = browse_favorites(&client, "shows", 0, 10).await.unwrap();
+        assert_eq!(titles(&shows), vec!["fav-show"]);
+
+        let collections = browse_favorites(&client, "collections", 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(titles(&collections), vec!["fav-box"]);
+
+        let err = browse_favorites(&client, "bogus", 0, 10).await.unwrap_err();
+        assert!(err.to_string().contains("unknown favorites kind"), "{err}");
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("Filters=IsFavorite")
+                    && p.contains("SortBy=SortName")
+                    && p.contains("IncludeItemTypes=Movie"))
+        );
+    }
+
+    #[tokio::test]
+    async fn browse_library_uses_view_type_and_pages() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let movies = browse_query(&client, "library lib-movies 0 1").await.unwrap();
+        assert_eq!(movies.len(), 2, "one movie plus next-page folder");
+        assert_eq!(movies[0].title, "Library Movie 0");
+        assert_eq!(movies[1].title, "Next page");
+        assert!(movies[1].plugin_url.contains("type=library"));
+        assert!(movies[1].plugin_url.contains("id=lib-movies"));
+        assert!(movies[1].plugin_url.contains("start=1"));
+        assert!(movies[1].plugin_url.contains("limit=1"));
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("ParentId=lib-movies")
+                    && p.contains("IncludeItemTypes=Movie")
+                    && p.contains("SortBy=SortName")
+                    && p.contains("StartIndex=0")
+                    && p.contains("Limit=1"))
+        );
+
+        let shows = browse_query(&client, "library lib-tv 0 10").await.unwrap();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].media_type, "tvshow");
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("ParentId=lib-tv") && p.contains("IncludeItemTypes=Series"))
+        );
+
+        let collections = browse_query(&client, "library lib-boxsets 0 10")
+            .await
+            .unwrap();
+        assert_eq!(collections[0].media_type, "set");
+
+        let err = browse_query(&client, "library lib-music 0 10")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown library"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn browse_legacy_id_still_expands_children() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let items = browse_query(&client, "jf-boxset").await.unwrap();
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "list-movie");
+        assert!(
+            mock.paths()
+                .iter()
+                .any(|p| p.contains("ParentId=jf-boxset"))
+        );
     }
 }

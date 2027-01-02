@@ -143,6 +143,17 @@ class Library:
         found = self._items.get(item_id)
         return copy.deepcopy(found) if found is not None else None
 
+    def views(self) -> dict:
+        """``GET /Users/{uid}/Views``: server library folders in fixture order."""
+        items = [
+            i for i in self._items.values() if i.get("Type") == "CollectionFolder"
+        ]
+        return {
+            "Items": [copy.deepcopy(i) for i in items],
+            "StartIndex": 0,
+            "TotalRecordCount": len(items),
+        }
+
     # --------------------------------------------------------------- queries
 
     def items_for(self, query: dict) -> dict:

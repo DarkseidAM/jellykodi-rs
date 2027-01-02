@@ -43,6 +43,22 @@ pub struct RecommendationGroup {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct LibraryView {
+    #[serde(rename(deserialize = "Id", serialize = "id"))]
+    pub id: String,
+    #[serde(rename(deserialize = "Name", serialize = "name"), default)]
+    pub name: String,
+    #[serde(rename(deserialize = "CollectionType", serialize = "collection_type"))]
+    pub collection_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ViewsEnvelope {
+    #[serde(rename = "Items", default)]
+    pub items: Vec<LibraryView>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JellyfinItem {
     #[serde(rename = "Id")]
     pub id: String,
