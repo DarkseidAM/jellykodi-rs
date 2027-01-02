@@ -88,11 +88,15 @@ plugin://plugin.video.jellykodi/?mode=widget&type=recently_added_episodes
 
 | Plugin URL | Action |
 | --- | --- |
+| `plugin://plugin.video.jellykodi/` or `?mode=root` | Root browse menu (libraries, collections, favorites, recent/continue/next up, search) |
+| `plugin://plugin.video.jellykodi/?mode=browse&type=collections&start=0&limit=100` | Paged list of all collections (BoxSets) |
+| `plugin://plugin.video.jellykodi/?mode=browse&type=favorites&kind=all\|movies\|shows\|collections` | Paged favorites list |
+| `plugin://plugin.video.jellykodi/?mode=browse&type=library&id=<view-id>` | Paged contents of a Jellyfin library view |
+| `plugin://plugin.video.jellykodi/?mode=browse&id=<id>` | Browse a Jellyfin folder / series / season |
 | `plugin://plugin.video.jellykodi/?mode=setup_wizard` | Discover server / Quick Connect / username-password setup |
 | `plugin://plugin.video.jellykodi/?mode=resync` | Queue a full `MyVideos` library resync |
 | `plugin://plugin.video.jellykodi/?mode=refresh_widgets` | Rebuild cached widgets immediately |
 | `plugin://plugin.video.jellykodi/?mode=search` | Search Jellyfin items (`&q=` optional) |
-| `plugin://plugin.video.jellykodi/?mode=browse&id=<id>` | Browse a Jellyfin folder / series / season |
 | `plugin://plugin.video.jellykodi/?mode=status` | Display daemon `STATUS` JSON dialog |
 | `plugin://plugin.video.jellykodi/?mode=reload_skin` | Trigger Kodi `ReloadSkin()` |
 

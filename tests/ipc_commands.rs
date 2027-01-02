@@ -39,8 +39,12 @@ async fn every_documented_command_is_routed() {
         "FAVORITE jf-movie-1080",
         "HELLO 4242",
         "WIDGET continue_watching",
+        "LIBRARIES",
         "SEARCH jf",
         "BROWSE jf-boxset",
+        "BROWSE collections 0 10",
+        "BROWSE favorites all 0 10",
+        "BROWSE library lib-movies 0 10",
         "NEXT jf-ep-b jf-show",
         "EVENT {\"event\":\"started\",\"item_id\":\"list-movie\",\"media_source_id\":\"src-1\",\"play_session_id\":\"ps-1\",\"pos\":0.0,\"duration\":0.0}",
     ] {
@@ -52,6 +56,45 @@ async fn every_documented_command_is_routed() {
             "{line} -> {reply}"
         );
     }
+}
+
+#[tokio::test]
+async fn libraries_command_returns_serialized_supported_views() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+
+    let reply = ipc::dispatch("LIBRARIES", &client, &state).await.unwrap();
+    let views = reply.as_array().unwrap();
+
+    assert_eq!(views.len(), 4);
+    assert_eq!(views[0]["id"], "lib-movies");
+    assert_eq!(views[0]["name"], "Movies");
+    assert_eq!(views[0]["collection_type"], "movies");
+    assert_eq!(views[1]["id"], "lib-tv");
+    assert_eq!(views[2]["id"], "lib-boxsets");
+    assert_eq!(views[3]["id"], "lib-boxsets-2");
+}
+
+#[tokio::test]
+async fn browse_collections_returns_next_page_over_ipc() {
+    let mock = spawn_mock();
+    let (client, state) = client_and_state(&mock);
+
+    let reply = ipc::dispatch("BROWSE collections 0 2", &client, &state)
+        .await
+        .unwrap();
+    let items = reply.as_array().unwrap();
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2]["title"], "Next page");
+    assert_eq!(items[2]["is_folder"], true);
+    assert_eq!(items[2]["is_playable"], false);
+    assert!(
+        items[2]["plugin_url"]
+            .as_str()
+            .unwrap()
+            .contains("type=collections")
+    );
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@ import os
 import socket
 import sys
 import time
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 import xbmc
 import xbmcaddon
@@ -74,7 +74,11 @@ def ipc_call(command: str, timeout: float = 25.0, wait_daemon: float = 45.0):
             # Keep the plugin "updating" while we wait so Arctic visibility
             # (NumItems>0 | IsUpdating) does not hide the row forever.
             time.sleep(0.25)
-    raise OSError(str(last_err) if last_err else f"daemon socket missing: {path}")
+    if isinstance(last_err, TimeoutError):
+        raise last_err
+    if last_err is not None:
+        raise OSError(str(last_err)) from last_err
+    raise OSError(f"daemon socket missing: {path}")
 
 
 def _fail_dir() -> None:
@@ -309,12 +313,32 @@ def render_widget(widget_type: str) -> None:
     render_items(items, content=_widget_content(widget_type))
 
 
-def render_browse(item_id: str) -> None:
-    if not item_id:
-        _fail_dir()
-        return
+def render_browse(params: dict) -> None:
+    browse_type = str(params.get("type") or "").strip().lower()
+    start = _page_int(params, "start", 0)
+    limit = min(_page_int(params, "limit", _BROWSE_DEFAULT_LIMIT), _BROWSE_MAX_LIMIT)
+    if limit <= 0:
+        limit = _BROWSE_DEFAULT_LIMIT
+    if browse_type == "collections":
+        command = f"BROWSE collections {start} {limit}"
+    elif browse_type == "favorites":
+        kind = str(params.get("kind") or "all").strip().lower() or "all"
+        command = f"BROWSE favorites {kind} {start} {limit}"
+    elif browse_type == "library":
+        item_id = str(params.get("id") or "").strip()
+        if not item_id:
+            _fail_dir()
+            return
+        kind_token = str(params.get("kind") or "").strip().lower() or "-"
+        command = f"BROWSE library {item_id} {kind_token} {start} {limit}"
+    else:
+        item_id = str(params.get("id") or "").strip()
+        if not item_id:
+            _fail_dir()
+            return
+        command = f"BROWSE {item_id}"
     try:
-        items = ipc_call(f"BROWSE {item_id}", timeout=30.0)
+        items = ipc_call(command, timeout=30.0)
     except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
         _fail_dir()
         return
@@ -331,6 +355,119 @@ def render_browse(item_id: str) -> None:
                 "set": "sets",
             }.get(mt, "videos")
     render_items(items, content=content)
+
+
+_BROWSE_DEFAULT_LIMIT = 100
+_BROWSE_MAX_LIMIT = 200
+
+
+def _page_int(params: dict, key: str, default: int) -> int:
+    try:
+        value = int(str(params.get(key) or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 0 else default
+
+
+def _plugin_url(**params) -> str:
+    return "plugin://plugin.video.jellykodi/?" + urlencode(params)
+
+
+def _render_menu(entries) -> None:
+    try:
+        xbmcplugin.setContent(HANDLE, "files")
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_menu setContent failed: {exc}", xbmc.LOGDEBUG)
+    dir_items = []
+    for title, url in entries:
+        if not url:
+            continue
+        li = xbmcgui.ListItem(label=title, offscreen=True)
+        li.setProperty("IsPlayable", "false")
+        li.setProperty("IsFolder", "true")
+        dir_items.append((url, li, True))
+    try:
+        if dir_items:
+            xbmcplugin.addDirectoryItems(HANDLE, dir_items, len(dir_items))
+        try:
+            xbmcplugin.addSortMethod(HANDLE, xbmcplugin.SORT_METHOD_UNSORTED)
+        except Exception as exc:
+            xbmc.log(f"[jellykodi] render_menu addSortMethod failed: {exc}", xbmc.LOGDEBUG)
+        xbmcplugin.endOfDirectory(
+            HANDLE,
+            cacheToDisc=False,
+            succeeded=True,
+            updateListing=False,
+        )
+    except Exception as exc:
+        xbmc.log(f"[jellykodi] render_menu endOfDirectory failed: {exc}", xbmc.LOGDEBUG)
+        _fail_dir()
+
+
+def _library_failure(reason: str) -> tuple[list[tuple[str, str]], bool]:
+    xbmc.log(f"[jellykodi] library discovery failed: {reason}", xbmc.LOGWARNING)
+    return [], True
+
+
+def _library_entries() -> tuple[list[tuple[str, str]], bool]:
+    try:
+        views = ipc_call("LIBRARIES", timeout=20.0, wait_daemon=8.0)
+    except TimeoutError:
+        return _library_failure("timeout")
+    except json.JSONDecodeError:
+        return _library_failure("invalid response")
+    except ValueError:
+        return _library_failure("invalid response")
+    except OSError:
+        return _library_failure("daemon unavailable")
+    except Exception:
+        return _library_failure("lookup failed")
+    if isinstance(views, dict):
+        return _library_failure("daemon error")
+    if not isinstance(views, list):
+        return _library_failure("unexpected response")
+    entries = []
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        view_id = str(view.get("id") or "").strip()
+        name = str(view.get("name") or "").strip()
+        if view_id and name:
+            entries.append(
+                (name, _plugin_url(mode="browse", type="library", id=view_id))
+            )
+    return entries, False
+
+
+def _favorites_entries() -> list[tuple[str, str]]:
+    return [
+        ("All", _plugin_url(mode="browse", type="favorites", kind="all")),
+        ("Movies", _plugin_url(mode="browse", type="favorites", kind="movies")),
+        ("Shows", _plugin_url(mode="browse", type="favorites", kind="shows")),
+        ("Collections", _plugin_url(mode="browse", type="favorites", kind="collections")),
+    ]
+
+
+def render_menu(menu: str = "") -> None:
+    if (menu or "").strip().lower() == "favorites":
+        _render_menu(_favorites_entries())
+        return
+    entries, libraries_failed = _library_entries()
+    if libraries_failed:
+        entries.append(
+            ("Libraries unavailable (retry)", _plugin_url(mode="menu", menu="root"))
+        )
+    entries.extend(
+        [
+            ("All Collections", _plugin_url(mode="browse", type="collections")),
+            ("Favorites", _plugin_url(mode="menu", menu="favorites")),
+            ("Recently Added", _plugin_url(mode="widget", type="recent_all")),
+            ("Continue Watching", _plugin_url(mode="widget", type="continue_watching")),
+            ("Next Up", _plugin_url(mode="widget", type="next_up")),
+            ("Search", _plugin_url(mode="search")),
+        ]
+    )
+    _render_menu(entries)
 
 
 def _default_unique_id(unique_ids: dict) -> str:
@@ -800,13 +937,51 @@ def _apply_server_settings() -> None:
         pass
 
 
+def _ensure_setup_complete() -> bool:
+    """Return True when addon config is complete; otherwise notify once and fail the directory."""
+    try:
+        cfg = addon_config.load_config(addon=ADDON)
+    except addon_config.ConfigError as exc:
+        xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
+        cfg = {}
+    if not addon_config.config_complete(cfg):
+        show_notice = True
+        try:
+            win = xbmcgui.Window(10000)
+            if win.getProperty("jellykodi.setup_notified"):
+                show_notice = False
+            else:
+                win.setProperty("jellykodi.setup_notified", "1")
+        except Exception:
+            pass
+        if show_notice:
+            try:
+                xbmcgui.Dialog().notification(
+                    "JellyKodi",
+                    "Finish setup in Settings -> Jellyfin -> Setup wizard",
+                    xbmcgui.NOTIFICATION_INFO,
+                    5000,
+                )
+            except Exception:
+                pass
+        _fail_dir()
+        return False
+    return True
+
+
 def main() -> None:
     params = dict(parse_qsl(sys.argv[2].lstrip("?"))) if len(sys.argv) > 2 else {}
-    mode = params.get("mode", "widget")
+    mode = params.get("mode", "")
+    if not mode:
+        mode = "widget" if params.get("type") else "root"
     if mode == "play":
         resolve_play(params.get("id", ""))
+    elif mode in ("root", "menu"):
+        if not _ensure_setup_complete():
+            return
+        render_menu(params.get("menu", ""))
     elif mode == "browse":
-        render_browse(params.get("id", ""))
+        render_browse(params)
     elif mode == "search":
         run_search(params.get("q", ""))
     elif mode == "status":
@@ -870,32 +1045,7 @@ def main() -> None:
         except Exception:
             pass
     else:
-        try:
-            cfg = addon_config.load_config(addon=ADDON)
-        except addon_config.ConfigError as exc:
-            xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
-            cfg = {}
-        if not addon_config.config_complete(cfg):
-            show_notice = True
-            try:
-                win = xbmcgui.Window(10000)
-                if win.getProperty("jellykodi.setup_notified"):
-                    show_notice = False
-                else:
-                    win.setProperty("jellykodi.setup_notified", "1")
-            except Exception:
-                pass
-            if show_notice:
-                try:
-                    xbmcgui.Dialog().notification(
-                        "JellyKodi",
-                        "Finish setup in Settings -> Jellyfin -> Setup wizard",
-                        xbmcgui.NOTIFICATION_INFO,
-                        5000,
-                    )
-                except Exception:
-                    pass
-            _fail_dir()
+        if not _ensure_setup_complete():
             return
         render_widget(params.get("type", "continue_watching"))
 

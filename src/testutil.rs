@@ -152,8 +152,20 @@ fn spawn_mock_internal(
 }
 
 pub fn mock_response(line: &str) -> String {
+    let decoded = line.replace("%2C", ",");
+    let line = decoded.as_str();
     if line.contains("/System/Info/Public") {
         return json!({"Id": "mock-server", "ServerName": "Mock Server"}).to_string();
+    }
+    if line.contains("/Users/u1/Views") {
+        return json!({"Items": [
+            {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
+            {"Id": "lib-tv", "Name": "TV Shows", "CollectionType": "tvshows"},
+            {"Id": "lib-boxsets", "Name": "Collections", "CollectionType": "boxsets"},
+            {"Id": "lib-boxsets-2", "Name": "Collections 2", "CollectionType": "boxsets"},
+            {"Id": "lib-music", "Name": "Music", "CollectionType": "music"}
+        ]})
+        .to_string();
     }
     if line.contains("/Movies/Recommendations") {
         return json!([
@@ -195,9 +207,104 @@ pub fn mock_response(line: &str) -> String {
             }
             return json!({"Items": []}).to_string();
         }
-        if line.contains("IncludeItemTypes=BoxSet") {
-            return json!({"Items": [{"Id": "fav-box", "Name": "Fav Box", "Type": "BoxSet"}]})
+        if line.contains("Filters=IsFavorite") {
+            if line.contains("IncludeItemTypes=Movie,Series,BoxSet") {
+                return json!({"Items": [
+                    movie_item("fav-movie"),
+                    {"Id": "fav-show", "Name": "fav-show", "Type": "Series"},
+                    {"Id": "fav-box", "Name": "fav-box", "Type": "BoxSet"}
+                ]})
                 .to_string();
+            }
+            if line.contains("IncludeItemTypes=Movie,Series") {
+                return json!({"Items": [
+                    movie_item("fav-movie"),
+                    {"Id": "fav-show", "Name": "fav-show", "Type": "Series"}
+                ]})
+                .to_string();
+            }
+            if line.contains("IncludeItemTypes=Series") {
+                return json!({"Items": [{"Id": "fav-show", "Name": "fav-show", "Type": "Series"}]})
+                    .to_string();
+            }
+            if line.contains("IncludeItemTypes=BoxSet") {
+                return json!({"Items": [{"Id": "fav-box", "Name": "fav-box", "Type": "BoxSet"}]})
+                    .to_string();
+            }
+            return json!({"Items": [movie_item("fav-movie")]}).to_string();
+        }
+        if line.contains("ParentId=lib-movies") {
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..3)
+                .map(|i| {
+                    json!({
+                        "Id": format!("lib-movie-{i}"),
+                        "Name": format!("Library Movie {i}"),
+                        "Type": "Movie",
+                        "RunTimeTicks": 10_000_000_000i64,
+                        "UserData": {"PlaybackPositionTicks": 0, "Played": false}
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 3}).to_string();
+        }
+        if line.contains("ParentId=lib-tv") {
+            return json!({"Items": [{"Id": "lib-show-0", "Name": "Library Show 0", "Type": "Series"}]})
+                .to_string();
+        }
+        if line.contains("ParentId=lib-boxsets-2") {
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..2)
+                .map(|i| {
+                    json!({
+                        "Id": format!("other-box-{i}"),
+                        "Name": format!("Other Box {i}"),
+                        "SortName": format!("Other Box {i}"),
+                        "Type": "BoxSet"
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 2}).to_string();
+        }
+        if line.contains("ParentId=lib-boxsets") {
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..3)
+                .map(|i| {
+                    json!({
+                        "Id": format!("lib-box-{i}"),
+                        "Name": format!("Library Box {i}"),
+                        "SortName": format!("Library Box {i}"),
+                        "Type": "BoxSet"
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 3}).to_string();
+        }
+        if line.contains("IncludeItemTypes=BoxSet") {
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..3)
+                .map(|i| {
+                    json!({
+                        "Id": format!("coll-{i}"),
+                        "Name": format!("Collection {i}"),
+                        "SortName": format!("Collection {i}"),
+                        "Type": "BoxSet"
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 3}).to_string();
         }
         if line.contains("IncludeItemTypes=Series") {
             return json!({"Items": [{"Id": "series-fav", "Name": "Show", "Type": "Series"}]})
@@ -206,6 +313,19 @@ pub fn mock_response(line: &str) -> String {
         return json!({"Items": [movie_item("list-movie")]}).to_string();
     }
     "{}".to_string()
+}
+
+fn query_u32(line: &str, key: &str, default: u32) -> u32 {
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|path| path.split_once('?').map(|(_, q)| q))
+        .and_then(|query| {
+            query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == key).then(|| v.parse().ok()).flatten()
+            })
+        })
+        .unwrap_or(default)
 }
 
 pub fn movie_item(id: &str) -> serde_json::Value {

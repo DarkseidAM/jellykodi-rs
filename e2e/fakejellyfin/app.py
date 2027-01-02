@@ -406,6 +406,10 @@ async def user_items(request: web.Request) -> web.Response:
     return web.json_response(_fake(request).library.items_for(dict(request.query)))
 
 
+async def user_views(request: web.Request) -> web.Response:
+    return web.json_response(_fake(request).library.views())
+
+
 async def user_items_latest(request: web.Request) -> web.Response:
     # JF 12: Latest returns a bare JSON array.
     return web.json_response(_fake(request).library.latest_items(dict(request.query)))
@@ -831,6 +835,7 @@ def _routes() -> list:
         web.get("/QuickConnect/Connect", quick_connect_connect),
         web.post("/Users/AuthenticateWithQuickConnect", authenticate_with_quick_connect),
         web.get("/Users/{uid}/Items", user_items),
+        web.get("/Users/{uid}/Views", user_views),
         # Latest must be registered before the {id} route.
         web.get("/Users/{uid}/Items/Latest", user_items_latest),
         web.get("/Users/{uid}/Items/{id}", user_item_detail),

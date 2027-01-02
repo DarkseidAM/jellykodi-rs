@@ -252,7 +252,9 @@ def test_every_documented_command_is_dispatched(ipc):
     # test_sidecar_starts_and_reports_status, test_widget_render_produces_directory_items,
     # test_context.py, test_widgets.py and test_resilience.py.
     for cmd in ("PLAYED jf-movie-1080", "FAVORITE jf-movie-1080", "HELLO 1234", "RESYNC",
-                "SEARCH jf", "BROWSE jf-boxset", "NEXT jf-ep-b jf-show"):
+                "LIBRARIES", "SEARCH jf", "BROWSE jf-boxset",
+                "BROWSE collections 0 10", "BROWSE favorites all 0 10",
+                "BROWSE library jf-lib-movies 0 10", "NEXT jf-ep-b jf-show"):
         reply = ipc(cmd)
         assert "error" not in reply, (cmd, reply)
     widget = ipc("WIDGET continue_watching")
