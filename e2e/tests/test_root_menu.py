@@ -221,24 +221,36 @@ def test_root_menu_reports_library_discovery_failure_and_retry(
     labels = _labels(recorder)
     assert labels[0] == "Libraries unavailable (retry)"
     assert "All Collections" in labels
-    assert any(
-        "library discovery failed" in message for _level, message in recorder.logs
-    )
+    joined_logs = "\n".join(str(entry) for entry in recorder.logs)
+    assert "library discovery failed" in joined_logs
+    assert "injected fault" not in joined_logs
+    assert fake_jellyfin.base_url not in joined_logs
     retry = next(
         url for url, li, _folder in recorder.directory_items
         if li.label == "Libraries unavailable (retry)"
     )
-    assert _query(retry) == {"mode": ["menu"], "menu": ["root"]}
+    retry_query = {key: values[0] for key, values in _query(retry).items()}
+    assert retry_query == {"mode": "menu", "menu": "root"}
 
     _admin(fake_jellyfin.base_url, "/__admin/faults/clear", {})
+    recorder.reset()
+    run_plugin(retry_query)
+    recovered = _labels(recorder)
+    assert recovered[:3] == ["JF Movies", "JF TV Shows", "JF Collections"]
+    assert "Libraries unavailable (retry)" not in recovered
+
+
+def test_root_menu_with_empty_library_list_has_no_retry(
+    sidecar, fake_jellyfin, recorder, run_plugin
+):
     for view_id in ("jf-lib-movies", "jf-lib-tv", "jf-lib-boxsets", "jf-lib-music"):
         _admin(fake_jellyfin.base_url, "/__admin/mutate", {
             "op": "remove_item",
             "id": view_id,
         })
-    recorder.reset()
     run_plugin({})
-    assert _labels(recorder) == [
+    labels = _labels(recorder)
+    assert labels == [
         "All Collections",
         "Favorites",
         "Recently Added",
@@ -246,3 +258,7 @@ def test_root_menu_reports_library_discovery_failure_and_retry(
         "Next Up",
         "Search",
     ]
+    assert "Libraries unavailable (retry)" not in labels
+    assert not any(
+        "library discovery failed" in str(entry) for entry in recorder.logs
+    )

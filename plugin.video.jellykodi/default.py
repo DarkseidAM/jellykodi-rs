@@ -400,30 +400,28 @@ def _render_menu(entries) -> None:
         _fail_dir()
 
 
-def _sanitize_diag(value) -> str:
-    text = " ".join(str(value).split())
-    return text[:160] if text else "unknown error"
+def _library_failure(reason: str) -> tuple[list[tuple[str, str]], bool]:
+    xbmc.log(f"[jellykodi] library discovery failed: {reason}", xbmc.LOGWARNING)
+    return [], True
 
 
 def _library_entries() -> tuple[list[tuple[str, str]], bool]:
     try:
         views = ipc_call("LIBRARIES", timeout=20.0, wait_daemon=8.0)
-    except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-        xbmc.log(
-            f"[jellykodi] library discovery failed: {_sanitize_diag(exc)}",
-            xbmc.LOGWARNING,
-        )
-        return [], True
+    except TimeoutError:
+        return _library_failure("timeout")
+    except json.JSONDecodeError:
+        return _library_failure("invalid response")
+    except ValueError:
+        return _library_failure("invalid response")
+    except OSError:
+        return _library_failure("daemon unavailable")
+    except Exception:
+        return _library_failure("lookup failed")
     if isinstance(views, dict):
-        detail = _sanitize_diag(views.get("error") or "daemon error")
-        xbmc.log(f"[jellykodi] library discovery failed: {detail}", xbmc.LOGWARNING)
-        return [], True
+        return _library_failure("daemon error")
     if not isinstance(views, list):
-        xbmc.log(
-            "[jellykodi] library discovery failed: unexpected response",
-            xbmc.LOGWARNING,
-        )
-        return [], True
+        return _library_failure("unexpected response")
     entries = []
     for view in views:
         if not isinstance(view, dict):

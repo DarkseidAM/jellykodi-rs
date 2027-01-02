@@ -1534,18 +1534,19 @@ async fn browse_library(
     start: u32,
     limit: u32,
 ) -> Result<Vec<KodiWidgetItem>> {
-    let (include_types, media_type, canonical_kind) = match kind_hint {
-        Some(kind) => library_query_kind(Some(kind))
-            .ok_or_else(|| JellyError::Other(format!("unknown library kind: {kind}")))?,
-        None => {
-            let views = library_views(client).await?;
-            let view = views
-                .into_iter()
-                .find(|view| view.id == library_id)
-                .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
-            library_query_kind(view.collection_type.as_deref())
-                .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?
-        }
+    let (include_types, media_type, canonical_kind) = if start > 0
+        && let Some(kind) = kind_hint
+    {
+        library_query_kind(Some(kind))
+            .ok_or_else(|| JellyError::Other(format!("unknown library kind: {kind}")))?
+    } else {
+        let views = library_views(client).await?;
+        let view = views
+            .into_iter()
+            .find(|view| view.id == library_id)
+            .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
+        library_query_kind(view.collection_type.as_deref())
+            .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?
     };
     let env = client
         .items_by_parent_page(
@@ -3445,6 +3446,36 @@ mod tests {
         assert_eq!(collections[0].media_type, "set");
 
         let err = browse_query(&client, "library lib-music 0 10")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown library"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn first_library_page_validates_view_over_kind_hint() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let items = browse_query(&client, "library lib-movies tvshows 0 10")
+            .await
+            .unwrap();
+
+        assert!(!items.is_empty());
+        assert_eq!(items[0].title, "Library Movie 0");
+        assert!(
+            mock.paths().iter().any(|p| {
+                p.contains("ParentId=lib-movies") && p.contains("IncludeItemTypes=Movie")
+            }),
+            "a mismatched first-page hint must not override the view's real type"
+        );
+        let views_requests = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Views"))
+            .count();
+        assert_eq!(views_requests, 1);
+
+        let err = browse_query(&client, "library missing tvshows 0 10")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown library"), "{err}");
