@@ -75,8 +75,10 @@ def ipc_call(command: str, timeout: float = 25.0, wait_daemon: float = 45.0):
             # (NumItems>0 | IsUpdating) does not hide the row forever.
             time.sleep(0.25)
     if isinstance(last_err, TimeoutError):
-        raise TimeoutError(str(last_err) if last_err else "daemon socket timed out")
-    raise OSError(str(last_err) if last_err else f"daemon socket missing: {path}")
+        raise last_err
+    if last_err is not None:
+        raise OSError(str(last_err)) from last_err
+    raise OSError(f"daemon socket missing: {path}")
 
 
 def _fail_dir() -> None:
