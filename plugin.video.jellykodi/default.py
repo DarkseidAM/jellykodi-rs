@@ -325,7 +325,8 @@ def render_browse(params: dict) -> None:
         if not item_id:
             _fail_dir()
             return
-        command = f"BROWSE library {item_id} {start} {limit}"
+        kind_token = str(params.get("kind") or "").strip().lower() or "-"
+        command = f"BROWSE library {item_id} {kind_token} {start} {limit}"
     else:
         item_id = str(params.get("id") or "").strip()
         if not item_id:
@@ -399,23 +400,41 @@ def _render_menu(entries) -> None:
         _fail_dir()
 
 
-def _library_entries() -> list[tuple[str, str]]:
+def _sanitize_diag(value) -> str:
+    text = " ".join(str(value).split())
+    return text[:160] if text else "unknown error"
+
+
+def _library_entries() -> tuple[list[tuple[str, str]], bool]:
     try:
         views = ipc_call("LIBRARIES", timeout=20.0, wait_daemon=8.0)
-    except (OSError, TimeoutError, json.JSONDecodeError, ValueError):
-        return []
+    except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+        xbmc.log(
+            f"[jellykodi] library discovery failed: {_sanitize_diag(exc)}",
+            xbmc.LOGWARNING,
+        )
+        return [], True
+    if isinstance(views, dict):
+        detail = _sanitize_diag(views.get("error") or "daemon error")
+        xbmc.log(f"[jellykodi] library discovery failed: {detail}", xbmc.LOGWARNING)
+        return [], True
+    if not isinstance(views, list):
+        xbmc.log(
+            "[jellykodi] library discovery failed: unexpected response",
+            xbmc.LOGWARNING,
+        )
+        return [], True
     entries = []
-    if isinstance(views, list):
-        for view in views:
-            if not isinstance(view, dict):
-                continue
-            view_id = str(view.get("id") or "").strip()
-            name = str(view.get("name") or "").strip()
-            if view_id and name:
-                entries.append(
-                    (name, _plugin_url(mode="browse", type="library", id=view_id))
-                )
-    return entries
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        view_id = str(view.get("id") or "").strip()
+        name = str(view.get("name") or "").strip()
+        if view_id and name:
+            entries.append(
+                (name, _plugin_url(mode="browse", type="library", id=view_id))
+            )
+    return entries, False
 
 
 def _favorites_entries() -> list[tuple[str, str]]:
@@ -431,7 +450,11 @@ def render_menu(menu: str = "") -> None:
     if (menu or "").strip().lower() == "favorites":
         _render_menu(_favorites_entries())
         return
-    entries = _library_entries()
+    entries, libraries_failed = _library_entries()
+    if libraries_failed:
+        entries.append(
+            ("Libraries unavailable (retry)", _plugin_url(mode="menu", menu="root"))
+        )
     entries.extend(
         [
             ("All Collections", _plugin_url(mode="browse", type="collections")),

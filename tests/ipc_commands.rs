@@ -66,12 +66,13 @@ async fn libraries_command_returns_serialized_supported_views() {
     let reply = ipc::dispatch("LIBRARIES", &client, &state).await.unwrap();
     let views = reply.as_array().unwrap();
 
-    assert_eq!(views.len(), 3);
+    assert_eq!(views.len(), 4);
     assert_eq!(views[0]["id"], "lib-movies");
     assert_eq!(views[0]["name"], "Movies");
     assert_eq!(views[0]["collection_type"], "movies");
     assert_eq!(views[1]["id"], "lib-tv");
     assert_eq!(views[2]["id"], "lib-boxsets");
+    assert_eq!(views[3]["id"], "lib-boxsets-2");
 }
 
 #[tokio::test]

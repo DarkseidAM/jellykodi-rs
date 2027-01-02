@@ -24,6 +24,32 @@ def _admin(base_url: str, path: str, body: dict):
         return json.loads(response.read() or b"null")
 
 
+def _add_second_boxset(fake_jellyfin):
+    _admin(fake_jellyfin.base_url, "/__admin/mutate", {
+        "op": "add_item",
+        "item": {
+            "Id": "jf-boxset-2",
+            "Type": "BoxSet",
+            "MediaType": "Unknown",
+            "Name": "JF Boxed Set 2",
+            "SortName": "JF Boxed Set 2",
+            "Overview": "Synthetic second boxed set.",
+            "ParentId": "jf-lib-boxsets",
+            "IsFolder": True,
+            "UserData": {
+                "Played": False,
+                "PlayCount": 0,
+                "PlaybackPositionTicks": 0,
+                "LastPlayedDate": None,
+                "IsFavorite": False,
+            },
+            "People": [],
+            "Studios": [],
+            "LinkedChildren": [],
+        },
+    })
+
+
 @pytest.fixture(autouse=True)
 def _pristine_fake(fake_jellyfin):
     _admin(fake_jellyfin.base_url, "/__admin/reset", {})
@@ -106,11 +132,13 @@ def test_favorites_menu_lists_kinds(sidecar, recorder, run_plugin):
     assert [q["kind"][0] for q in queries] == ["all", "movies", "shows", "collections"]
 
 
-def test_browse_collections_paginates(sidecar, ipc):
+def test_browse_collections_paginates(sidecar, fake_jellyfin, ipc, recorder, run_plugin):
+    exact = ipc("BROWSE collections 0 1")
+    assert [item["title"] for item in exact] == ["JF Boxed Set"]
+
+    _add_second_boxset(fake_jellyfin)
     first = ipc("BROWSE collections 0 1")
-    assert len(first) == 2, first
-    assert first[0]["title"] == "JF Boxed Set"
-    assert first[1]["title"] == "Next page"
+    assert [item["title"] for item in first] == ["JF Boxed Set", "Next page"]
     assert first[1]["is_folder"] is True
     assert first[1]["is_playable"] is False
     query = _query(first[1]["plugin_url"])
@@ -121,10 +149,16 @@ def test_browse_collections_paginates(sidecar, ipc):
         "limit": ["1"],
     }
 
-    assert ipc("BROWSE collections 1 1") == []
+    recorder.reset()
+    run_plugin({key: values[0] for key, values in query.items()})
+    assert _labels(recorder) == ["JF Boxed Set 2"]
+    assert all(_query(url) != query for url in _urls(recorder))
 
 
-def test_root_browse_collections_route_renders_next_page(sidecar, recorder, run_plugin):
+def test_root_browse_collections_route_renders_next_page(
+    sidecar, fake_jellyfin, recorder, run_plugin
+):
+    _add_second_boxset(fake_jellyfin)
     run_plugin({"mode": "browse", "type": "collections", "limit": "1"})
 
     assert recorder.end_of_directory[-1]["succeeded"] is True
@@ -172,4 +206,43 @@ def test_root_browse_favorites_kinds(sidecar, fake_jellyfin, recorder, run_plugi
 
     recorder.reset()
     run_plugin({"mode": "browse", "type": "favorites", "kind": "all"})
-    assert set(_labels(recorder)) == {"JF Sample Movie Multi", "JF Show"}
+    assert set(_labels(recorder)) == {"JF Sample Movie Multi", "JF Show", "JF Boxed Set"}
+
+
+def test_root_menu_reports_library_discovery_failure_and_retry(
+    sidecar, fake_jellyfin, recorder, run_plugin
+):
+    _admin(fake_jellyfin.base_url, "/__admin/fault", {
+        "path_needle": "/Views",
+        "status": 503,
+    })
+    run_plugin({})
+
+    labels = _labels(recorder)
+    assert labels[0] == "Libraries unavailable (retry)"
+    assert "All Collections" in labels
+    assert any(
+        "library discovery failed" in message for _level, message in recorder.logs
+    )
+    retry = next(
+        url for url, li, _folder in recorder.directory_items
+        if li.label == "Libraries unavailable (retry)"
+    )
+    assert _query(retry) == {"mode": ["menu"], "menu": ["root"]}
+
+    _admin(fake_jellyfin.base_url, "/__admin/faults/clear", {})
+    for view_id in ("jf-lib-movies", "jf-lib-tv", "jf-lib-boxsets", "jf-lib-music"):
+        _admin(fake_jellyfin.base_url, "/__admin/mutate", {
+            "op": "remove_item",
+            "id": view_id,
+        })
+    recorder.reset()
+    run_plugin({})
+    assert _labels(recorder) == [
+        "All Collections",
+        "Favorites",
+        "Recently Added",
+        "Continue Watching",
+        "Next Up",
+        "Search",
+    ]

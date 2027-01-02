@@ -162,6 +162,7 @@ pub fn mock_response(line: &str) -> String {
             {"Id": "lib-movies", "Name": "Movies", "CollectionType": "movies"},
             {"Id": "lib-tv", "Name": "TV Shows", "CollectionType": "tvshows"},
             {"Id": "lib-boxsets", "Name": "Collections", "CollectionType": "boxsets"},
+            {"Id": "lib-boxsets-2", "Name": "Collections 2", "CollectionType": "boxsets"},
             {"Id": "lib-music", "Name": "Music", "CollectionType": "music"}
         ]})
         .to_string();
@@ -207,6 +208,14 @@ pub fn mock_response(line: &str) -> String {
             return json!({"Items": []}).to_string();
         }
         if line.contains("Filters=IsFavorite") {
+            if line.contains("IncludeItemTypes=Movie,Series,BoxSet") {
+                return json!({"Items": [
+                    movie_item("fav-movie"),
+                    {"Id": "fav-show", "Name": "fav-show", "Type": "Series"},
+                    {"Id": "fav-box", "Name": "fav-box", "Type": "BoxSet"}
+                ]})
+                .to_string();
+            }
             if line.contains("IncludeItemTypes=Movie,Series") {
                 return json!({"Items": [
                     movie_item("fav-movie"),
@@ -246,9 +255,39 @@ pub fn mock_response(line: &str) -> String {
             return json!({"Items": [{"Id": "lib-show-0", "Name": "Library Show 0", "Type": "Series"}]})
                 .to_string();
         }
+        if line.contains("ParentId=lib-boxsets-2") {
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..2)
+                .map(|i| {
+                    json!({
+                        "Id": format!("other-box-{i}"),
+                        "Name": format!("Other Box {i}"),
+                        "SortName": format!("Other Box {i}"),
+                        "Type": "BoxSet"
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 2}).to_string();
+        }
         if line.contains("ParentId=lib-boxsets") {
-            return json!({"Items": [{"Id": "lib-box-0", "Name": "Library Box 0", "Type": "BoxSet"}]})
-                .to_string();
+            let start = query_u32(line, "StartIndex", 0) as usize;
+            let limit = query_u32(line, "Limit", 100) as usize;
+            let items: Vec<_> = (0..3)
+                .map(|i| {
+                    json!({
+                        "Id": format!("lib-box-{i}"),
+                        "Name": format!("Library Box {i}"),
+                        "SortName": format!("Library Box {i}"),
+                        "Type": "BoxSet"
+                    })
+                })
+                .skip(start)
+                .take(limit)
+                .collect();
+            return json!({"Items": items, "StartIndex": start, "TotalRecordCount": 3}).to_string();
         }
         if line.contains("IncludeItemTypes=BoxSet") {
             let start = query_u32(line, "StartIndex", 0) as usize;

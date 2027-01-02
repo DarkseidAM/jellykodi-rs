@@ -975,14 +975,16 @@ impl JellyfinClient {
         fields: &str,
     ) -> Result<ItemsEnvelope> {
         let mut q = format!(
-            "/Users/{}/Items?ParentId={}&Recursive=true&IncludeItemTypes={}&StartIndex={}&Limit={}&Fields={}&EnableTotalRecordCount=false&IsMissing=false",
+            "/Users/{}/Items?ParentId={}&Recursive=true&StartIndex={}&Limit={}&Fields={}&EnableTotalRecordCount=false&IsMissing=false",
             self.user_id,
             urlencoding(parent_id),
-            urlencoding(include_types),
             start_index,
             limit,
             urlencoding(fields),
         );
+        if !include_types.is_empty() {
+            q.push_str(&format!("&IncludeItemTypes={}", urlencoding(include_types)));
+        }
         if !filters.is_empty() {
             q.push_str(&format!("&Filters={}", urlencoding(filters)));
         }

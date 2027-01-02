@@ -1335,17 +1335,19 @@ pub async fn browse_items(client: &JellyfinClient, parent_id: &str) -> Result<Ve
 const BROWSE_DEFAULT_LIMIT: u32 = 100;
 const BROWSE_MAX_LIMIT: u32 = 200;
 
-fn library_query_kind(collection_type: Option<&str>) -> Option<(&'static str, &'static str)> {
+fn library_query_kind(
+    collection_type: Option<&str>,
+) -> Option<(&'static str, &'static str, &'static str)> {
     match collection_type
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase()
         .as_str()
     {
-        "" | "mixed" => Some(("Movie,Series,BoxSet", "video")),
-        "movies" => Some(("Movie", "movie")),
-        "tvshows" => Some(("Series", "tvshow")),
-        "boxsets" => Some(("BoxSet", "set")),
+        "" | "mixed" => Some(("Movie,Series,BoxSet", "video", "mixed")),
+        "movies" => Some(("Movie", "movie", "movies")),
+        "tvshows" => Some(("Series", "tvshow", "tvshows")),
+        "boxsets" => Some(("", "set", "boxsets")),
         _ => None,
     }
 }
@@ -1395,13 +1397,25 @@ fn next_page_item(plugin_url: String, media_type: &str) -> KodiWidgetItem {
     }
 }
 
-fn with_next_page(
-    mut items: Vec<KodiWidgetItem>,
-    full_page: bool,
+fn finish_browse_page<F>(
+    client: &JellyfinClient,
+    mut raw_items: Vec<JellyfinItem>,
+    limit: u32,
     next_url: String,
     media_type: &str,
-) -> Vec<KodiWidgetItem> {
-    if full_page {
+    keep: F,
+) -> Vec<KodiWidgetItem>
+where
+    F: Fn(&JellyfinItem) -> bool,
+{
+    let has_more = raw_items.len() > limit as usize;
+    raw_items.truncate(limit as usize);
+    let mut items: Vec<KodiWidgetItem> = raw_items
+        .into_iter()
+        .filter(keep)
+        .map(|it| to_widget(client, &it))
+        .collect();
+    if has_more {
         items.push(next_page_item(next_url, media_type));
     }
     items
@@ -1437,17 +1451,11 @@ async fn browse_collections(
             "",
             "SortName",
             "Ascending",
-            limit,
+            limit.saturating_add(1),
             start,
             WIDGET_FIELDS,
         )
         .await?;
-    let full_page = env.items.len() == limit as usize;
-    let items = env
-        .items
-        .into_iter()
-        .map(|it| to_widget(client, &it))
-        .collect();
     let next_start = start
         .checked_add(limit)
         .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
@@ -1459,7 +1467,14 @@ async fn browse_collections(
         ("start", &next_start),
         ("limit", &limit_text),
     ]);
-    Ok(with_next_page(items, full_page, next_url, "set"))
+    Ok(finish_browse_page(
+        client,
+        env.items,
+        limit,
+        next_url,
+        "set",
+        |_| true,
+    ))
 }
 
 async fn browse_favorites(
@@ -1469,7 +1484,7 @@ async fn browse_favorites(
     limit: u32,
 ) -> Result<Vec<KodiWidgetItem>> {
     let (include_types, media_type) = match kind {
-        "all" => ("Movie,Series", "video"),
+        "all" => ("Movie,Series,BoxSet", "video"),
         "movies" => ("Movie", "movie"),
         "shows" => ("Series", "tvshow"),
         "collections" => ("BoxSet", "set"),
@@ -1485,17 +1500,11 @@ async fn browse_favorites(
             "IsFavorite",
             "SortName",
             "Ascending",
-            limit,
+            limit.saturating_add(1),
             start,
             WIDGET_FIELDS,
         )
         .await?;
-    let full_page = env.items.len() == limit as usize;
-    let items = env
-        .items
-        .into_iter()
-        .map(|it| to_widget(client, &it))
-        .collect();
     let next_start = start
         .checked_add(limit)
         .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
@@ -1508,22 +1517,36 @@ async fn browse_favorites(
         ("start", &next_start),
         ("limit", &limit_text),
     ]);
-    Ok(with_next_page(items, full_page, next_url, media_type))
+    Ok(finish_browse_page(
+        client,
+        env.items,
+        limit,
+        next_url,
+        media_type,
+        |_| true,
+    ))
 }
 
 async fn browse_library(
     client: &JellyfinClient,
     library_id: &str,
+    kind_hint: Option<&str>,
     start: u32,
     limit: u32,
 ) -> Result<Vec<KodiWidgetItem>> {
-    let views = library_views(client).await?;
-    let view = views
-        .into_iter()
-        .find(|view| view.id == library_id)
-        .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
-    let (include_types, media_type) = library_query_kind(view.collection_type.as_deref())
-        .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
+    let (include_types, media_type, canonical_kind) = match kind_hint {
+        Some(kind) => library_query_kind(Some(kind))
+            .ok_or_else(|| JellyError::Other(format!("unknown library kind: {kind}")))?,
+        None => {
+            let views = library_views(client).await?;
+            let view = views
+                .into_iter()
+                .find(|view| view.id == library_id)
+                .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?;
+            library_query_kind(view.collection_type.as_deref())
+                .ok_or_else(|| JellyError::Other(format!("unknown library: {library_id}")))?
+        }
+    };
     let env = client
         .items_by_parent_page(
             library_id,
@@ -1531,17 +1554,11 @@ async fn browse_library(
             "",
             "SortName",
             "Ascending",
-            limit,
+            limit.saturating_add(1),
             start,
             WIDGET_FIELDS,
         )
         .await?;
-    let full_page = env.items.len() == limit as usize;
-    let items = env
-        .items
-        .into_iter()
-        .map(|it| to_widget(client, &it))
-        .collect();
     let next_start = start
         .checked_add(limit)
         .ok_or_else(|| JellyError::Other("browse start overflow".into()))?
@@ -1551,10 +1568,18 @@ async fn browse_library(
         ("mode", "browse"),
         ("type", "library"),
         ("id", library_id),
+        ("kind", canonical_kind),
         ("start", &next_start),
         ("limit", &limit_text),
     ]);
-    Ok(with_next_page(items, full_page, next_url, media_type))
+    Ok(finish_browse_page(
+        client,
+        env.items,
+        limit,
+        next_url,
+        media_type,
+        |item| canonical_kind != "boxsets" || item.item_type == "BoxSet",
+    ))
 }
 
 pub async fn browse_query(client: &JellyfinClient, args: &str) -> Result<Vec<KodiWidgetItem>> {
@@ -1574,8 +1599,19 @@ pub async fn browse_query(client: &JellyfinClient, args: &str) -> Result<Vec<Kod
             let library_id = parts
                 .next()
                 .ok_or_else(|| JellyError::Other("browse library requires an id".into()))?;
-            let (start, limit) = parse_browse_page(parts.next(), parts.next())?;
-            browse_library(client, library_id, start, limit).await
+            let second = parts.next();
+            let third = parts.next();
+            let fourth = parts.next();
+            let (kind_hint, start, limit) = if let (Some(kind), Some(start), Some(limit)) =
+                (second, third, fourth)
+            {
+                let (start, limit) = parse_browse_page(Some(start), Some(limit))?;
+                ((kind != "-").then_some(kind), start, limit)
+            } else {
+                let (start, limit) = parse_browse_page(second, third)?;
+                (None, start, limit)
+            };
+            browse_library(client, library_id, kind_hint, start, limit).await
         }
         "" => Err(JellyError::Other("browse requires an id or type".into())),
         id => browse_items(client, id).await,
@@ -3267,7 +3303,10 @@ mod tests {
         let views = library_views(&client).await.unwrap();
 
         let ids: Vec<&str> = views.iter().map(|v| v.id.as_str()).collect();
-        assert_eq!(ids, vec!["lib-movies", "lib-tv", "lib-boxsets"]);
+        assert_eq!(
+            ids,
+            vec!["lib-movies", "lib-tv", "lib-boxsets", "lib-boxsets-2"]
+        );
         assert!(mock.saw("/Users/u1/Views"));
     }
 
@@ -3299,7 +3338,14 @@ mod tests {
                 .any(|p| p.contains("IncludeItemTypes=BoxSet")
                     && p.contains("SortBy=SortName")
                     && p.contains("StartIndex=2")
-                    && p.contains("Limit=2"))
+                    && p.contains("Limit=3"))
+        );
+
+        let exact = browse_query(&client, "collections 0 3").await.unwrap();
+        assert_eq!(exact.len(), 3);
+        assert!(
+            exact.iter().all(|it| it.title != "Next page"),
+            "an exactly full final page must not link to an empty next page"
         );
 
         assert!(browse_query(&client, "collections 0 0").await.is_err());
@@ -3316,7 +3362,7 @@ mod tests {
         };
 
         let all = browse_favorites(&client, "all", 0, 10).await.unwrap();
-        assert_eq!(titles(&all), vec!["fav-movie", "fav-show"]);
+        assert_eq!(titles(&all), vec!["fav-movie", "fav-show", "fav-box"]);
 
         let movies = browse_favorites(&client, "movies", 0, 10).await.unwrap();
         assert_eq!(titles(&movies), vec!["fav-movie"]);
@@ -3351,6 +3397,7 @@ mod tests {
         assert_eq!(movies[1].title, "Next page");
         assert!(movies[1].plugin_url.contains("type=library"));
         assert!(movies[1].plugin_url.contains("id=lib-movies"));
+        assert!(movies[1].plugin_url.contains("kind=movies"));
         assert!(movies[1].plugin_url.contains("start=1"));
         assert!(movies[1].plugin_url.contains("limit=1"));
         assert!(
@@ -3360,7 +3407,27 @@ mod tests {
                     && p.contains("IncludeItemTypes=Movie")
                     && p.contains("SortBy=SortName")
                     && p.contains("StartIndex=0")
-                    && p.contains("Limit=1"))
+                    && p.contains("Limit=2"))
+        );
+
+        let views_requests = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Views"))
+            .count();
+        assert_eq!(views_requests, 1);
+        let second = browse_query(&client, "library lib-movies movies 1 1")
+            .await
+            .unwrap();
+        assert_eq!(second[0].title, "Library Movie 1");
+        let views_requests_after = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("/Users/u1/Views"))
+            .count();
+        assert_eq!(
+            views_requests_after, views_requests,
+            "later pages must reuse the collection kind instead of re-fetching views"
         );
 
         let shows = browse_query(&client, "library lib-tv 0 10").await.unwrap();
@@ -3381,6 +3448,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown library"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn browse_collections_library_scopes_sets_per_view() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+
+        let first = browse_query(&client, "library lib-boxsets - 0 10")
+            .await
+            .unwrap();
+        let first_titles: Vec<String> = first.iter().map(|it| it.title.clone()).collect();
+        assert_eq!(
+            first_titles,
+            vec!["Library Box 0", "Library Box 1", "Library Box 2"]
+        );
+        assert!(
+            mock.paths().iter().any(|p| {
+                p.contains("ParentId=lib-boxsets&") && !p.contains("IncludeItemTypes=")
+            }),
+            "collections libraries must query by ParentId without the BoxSet-only filter"
+        );
+
+        let second = browse_query(&client, "library lib-boxsets-2 - 0 10")
+            .await
+            .unwrap();
+        let second_titles: Vec<String> = second.iter().map(|it| it.title.clone()).collect();
+        assert_eq!(second_titles, vec!["Other Box 0", "Other Box 1"]);
     }
 
     #[tokio::test]
