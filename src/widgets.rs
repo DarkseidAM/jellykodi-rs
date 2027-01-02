@@ -1040,6 +1040,17 @@ where
         Ok(outcome) => outcome,
         Err(_) => {
             tracing::warn!("movie recommendations timed out after {timeout:?}");
+            // Register the pending error/timeout fallback BEFORE checking readiness
+            // so the random_movies publisher cannot observe `0` and miss this fallback
+            // if it finishes concurrently with the timeout branch.
+            if let Some(flag) = fallback_state {
+                let _ = flag.compare_exchange(
+                    0,
+                    2,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
             match ready_shared_random_movies(timeout_random_movies) {
                 Some(items) => {
                     let kind = fallback_state
@@ -1051,17 +1062,7 @@ where
                         Some(RecommendationsOutcome::ErrorFallback(items))
                     }
                 }
-                None => {
-                    if let Some(flag) = fallback_state {
-                        let _ = flag.compare_exchange(
-                            0,
-                            2,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                        );
-                    }
-                    None
-                }
+                None => None,
             }
         }
     }
@@ -2112,6 +2113,42 @@ mod tests {
             }
             _ => panic!("timeout should fall back to the ready random movies"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recommendations_timeout_registers_fallback_before_ready_check() {
+        let mock = spawn_mock();
+        let (client, _state) = client_and_state(&mock);
+        let raw: JellyfinItem = serde_json::from_value(movie_item("late-random")).unwrap();
+        let late = to_widget(&client, &raw);
+        let (tx, rx) = tokio::sync::watch::channel(RandomMoviesShare::Pending);
+        let fallback_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let fallback_task = Arc::clone(&fallback_state);
+
+        let handle = tokio::spawn(async move {
+            let mut timeout_receiver = rx;
+            recommendations_with_deadline(
+                std::future::pending::<Option<RecommendationsOutcome>>(),
+                Duration::from_secs(30),
+                &mut timeout_receiver,
+                Some(&fallback_task),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(handle.await.unwrap().is_none());
+        // Flag must already be registered as ErrorFallback (2) before random movies resolve.
+        assert_eq!(
+            fallback_state.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        // Once random movies finish, the publisher observes 2 and clears it.
+        let _ = tx.send(RandomMoviesShare::Ready(Ok(vec![late])));
+        assert_eq!(
+            fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 
     #[tokio::test]
