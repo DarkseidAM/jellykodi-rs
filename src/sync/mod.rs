@@ -3437,11 +3437,20 @@ async fn reconcile_pending_stopped_reports(
     cfg: &Config,
     state: &Arc<AppState>,
 ) {
+    const RECONCILE_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
     let pending = state.pending_stopped_reports_matching(|key| client.account_key_matches(key));
     if pending.is_empty() {
         return;
     }
+    let deadline = Instant::now() + RECONCILE_PASS_BUDGET;
     for (canonical_id, report) in pending {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            warn!("stopped-report reconciliation budget exhausted; deferring remaining reports");
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
         if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
             continue;
         }
@@ -3457,8 +3466,9 @@ async fn reconcile_pending_stopped_reports(
             state.release_stop_gate(&canonical_id, &gate).await;
             continue;
         }
-        let outcome = client
-            .reporting_stopped(
+        let outcome = tokio::time::timeout(
+            remaining,
+            client.reporting_stopped(
                 &report.item_id,
                 &report.media_source_id,
                 &report.play_session_id,
@@ -3467,11 +3477,29 @@ async fn reconcile_pending_stopped_reports(
                 &report.play_method,
                 report.failed,
                 &report.next_media_type,
-            )
-            .await;
+            ),
+        )
+        .await;
         drop(stop_guard);
         state.release_stop_gate(&canonical_id, &gate).await;
+        let outcome = match outcome {
+            Ok(inner) => inner,
+            Err(_elapsed) => {
+                warn!(
+                    item = %canonical_id,
+                    "timed out reconciling pending reporting_stopped; deferring remaining reports"
+                );
+                break;
+            }
+        };
         let terminal_missing = matches!(&outcome, Err(e) if is_missing_item(e));
+        let connectivity_failure = matches!(
+            &outcome,
+            Err(JellyError::Offline)
+        ) || matches!(
+            &outcome,
+            Err(JellyError::Http(e)) if e.is_connect() || e.is_timeout()
+        );
         match outcome {
             Ok(()) => {
                 info!(
@@ -3491,6 +3519,9 @@ async fn reconcile_pending_stopped_reports(
                     error = %e,
                     "failed to reconcile pending reporting_stopped; keeping unsent marker"
                 );
+                if connectivity_failure {
+                    break;
+                }
                 continue;
             }
         }

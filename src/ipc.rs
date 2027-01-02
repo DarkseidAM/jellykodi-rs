@@ -372,14 +372,36 @@ pub async fn dispatch(
         let item_id = id.trim();
         let admitted_key = client.account_key();
         // Acquire the canonical stop gate before the map guard to match the stop path's
-        // lock order and serialize PLAYED against pending alias stop-report reconciliation.
-        let gate_key = resolve_canonical_gate_key(state, item_id).await;
-        let play_gate = state.stop_gate(&gate_key).await;
-        let play_stop = play_gate.lock().await;
+        // lock order, revalidating the canonical ID under the map guard so a concurrent
+        // publication cannot let PLAYED and a pending stop retry hold different gates.
+        let mut gate_key = resolve_canonical_gate_key(state, item_id).await;
+        let (play_gate, play_stop, canonical_id, aliases, map_path, _map_guard) = {
+            let mut retries = 0u32;
+            loop {
+                let gate = state.stop_gate(&gate_key).await;
+                let play_stop = Arc::clone(&gate).lock_owned().await;
+                let resolved = resolve_userdata_aliases(state, item_id).await;
+                let (canonical_id, aliases, map_path, _map_guard) = match resolved {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(play_stop);
+                        state.release_stop_gate(&gate_key, &gate).await;
+                        return Err(e);
+                    }
+                };
+                if canonical_id != gate_key && retries < 4 {
+                    drop(_map_guard);
+                    drop(play_stop);
+                    state.release_stop_gate(&gate_key, &gate).await;
+                    gate_key = canonical_id;
+                    retries += 1;
+                    continue;
+                }
+                break (gate, play_stop, canonical_id, aliases, map_path, _map_guard);
+            }
+        };
         let played_res: Result<()> = async {
             let played_epoch_before = state.userdata_epoch();
-            let (canonical_id, aliases, map_path, _map_guard) =
-                resolve_userdata_aliases(state, item_id).await?;
             // Recheck the transition fence and admitted account after waiting on the
             // gate and map guard so fenced/superseded PLAYED never mutates server state.
             ensure_no_library_transition(state, "played update")?;
@@ -795,10 +817,10 @@ async fn handle_event_inner(
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
-                let gate_key = resolve_canonical_gate_key(&s, &iid).await;
-                let gate = s.stop_gate(&gate_key).await;
+                let mut gate_key = resolve_canonical_gate_key(&s, &iid).await;
+                let mut gate = s.stop_gate(&gate_key).await;
                 tokio::spawn(async move {
-                    let _stop = gate.lock().await;
+                    let mut _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
                     // Hold the shared map guard across reporting and the local
                     // write so publication waits for admitted stop writes.
@@ -806,6 +828,7 @@ async fn handle_event_inner(
                     let mut _map_guard = None;
                     let mut guarded_map_path = None;
                     let mut guarded_identity = None;
+                    let mut gate_retries = 0u32;
                     for attempt in 0..5u32 {
                         if attempt > 0 {
                             let delay_ms = 50u64 << (attempt - 1);
@@ -862,6 +885,30 @@ async fn handle_event_inner(
                             }
                         };
                         if !guard_error {
+                            // Revalidate the canonical gate key under the map guard without
+                            // acquiring a second gate while holding the map guard.
+                            if gate_retries < 4
+                                && let Some(path) = guarded_map_path.clone()
+                            {
+                                let item_owned = iid.clone();
+                                let resolved = tokio::task::spawn_blocking(move || {
+                                    read_userdata_aliases(&path, &item_owned)
+                                        .map(|(canon, _)| canon)
+                                        .unwrap_or(item_owned)
+                                })
+                                .await
+                                .unwrap_or_else(|_| iid.clone());
+                                if resolved != gate_key {
+                                    drop(_map_guard.take());
+                                    drop(_stop);
+                                    s.release_stop_gate(&gate_key, &gate).await;
+                                    gate_key = resolved;
+                                    gate = s.stop_gate(&gate_key).await;
+                                    _stop = gate.lock().await;
+                                    gate_retries += 1;
+                                    continue;
+                                }
+                            }
                             break;
                         }
                         drop(_map_guard.take());
@@ -2059,5 +2106,114 @@ mod tests {
             state.has_unsent_local_userdata("m1"),
             "PLAYED must not clear an unsent marker written after its epoch snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn played_revalidates_canonical_gate_key_after_map_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let played_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let played_hits_srv = Arc::clone(&played_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let played_hits_srv = Arc::clone(&played_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.lines().next().unwrap_or("").contains("/PlayedItems/A") {
+                        played_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let map_path = dir.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 1, 1);",
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: dir.path().join("db"),
+            staging_dir: dir.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: cfg.kodi_db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        // Verify initial lookup resolves to A, then remap A -> B while holding
+        // B's stop gate and an exclusive map lock across the transition.
+        assert_eq!(resolve_canonical_gate_key(&state, "A").await, "A");
+        let gate_b = state.stop_gate("B").await;
+        let stop_b = gate_b.lock().await;
+        let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
+
+        let c_played = client.clone();
+        let s_played = Arc::clone(&state);
+        let mut played_task =
+            tokio::spawn(async move { dispatch("PLAYED A", &c_played, &s_played).await });
+
+        // Give PLAYED A a moment to resolve gate_key="A" and block on the map guard.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+        drop(swap_lock);
+
+        // PLAYED A must revalidate canonical ID B, drop gate A, and wait on gate B.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            &mut played_task,
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "PLAYED A must wait on canonical gate B after remap"
+        );
+        assert_eq!(
+            played_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "PLAYED A must not reach server while gate B is held"
+        );
+
+        drop(stop_b);
+        state.release_stop_gate("B", &gate_b).await;
+        assert_eq!(
+            played_task.await.unwrap().unwrap(),
+            json!({"ok": true})
+        );
+        server.abort();
+        assert_eq!(played_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
