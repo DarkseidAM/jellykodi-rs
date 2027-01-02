@@ -937,6 +937,38 @@ def _apply_server_settings() -> None:
         pass
 
 
+def _ensure_setup_complete() -> bool:
+    """Return True when addon config is complete; otherwise notify once and fail the directory."""
+    try:
+        cfg = addon_config.load_config(addon=ADDON)
+    except addon_config.ConfigError as exc:
+        xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
+        cfg = {}
+    if not addon_config.config_complete(cfg):
+        show_notice = True
+        try:
+            win = xbmcgui.Window(10000)
+            if win.getProperty("jellykodi.setup_notified"):
+                show_notice = False
+            else:
+                win.setProperty("jellykodi.setup_notified", "1")
+        except Exception:
+            pass
+        if show_notice:
+            try:
+                xbmcgui.Dialog().notification(
+                    "JellyKodi",
+                    "Finish setup in Settings -> Jellyfin -> Setup wizard",
+                    xbmcgui.NOTIFICATION_INFO,
+                    5000,
+                )
+            except Exception:
+                pass
+        _fail_dir()
+        return False
+    return True
+
+
 def main() -> None:
     params = dict(parse_qsl(sys.argv[2].lstrip("?"))) if len(sys.argv) > 2 else {}
     mode = params.get("mode", "")
@@ -945,6 +977,8 @@ def main() -> None:
     if mode == "play":
         resolve_play(params.get("id", ""))
     elif mode in ("root", "menu"):
+        if not _ensure_setup_complete():
+            return
         render_menu(params.get("menu", ""))
     elif mode == "browse":
         render_browse(params)
@@ -1011,32 +1045,7 @@ def main() -> None:
         except Exception:
             pass
     else:
-        try:
-            cfg = addon_config.load_config(addon=ADDON)
-        except addon_config.ConfigError as exc:
-            xbmc.log(f"[jellykodi] config unreadable: {exc}", xbmc.LOGERROR)
-            cfg = {}
-        if not addon_config.config_complete(cfg):
-            show_notice = True
-            try:
-                win = xbmcgui.Window(10000)
-                if win.getProperty("jellykodi.setup_notified"):
-                    show_notice = False
-                else:
-                    win.setProperty("jellykodi.setup_notified", "1")
-            except Exception:
-                pass
-            if show_notice:
-                try:
-                    xbmcgui.Dialog().notification(
-                        "JellyKodi",
-                        "Finish setup in Settings -> Jellyfin -> Setup wizard",
-                        xbmcgui.NOTIFICATION_INFO,
-                        5000,
-                    )
-                except Exception:
-                    pass
-            _fail_dir()
+        if not _ensure_setup_complete():
             return
         render_widget(params.get("type", "continue_watching"))
 
