@@ -9921,28 +9921,35 @@ mod tests {
 
         let server = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    continue;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("POST /Sessions/Playing/Stopped") {
-                    order_srv.lock().unwrap().push("retry_started");
-                    retry_started_srv.notify_one();
-                    release_retry_srv.notified().await;
-                    order_srv.lock().unwrap().push("retry_finished");
-                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                } else if first_line.contains("/PlayedItems/P") {
-                    order_srv.lock().unwrap().push("played_request");
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                } else {
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                }
+                let retry_started_srv = Arc::clone(&retry_started_srv);
+                let release_retry_srv = Arc::clone(&release_retry_srv);
+                let order_srv = Arc::clone(&order_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                        order_srv.lock().unwrap().push("retry_started");
+                        retry_started_srv.notify_one();
+                        release_retry_srv.notified().await;
+                        order_srv.lock().unwrap().push("retry_finished");
+                        let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/PlayedItems/P") {
+                        order_srv.lock().unwrap().push("played_request");
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
             }
         });
 

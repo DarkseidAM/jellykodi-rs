@@ -226,6 +226,29 @@ def _save_library_upgrade_seen(daemon_id: str | None, gen: int) -> None:
         xbmc.log(f"[jellykodi] failed to persist library upgrade seen state: {exc}", xbmc.LOGWARNING)
 
 
+def _capture_startup_baseline(st0: dict, notif_state: dict) -> int:
+    """Capture initial library/restart baselines from the first STATUS payload."""
+    notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
+    notif_state["seen_full_sync"] = st0.get("last_full_sync")
+    st0_daemon_id = _daemon_instance_id(st0)
+    st0_seen_gen = notif_state.get("seen_library_upgrade_gen", 0)
+    if st0_daemon_id is not None and st0_daemon_id != notif_state.get("seen_daemon_id"):
+        st0_seen_gen = 0
+    st0_notice = st0.get("library_upgrade_notice")
+    st0_upgrade_gen = int(st0.get("library_upgrade_gen") or 0)
+    st0_unseen_failure = (
+        st0_upgrade_gen > st0_seen_gen
+        and isinstance(st0_notice, dict)
+        and st0_notice.get("kind") == "failed"
+    )
+    notif_state["seen_needs_restart"] = (
+        False
+        if (st0.get("library_upgrade_pending") or st0_unseen_failure)
+        else bool(st0.get("needs_restart"))
+    )
+    return int(st0.get("widget_gen") or 0)
+
+
 def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=None) -> None:
     """Process library sync and format-upgrade notifications from a STATUS payload."""
     cur_daemon_id = _daemon_instance_id(st)
@@ -1101,27 +1124,7 @@ def run_service() -> None:
             if notif_state["seen_library_gen"] is None:
                 st0 = daemon_status()
                 if st0 is not None:
-                    notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
-                    notif_state["seen_full_sync"] = st0.get("last_full_sync")
-                    st0_daemon_id = _daemon_instance_id(st0)
-                    st0_seen_gen = notif_state.get("seen_library_upgrade_gen", 0)
-                    if st0_daemon_id is not None and st0_daemon_id != notif_state.get(
-                        "seen_daemon_id"
-                    ):
-                        st0_seen_gen = 0
-                    st0_notice = st0.get("library_upgrade_notice")
-                    st0_upgrade_gen = int(st0.get("library_upgrade_gen") or 0)
-                    st0_unseen_failure = (
-                        st0_upgrade_gen > st0_seen_gen
-                        and isinstance(st0_notice, dict)
-                        and st0_notice.get("kind") == "failed"
-                    )
-                    notif_state["seen_needs_restart"] = (
-                        False
-                        if (st0.get("library_upgrade_pending") or st0_unseen_failure)
-                        else bool(st0.get("needs_restart"))
-                    )
-                    seen_widget_gen = int(st0.get("widget_gen") or 0)
+                    seen_widget_gen = _capture_startup_baseline(st0, notif_state)
             # Skin builds home containers before this service starts the daemon.
             # ReloadSkin once per Kodi process after the widget cache is warm.
             # The flag is keyed by the Kodi pid so a skin reload does not loop,

@@ -497,11 +497,12 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
                 "reason": "boom",
             },
         }
-        self.service._process_status_notifications(new_daemon_poll, self.state)
-        self.assertEqual(self.dialog.notification.call_count, 1)
+        # Exercise run_service()'s startup baseline capture directly first.
+        self.service._capture_startup_baseline(new_daemon_poll, self.state)
         self.assertFalse(self.state["seen_needs_restart"])
+        self.assertEqual(self.state["seen_library_gen"], 1)
 
-        # Subsequent unchanged poll displays the deferred restart notice.
+        # First notification poll shows failure notice AND deferred restart notice.
         self.service._process_status_notifications(new_daemon_poll, self.state)
         self.assertEqual(self.dialog.notification.call_count, 2)
         self.assertTrue(self.state["seen_needs_restart"])
