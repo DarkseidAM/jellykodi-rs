@@ -9903,4 +9903,132 @@ mod tests {
             "superseded pending stop report on B must be removed before epoch transfer"
         );
     }
+
+    #[tokio::test]
+    async fn played_on_canonical_waits_for_in_flight_alias_stop_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let retry_started = Arc::new(tokio::sync::Notify::new());
+        let retry_started_srv = Arc::clone(&retry_started);
+        let release_retry = Arc::new(tokio::sync::Notify::new());
+        let release_retry_srv = Arc::clone(&release_retry);
+        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order_srv = Arc::clone(&order);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                    order_srv.lock().unwrap().push("retry_started");
+                    retry_started_srv.notify_one();
+                    release_retry_srv.notified().await;
+                    order_srv.lock().unwrap().push("retry_finished");
+                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/PlayedItems/P") {
+                    order_srv.lock().unwrap().push("played_request");
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('P', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'P', 'src-a');",
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let key = client.account_key();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: cfg.kodi_db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        let write_epoch = state.record_local_userdata_write_with_aliases("P", &[], false);
+        state.record_pending_stopped_report(
+            "P",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 100,
+                duration_ticks: 1000,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: key,
+                write_epoch,
+            },
+        );
+
+        let c_retry = client.clone();
+        let cfg_retry = cfg.clone();
+        let s_retry = Arc::clone(&state);
+        let retry_task = tokio::spawn(async move {
+            reconcile_pending_stopped_reports(&c_retry, &cfg_retry, &s_retry).await;
+        });
+
+        retry_started.notified().await;
+
+        let c_played = client.clone();
+        let s_played = Arc::clone(&state);
+        let mut played_task = tokio::spawn(async move {
+            crate::ipc::dispatch("PLAYED P", &c_played, &s_played).await
+        });
+
+        // PLAYED P must stay blocked on the canonical gate while alias A's retry POST is in flight.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            &mut played_task,
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "PLAYED P must wait for in-flight alias stop retry"
+        );
+
+        release_retry.notify_one();
+        retry_task.await.unwrap();
+        let played_res = played_task.await.unwrap();
+        server.abort();
+
+        assert!(played_res.is_ok(), "PLAYED P failed: {played_res:?}");
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["retry_started", "retry_finished", "played_request"]
+        );
+    }
 }

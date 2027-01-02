@@ -1103,10 +1103,16 @@ def run_service() -> None:
                 if st0 is not None:
                     notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
                     notif_state["seen_full_sync"] = st0.get("last_full_sync")
+                    st0_daemon_id = _daemon_instance_id(st0)
+                    st0_seen_gen = notif_state.get("seen_library_upgrade_gen", 0)
+                    if st0_daemon_id is not None and st0_daemon_id != notif_state.get(
+                        "seen_daemon_id"
+                    ):
+                        st0_seen_gen = 0
                     st0_notice = st0.get("library_upgrade_notice")
                     st0_upgrade_gen = int(st0.get("library_upgrade_gen") or 0)
                     st0_unseen_failure = (
-                        st0_upgrade_gen > notif_state.get("seen_library_upgrade_gen", 0)
+                        st0_upgrade_gen > st0_seen_gen
                         and isinstance(st0_notice, dict)
                         and st0_notice.get("kind") == "failed"
                     )

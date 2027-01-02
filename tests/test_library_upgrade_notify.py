@@ -475,6 +475,37 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.assertEqual(self.dialog.notification.call_count, 2)
         self.assertTrue(self.state["seen_needs_restart"])
 
+    def test_startup_new_daemon_with_same_gen_failed_upgrade_preserves_restart_notice(self):
+        # Prior daemon inst-1 already displayed generation 1.
+        self.state["seen_daemon_id"] = "inst-1"
+        self.state["seen_library_upgrade_gen"] = 1
+        self.state["seen_library_gen"] = None
+        new_daemon_poll = {
+            "pid": 202,
+            "instance_id": "inst-2",
+            "syncing": False,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": True,
+            "library_items": 13,
+            "library_upgrade_gen": 1,
+            "library_upgrade_pending": False,
+            "library_upgrade_notice": {
+                "kind": "failed",
+                "version": 1,
+                "attempts": 3,
+                "reason": "boom",
+            },
+        }
+        self.service._process_status_notifications(new_daemon_poll, self.state)
+        self.assertEqual(self.dialog.notification.call_count, 1)
+        self.assertFalse(self.state["seen_needs_restart"])
+
+        # Subsequent unchanged poll displays the deferred restart notice.
+        self.service._process_status_notifications(new_daemon_poll, self.state)
+        self.assertEqual(self.dialog.notification.call_count, 2)
+        self.assertTrue(self.state["seen_needs_restart"])
+
 
 if __name__ == "__main__":
     unittest.main()
