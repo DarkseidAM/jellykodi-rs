@@ -3658,27 +3658,47 @@ fn resolve_file_id(conn: &Connection, map_path: &Path, jellyfin_id: &str) -> Res
     Ok(None)
 }
 
+/// Resolve a Jellyfin item ID (or sibling alias) to the canonical mapped item ID.
+pub fn canonical_mapped_id(map_path: &Path, jellyfin_id: &str) -> Result<Option<String>> {
+    if MapDb::lookup(map_path, jellyfin_id)?.is_some() {
+        return Ok(Some(jellyfin_id.to_string()));
+    }
+    MapDb::lookup_sibling(map_path, jellyfin_id)
+}
+
 pub fn apply_item_userdata(
     videos: &Path,
     map_path: &Path,
     jellyfin_id: &str,
     item: &JellyfinItem,
 ) -> Result<()> {
+    apply_item_userdata_checked(videos, map_path, jellyfin_id, item).map(|_| ())
+}
+
+pub fn apply_item_userdata_checked(
+    videos: &Path,
+    map_path: &Path,
+    jellyfin_id: &str,
+    item: &JellyfinItem,
+) -> Result<bool> {
     if item.user_data.is_none() || !videos.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
     let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let (play_count, last_played, pos) = userdata(item);
     let dur = item.runtime_ticks.unwrap_or(0) / 10_000_000;
     let tx = conn.transaction()?;
-    tx.execute(
+    let updated = tx.execute(
         "UPDATE files SET playCount=?1, lastPlayed=?2 WHERE idFile=?3",
         params![play_count, last_played, file_id],
     )?;
+    if updated == 0 {
+        return Ok(false);
+    }
     tx.execute(
         "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
         params![file_id],
@@ -3690,7 +3710,7 @@ pub fn apply_item_userdata(
         )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn apply_playback(
@@ -3699,7 +3719,7 @@ pub fn apply_playback(
     jellyfin_id: &str,
     pos_secs: f64,
     duration_secs: f64,
-) -> Result<()> {
+) -> Result<bool> {
     apply_playback_inner(videos, map_path, jellyfin_id, pos_secs, duration_secs, true)
 }
 
@@ -3709,7 +3729,7 @@ pub fn apply_playback_without_increment(
     jellyfin_id: &str,
     pos_secs: f64,
     duration_secs: f64,
-) -> Result<()> {
+) -> Result<bool> {
     apply_playback_inner(
         videos,
         map_path,
@@ -3727,44 +3747,132 @@ fn apply_playback_inner(
     pos_secs: f64,
     duration_secs: f64,
     allow_increment: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if !videos.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let mut conn = Connection::open(videos)?;
     conn.busy_timeout(std::time::Duration::from_secs(8))?;
     let Some(file_id) = resolve_file_id(&conn, map_path, jellyfin_id)? else {
-        return Ok(());
+        return Ok(false);
     };
     let tx = conn.transaction()?;
     let played = duration_secs > 0.0 && pos_secs / duration_secs >= 0.90;
-    if played {
+    let applied = if played {
         let sql = if allow_increment {
             "UPDATE files SET playCount = COALESCE(playCount,0)+1, lastPlayed = datetime('now') WHERE idFile=?1"
         } else {
             "UPDATE files SET playCount = COALESCE(NULLIF(playCount,0),1), lastPlayed = datetime('now') WHERE idFile=?1"
         };
-        tx.execute(sql, params![file_id])?;
-        tx.execute(
-            "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![file_id],
-        )?;
+        let updated = tx.execute(sql, params![file_id])?;
+        if updated == 0 {
+            false
+        } else {
+            tx.execute(
+                "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+                params![file_id],
+            )?;
+            true
+        }
     } else if pos_secs > 0.0 {
-        tx.execute(
+        let updated = tx.execute(
             "UPDATE files SET lastPlayed = datetime('now') WHERE idFile=?1",
             params![file_id],
         )?;
+        if updated == 0 {
+            false
+        } else {
+            tx.execute(
+                "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
+                params![file_id],
+            )?;
+            tx.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
+                params![file_id, pos_secs, duration_secs],
+            )?;
+            true
+        }
+    } else {
+        false
+    };
+    tx.commit()?;
+    Ok(applied)
+}
+
+/// Copy exact local playback state (`files.playCount`, `files.lastPlayed`, and
+/// resume `bookmark` where `type = 1`) from the live DB pair into the staged
+/// DB pair for each specified Jellyfin item ID.
+///
+/// Must be called while holding the exclusive map swap lock so no stop write
+/// can land between reading live state and swapping the staged DBs into place.
+/// Idempotent across retries because it copies the exact persisted values.
+pub fn rebase_local_playback_state(
+    live_videos: &Path,
+    live_map: &Path,
+    staging_videos: &Path,
+    staging_map: &Path,
+    item_ids: &[String],
+) -> Result<usize> {
+    if item_ids.is_empty()
+        || !live_videos.exists()
+        || !staging_videos.exists()
+        || !live_map.exists()
+        || !staging_map.exists()
+    {
+        return Ok(0);
+    }
+    let live_conn =
+        Connection::open_with_flags(live_videos, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    use rusqlite::OptionalExtension;
+    live_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let mut staging_conn = Connection::open(staging_videos)?;
+    staging_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = staging_conn.transaction()?;
+    let mut rebased = 0usize;
+    for item_id in item_ids {
+        let Some(live_file_id) = resolve_file_id(&live_conn, live_map, item_id)? else {
+            continue;
+        };
+        let Some(staging_file_id) = resolve_file_id(&tx, staging_map, item_id)? else {
+            continue;
+        };
+        let row: Option<(Option<i64>, Option<String>)> = live_conn
+            .query_row(
+                "SELECT playCount, lastPlayed FROM files WHERE idFile = ?1",
+                params![live_file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((play_count, last_played)) = row else {
+            continue;
+        };
+        let bookmark: Option<(f64, f64, String)> = live_conn
+            .query_row(
+                "SELECT timeInSeconds, totalTimeInSeconds, COALESCE(player, 'VideoPlayer') \
+                 FROM bookmark WHERE idFile = ?1 AND type = 1 LIMIT 1",
+                params![live_file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
         tx.execute(
-            "DELETE FROM bookmark WHERE idFile=?1 AND type=1",
-            params![file_id],
+            "UPDATE files SET playCount = ?1, lastPlayed = ?2 WHERE idFile = ?3",
+            params![play_count, last_played, staging_file_id],
         )?;
         tx.execute(
-            "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (?1,?2,?3,'VideoPlayer',1)",
-            params![file_id, pos_secs, duration_secs],
+            "DELETE FROM bookmark WHERE idFile = ?1 AND type = 1",
+            params![staging_file_id],
         )?;
+        if let Some((time_secs, total_secs, player)) = bookmark {
+            tx.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![staging_file_id, time_secs, total_secs, player],
+            )?;
+        }
+        rebased += 1;
     }
     tx.commit()?;
-    Ok(())
+    Ok(rebased)
 }
 
 pub fn search_local(
@@ -3966,6 +4074,14 @@ pub fn rewrite_art_urls_in_place(
     Ok(updated)
 }
 
+/// Manual schema/content version of the generated Kodi video DB and map DB.
+/// Bump this integer whenever the contents or schema written into the Kodi DB
+/// or map DB change in a way that requires existing libraries to rebuild.
+pub const LIBRARY_FORMAT_VERSION: u32 = 1;
+
+/// Meta key in the map DB storing the stamped [`LIBRARY_FORMAT_VERSION`].
+pub const LIBRARY_FORMAT_VERSION_META_KEY: &str = "library_format_version";
+
 pub struct MapDb;
 
 impl MapDb {
@@ -4122,6 +4238,13 @@ impl MapDb {
         tx.execute(
             "INSERT OR REPLACE INTO meta (k,v) VALUES ('last_delta', ?1)",
             params![delta_boundary],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k,v) VALUES (?1, ?2)",
+            params![
+                LIBRARY_FORMAT_VERSION_META_KEY,
+                LIBRARY_FORMAT_VERSION.to_string()
+            ],
         )?;
         if sibling_map_complete {
             tx.execute(
@@ -6185,6 +6308,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(primary, "jf1");
+    }
+
+    #[test]
+    fn rebuild_and_finalize_stamps_library_format_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let rows = vec![MapEntry {
+            jellyfin_id: "jf1".into(),
+            kind: "movie".into(),
+            kodi_id: 7,
+            file_id: 9,
+        }];
+
+        MapDb::rebuild_and_finalize(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+
+        assert_eq!(
+            MapDb::get_meta_strict(&map_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some(LIBRARY_FORMAT_VERSION.to_string())
+        );
+    }
+
+    #[test]
+    fn stage_map_rebuild_preserves_live_version_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let live_path = temp.path().join("map.db");
+        let staging_path = temp.path().join("map.db.staging");
+
+        MapDb::set_meta(&live_path, LIBRARY_FORMAT_VERSION_META_KEY, "0").unwrap();
+
+        let rows = vec![MapEntry {
+            jellyfin_id: "jf1".into(),
+            kind: "movie".into(),
+            kodi_id: 7,
+            file_id: 9,
+        }];
+        let plan = MapRebuildPlan {
+            publication_id: "pub-1",
+            count: 1,
+            rows: &rows,
+            siblings: &[],
+            sibling_map_complete: false,
+            delta_boundary: "2026-01-01T00:00:00Z",
+            identity: None,
+        };
+
+        stage_map_rebuild(&live_path, &staging_path, &plan).unwrap();
+
+        // New version is written only to staging; live stays at "0" until published.
+        assert_eq!(
+            MapDb::get_meta_strict(&staging_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some(LIBRARY_FORMAT_VERSION.to_string())
+        );
+        assert_eq!(
+            MapDb::get_meta_strict(&live_path, LIBRARY_FORMAT_VERSION_META_KEY).unwrap(),
+            Some("0".to_string())
+        );
     }
 
     #[test]

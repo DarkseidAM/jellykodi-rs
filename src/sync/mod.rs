@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::error::{JellyError, Result};
 use crate::jellyfin::JellyfinClient;
 use crate::jellyfin::types::JellyfinItem;
-use crate::state::{AppState, WidgetScope};
+use crate::state::{AppState, LibraryUpgradeNotice, WidgetScope};
 use crate::widgets;
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -472,6 +472,22 @@ fn schedule_transition_retry(
     state.request_resync();
 }
 
+/// Fence deltas and back off after a publication-recovery failure during a
+/// format upgrade without queuing a general manual resync, so recovery keeps
+/// format-upgrade ownership intact.
+fn schedule_format_upgrade_recovery_retry(
+    state: &Arc<AppState>,
+    recovery_pending: &mut bool,
+    block_delta: &mut bool,
+    failures: &mut u32,
+    retry_at: &mut Option<Instant>,
+) {
+    *recovery_pending = true;
+    *block_delta = true;
+    state.set_library_transition_pending(true);
+    schedule_retry_backoff(failures, retry_at);
+}
+
 fn schedule_fenced_rebuild_retry(
     state: &Arc<AppState>,
     failures: &mut u32,
@@ -505,6 +521,161 @@ fn is_recoverable_sync_error(err: &JellyError) -> bool {
     matches!(err, JellyError::Offline | JellyError::Deferred(_))
         || is_sqlite_busy_error(err)
         || is_transient_error(err)
+}
+
+const LIBRARY_FORMAT_UPGRADE_MAX_FAILURES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryFormatAction {
+    UpToDate,
+    UpgradeNeeded { stored: u32, target: u32 },
+    DowngradeDetected { stored: u32, current: u32 },
+    InvalidOrUnreadable,
+}
+
+fn classify_library_format_version(
+    raw: Result<Option<String>>,
+    current: u32,
+) -> LibraryFormatAction {
+    match raw {
+        Ok(None) => LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: current,
+        },
+        Ok(Some(value)) => match value.trim().parse::<u32>() {
+            Ok(stored) if stored == current => LibraryFormatAction::UpToDate,
+            Ok(stored) if stored < current => LibraryFormatAction::UpgradeNeeded {
+                stored,
+                target: current,
+            },
+            Ok(stored) => LibraryFormatAction::DowngradeDetected { stored, current },
+            Err(_) => LibraryFormatAction::InvalidOrUnreadable,
+        },
+        Err(_) => LibraryFormatAction::InvalidOrUnreadable,
+    }
+}
+
+fn evaluate_library_format_upgrade(cfg: &Config) -> LibraryFormatAction {
+    let raw = MapDb::get_meta_strict(&cfg.map_db_path, schema::LIBRARY_FORMAT_VERSION_META_KEY);
+    classify_library_format_version(raw, schema::LIBRARY_FORMAT_VERSION)
+}
+
+fn should_check_library_format_upgrade(
+    checked: bool,
+    map_empty: bool,
+    force_rebuild_marker: bool,
+    recovery_pending: bool,
+    recovery_resync_required: bool,
+    force_identity_rebuild: bool,
+) -> bool {
+    !checked
+        && !map_empty
+        && !force_rebuild_marker
+        && !recovery_pending
+        && !recovery_resync_required
+        && !force_identity_rebuild
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatUpgradeErrorOutcome {
+    Cancelled,
+    RecoveryPending,
+    Deferred,
+    Transient,
+    HardRetry {
+        attempts: u32,
+        delay: tokio::time::Duration,
+    },
+    Capped {
+        attempts: u32,
+    },
+}
+
+fn clear_format_upgrade_silent(state: &Arc<AppState>, format_upgrade: &mut FormatUpgradeState) {
+    format_upgrade.clear_silent();
+    state.set_library_upgrade_pending(false);
+}
+
+#[derive(Debug, Default)]
+struct FormatUpgradeState {
+    checked: bool,
+    pending: bool,
+    hard_failures: u32,
+}
+
+impl FormatUpgradeState {
+    fn mark_checked_result(&mut self, action: LibraryFormatAction) {
+        self.checked = true;
+        match action {
+            LibraryFormatAction::UpgradeNeeded { stored, target } => {
+                info!(
+                    stored,
+                    target,
+                    "library format version upgrade needed; scheduling non-destructive background refresh"
+                );
+                self.pending = true;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::UpToDate => {
+                info!("library format version is up to date");
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::DowngradeDetected { stored, current } => {
+                warn!(
+                    stored,
+                    current,
+                    "library format version is newer than this binary; skipping automatic refresh"
+                );
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+            LibraryFormatAction::InvalidOrUnreadable => {
+                warn!(
+                    "library format version metadata is invalid or unreadable; skipping automatic refresh"
+                );
+                self.pending = false;
+                self.hard_failures = 0;
+            }
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.pending = false;
+        self.hard_failures = 0;
+    }
+
+    fn clear_silent(&mut self) {
+        self.pending = false;
+        self.hard_failures = 0;
+    }
+
+    fn record_error(&mut self, err: &JellyError) -> FormatUpgradeErrorOutcome {
+        if matches!(err, JellyError::Cancelled) {
+            return FormatUpgradeErrorOutcome::Cancelled;
+        }
+        if matches!(err, JellyError::RecoveryPending(_)) {
+            return FormatUpgradeErrorOutcome::RecoveryPending;
+        }
+        if matches!(err, JellyError::Deferred(_)) {
+            return FormatUpgradeErrorOutcome::Deferred;
+        }
+        if is_recoverable_sync_error(err) {
+            return FormatUpgradeErrorOutcome::Transient;
+        }
+        self.hard_failures = self.hard_failures.saturating_add(1);
+        if self.hard_failures >= LIBRARY_FORMAT_UPGRADE_MAX_FAILURES {
+            self.pending = false;
+            FormatUpgradeErrorOutcome::Capped {
+                attempts: self.hard_failures,
+            }
+        } else {
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: self.hard_failures,
+                delay: retry_backoff_delay(self.hard_failures),
+            }
+        }
+    }
 }
 
 pub fn untagged_playback_blocked(cfg: &Config) -> bool {
@@ -746,7 +917,16 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_JOURNAL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn remove_publication_journal_checked(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_JOURNAL_REMOVE.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other("injected journal removal failure").into());
+    }
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1083,6 +1263,7 @@ fn mark_publication_recovery_required(state: &Arc<AppState>) {
     state.set_library_transition_pending(true);
 }
 
+#[cfg(test)]
 fn commit_library_pair(
     publication_id: &str,
     staging_swap: &Path,
@@ -1091,6 +1272,29 @@ fn commit_library_pair(
     map_path: &Path,
     identity_switch: bool,
     state: &Arc<AppState>,
+) -> Result<bool> {
+    commit_library_pair_with_rebase(
+        publication_id,
+        staging_swap,
+        target_swap,
+        map_staging,
+        map_path,
+        identity_switch,
+        state,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_library_pair_with_rebase(
+    publication_id: &str,
+    staging_swap: &Path,
+    target_swap: &Path,
+    map_staging: &Path,
+    map_path: &Path,
+    identity_switch: bool,
+    state: &Arc<AppState>,
+    rebase_local_userdata_since: Option<u64>,
 ) -> Result<bool> {
     let backup = swap_backup_path(target_swap, identity_switch);
     let journal_path = publication_journal_path(map_path);
@@ -1101,9 +1305,94 @@ fn commit_library_pair(
             journal_path.display()
         )));
     }
-    // Hold the map swap lock across the video snapshot/swap and map publication
-    // so admitted stop writes cannot land in the replacement databases.
+    // Hold the map swap lock across the userdata rebase, video snapshot/swap,
+    // and map publication so admitted stop writes cannot be lost or land in the
+    // replacement databases.
     let _map_swap_lock = schema::acquire_map_swap_lock(map_path)?;
+    let mut rebased_redirects: Vec<(String, String)> = Vec::new();
+    let mut deferred_superseded: Vec<(String, u64)> = Vec::new();
+    if let Some(since_epoch) = rebase_local_userdata_since {
+        let dirty_ids = state.local_userdata_ids_to_rebase(since_epoch);
+        if !dirty_ids.is_empty() {
+            // Compare all local write epochs (including confirmed writes older
+            // than since_epoch) that converge onto the same staged canonical ID
+            // so an older unsent alias write can never overwrite a newer write.
+            let all_epochs = state.all_local_userdata_write_epochs();
+            let mut dirty_canons: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for id in &dirty_ids {
+                let canon = schema::canonical_mapped_id(map_staging, id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id.clone());
+                dirty_canons.insert(canon);
+            }
+            let mut by_canon: std::collections::HashMap<String, Vec<(u64, String)>> =
+                std::collections::HashMap::new();
+            for (id, ep) in all_epochs {
+                let canon = schema::canonical_mapped_id(map_staging, &id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| id.clone());
+                if dirty_canons.contains(&canon) {
+                    by_canon.entry(canon).or_default().push((ep, id));
+                }
+            }
+            let mut winners: Vec<(u64, String)> = Vec::new();
+            let mut superseded: Vec<(String, u64)> = Vec::new();
+            for (canon, entries) in by_canon {
+                // Prefer candidates that still resolve in the live library, then highest
+                // epoch, then the canonical ID itself, so an unmapped alias with a tied
+                // epoch can never cause rebase to skip the canonical item's playback.
+                if let Some((win_ep, win_id)) = entries.iter().max_by(|a, b| {
+                    let a_live = schema::canonical_mapped_id(map_path, &a.1)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let b_live = schema::canonical_mapped_id(map_path, &b.1)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    a_live
+                        .cmp(&b_live)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| (a.1 == canon).cmp(&(b.1 == canon)))
+                        .then_with(|| a.1.cmp(&b.1))
+                }) {
+                    let win_ep = *win_ep;
+                    for (ep, id) in &entries {
+                        if id != win_id && *ep < win_ep {
+                            superseded.push((id.clone(), win_ep));
+                        }
+                    }
+                    winners.push((win_ep, win_id.clone()));
+                }
+            }
+            winners.sort();
+            let winning_ids: Vec<String> = winners.into_iter().map(|(_, id)| id).collect();
+            let rebased = schema::rebase_local_playback_state(
+                target_swap,
+                map_path,
+                staging_swap,
+                map_staging,
+                &winning_ids,
+            )?;
+            if rebased > 0 {
+                for id in &winning_ids {
+                    if let Ok(Some(new_canon)) = schema::canonical_mapped_id(map_staging, id)
+                        && new_canon != *id
+                    {
+                        rebased_redirects.push((id.clone(), new_canon));
+                    }
+                }
+                deferred_superseded = superseded;
+                info!(
+                    rebased,
+                    "rebased local playback writes onto staged library before format-upgrade swap"
+                );
+            }
+        }
+    }
     let target_existed = target_swap.try_exists()?;
     let backup_created = prepare_swap_backup(target_swap, &backup)?;
     if target_existed && !backup_created {
@@ -1219,6 +1508,15 @@ fn commit_library_pair(
         return Err(JellyError::Other(format!(
             "map publish failed after video swap: {map_err}"
         )));
+    }
+    // Both video and map DBs are now published; discard superseded markers
+    // before transferring winners so transferring a winner's epoch onto the
+    // canonical ID cannot prevent removal of a superseded canonical report.
+    for (old_id, win_ep) in deferred_superseded {
+        state.discard_superseded_unsent_local_userdata(&old_id, win_ep);
+    }
+    for (from_id, to_id) in rebased_redirects {
+        state.transfer_unsent_local_userdata(&from_id, &to_id);
     }
     cleanup_publication_staging(&journal);
     if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
@@ -1344,6 +1642,9 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
     let mut transition_retry_at: Option<Instant> = None;
     let mut transition_retry_failures: u32 = 0;
     let mut active_rebuild_token: Option<String> = None;
+    let mut format_upgrade = FormatUpgradeState::default();
+    let mut recovery_resync_owed = false;
+    let mut logged_initial_idle_check = false;
     let mut confirmed_rebuild = cfg.pending_library_rebuild
         || force_rebuild_marker_token(&cfg).ok().flatten().is_some();
 
@@ -1388,6 +1689,17 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                         clear_transition_fence(&client, &state).await;
                         if untagged_playback_blocked(&cfg) {
                             state.set_reject_untagged_playback(true);
+                        }
+                        if should_check_library_format_upgrade(
+                            format_upgrade.checked,
+                            map_empty,
+                            force_rebuild_marker,
+                            recovery_pending,
+                            recovery_resync_required,
+                            force_identity_rebuild,
+                        ) {
+                            format_upgrade
+                                .mark_checked_result(evaluate_library_format_upgrade(&cfg));
                         }
                     } else {
                         warn!("library identity unavailable after verification; deferring");
@@ -1738,9 +2050,54 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     recovery_pending = false;
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
-                                    if resync_needed || map_empty || force_identity_rebuild {
+                                    if resync_needed
+                                        && format_upgrade.pending
+                                        && !map_empty
+                                        && !force_identity_rebuild
+                                        && !state.has_pending_resync()
+                                    {
+                                        // Let the format-upgrade branch perform the recovery
+                                        // full sync so it publishes its success notice; track
+                                        // the obligation independently in case upgrade retries cap.
+                                        recovery_resync_owed = true;
+                                    } else if resync_needed || map_empty || force_identity_rebuild {
                                         state.request_resync();
                                     } else {
+                                        if format_upgrade.pending {
+                                            match evaluate_library_format_upgrade(&cfg) {
+                                                LibraryFormatAction::UpToDate => {
+                                                    let items = MapDb::map_row_count(&cfg.map_db_path)
+                                                        .unwrap_or(0);
+                                                    let last_full_sync = MapDb::get_meta(
+                                                        &cfg.map_db_path,
+                                                        "last_full_sync",
+                                                    )
+                                                    .ok()
+                                                    .flatten()
+                                                    .unwrap_or_else(|| Utc::now().to_rfc3339());
+                                                    format_upgrade.record_success();
+                                                    state
+                                                        .complete_full_sync(
+                                                            items,
+                                                            last_full_sync,
+                                                            Some(schema::LIBRARY_FORMAT_VERSION),
+                                                        )
+                                                        .await;
+                                                    state.clear_last_error().await;
+                                                }
+                                                LibraryFormatAction::UpgradeNeeded { .. } => {
+                                                    // Publication rolled back; keep format_upgrade.pending
+                                                    // so the upgrade branch resumes after identity check.
+                                                }
+                                                LibraryFormatAction::DowngradeDetected { .. }
+                                                | LibraryFormatAction::InvalidOrUnreadable => {
+                                                    clear_format_upgrade_silent(
+                                                        &state,
+                                                        &mut format_upgrade,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         identity_unresolved = true;
                                     }
                                 }
@@ -1763,6 +2120,18 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                     transition_retry_at = None;
                                     transition_retry_failures = 0;
                                     clear_transition_fence(&client, &state).await;
+                                    if should_check_library_format_upgrade(
+                                        format_upgrade.checked,
+                                        map_empty,
+                                        force_rebuild_marker,
+                                        recovery_pending,
+                                        recovery_resync_required,
+                                        force_identity_rebuild,
+                                    ) {
+                                        format_upgrade.mark_checked_result(
+                                            evaluate_library_format_upgrade(&cfg),
+                                        );
+                                    }
                                     info!("library identity verified; resuming delta sync");
                                     state.delta_notify.notify_one();
                                 } else {
@@ -1856,6 +2225,8 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                             }
                             match sync_result {
                                 Ok(()) => {
+                                    clear_format_upgrade_silent(&state, &mut format_upgrade);
+                                    recovery_resync_owed = false;
                                     let finish = finish_rebuild_markers(
                                         &cfg,
                                         active_rebuild_token.as_deref(),
@@ -1969,6 +2340,240 @@ pub async fn run_sync_workers(client: JellyfinClient, cfg: Config, state: Arc<Ap
                                 break;
                             }
                         }
+                    } else if format_upgrade.pending
+                        && !state.is_playing()
+                        && !state.has_pending_resync()
+                        && retry_ready
+                        && !recovery_pending
+                        && !identity_unresolved
+                        && !force_identity_rebuild
+                    {
+                        let mut proceed = true;
+                        if busy_retry_pending {
+                            if let Err(e) = recover_unfinished_publication_async(&cfg).await {
+                                state.set_publication_recovery_pending(true);
+                                warn!("unfinished library publication recovery deferred: {e}");
+                                schedule_format_upgrade_recovery_retry(
+                                    &state,
+                                    &mut recovery_pending,
+                                    &mut block_delta,
+                                    &mut transition_retry_failures,
+                                    &mut transition_retry_at,
+                                );
+                                proceed = false;
+                            } else {
+                                state.set_publication_recovery_pending(false);
+                                let blocked = find_or_create_myvideos_path(&cfg.kodi_db_dir)
+                                    .ok()
+                                    .and_then(|p| schema::database_write_busy_reason(&p));
+                                if let Some(reason) = blocked {
+                                    warn!("library format upgrade publication still deferred: {reason}");
+                                    state.set_last_error(reason).await;
+                                    schedule_retry_backoff(
+                                        &mut transition_retry_failures,
+                                        &mut transition_retry_at,
+                                    );
+                                    proceed = false;
+                                } else {
+                                    busy_retry_pending = false;
+                                }
+                            }
+                        }
+                        if proceed {
+                            state.set_library_upgrade_pending(true);
+                            let sync_result = full_sync_for_format_upgrade(
+                                &client,
+                                &cfg,
+                                &state,
+                                schema::LIBRARY_FORMAT_VERSION,
+                            )
+                            .await;
+                            let identity_transition = state.transition_identity_server_id().is_some()
+                                && state.library_transition_pending();
+                            if identity_transition {
+                                block_delta = true;
+                                force_identity_rebuild = true;
+                            }
+                            match sync_result {
+                                Ok(()) => {
+                                    // The upgrade notice was published atomically inside
+                                    // `full_sync_inner` via `complete_full_sync` before
+                                    // post-sync widget refresh.
+                                    format_upgrade.record_success();
+                                    recovery_resync_owed = false;
+                                    busy_retry_pending = false;
+                                    last_delta = MapDb::get_meta(&cfg.map_db_path, "last_delta")
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| Utc::now().to_rfc3339());
+                                    if identity_transition {
+                                        if sync_client_identity_from_map(&client, &cfg, &state).await
+                                        {
+                                            clear_transition_fence(&client, &state).await;
+                                            block_delta = false;
+                                            force_identity_rebuild = false;
+                                            transition_retry_at = None;
+                                            transition_retry_failures = 0;
+                                            if state.take_delta_pending() {
+                                                state.delta_notify.notify_one();
+                                            }
+                                        } else {
+                                            warn!(
+                                                "published library identity unavailable after format upgrade; deferring"
+                                            );
+                                            // The upgrade publication already landed; clear force_identity_rebuild
+                                            // so the next idle tick keeps `identity_unresolved` and retries identity
+                                            // verification instead of discarding it.
+                                            force_identity_rebuild = false;
+                                            identity_unresolved = true;
+                                            transition_retry_failures = 1;
+                                            transition_retry_at =
+                                                Some(Instant::now() + retry_backoff_delay(1));
+                                            state.set_library_transition_pending(true);
+                                        }
+                                    } else if sync_client_identity_from_map(&client, &cfg, &state)
+                                        .await
+                                    {
+                                        clear_transition_fence(&client, &state).await;
+                                        block_delta = false;
+                                        transition_retry_at = None;
+                                        transition_retry_failures = 0;
+                                        if state.take_delta_pending() {
+                                            state.delta_notify.notify_one();
+                                        }
+                                    } else {
+                                        warn!(
+                                            "published library identity unavailable after format upgrade; deferring"
+                                        );
+                                        block_delta = true;
+                                        identity_unresolved = true;
+                                        transition_retry_failures = 1;
+                                        transition_retry_at =
+                                            Some(Instant::now() + retry_backoff_delay(1));
+                                        state.set_library_transition_pending(true);
+                                    }
+                                    state.set_library_upgrade_pending(format_upgrade.pending);
+                                }
+                                Err(e) => match format_upgrade.record_error(&e) {
+                                    FormatUpgradeErrorOutcome::Cancelled => {
+                                        info!("library format upgrade refresh cancelled");
+                                        state.set_library_upgrade_pending(format_upgrade.pending);
+                                    }
+                                    FormatUpgradeErrorOutcome::RecoveryPending => {
+                                        warn!(
+                                            "library format upgrade refresh deferred pending publication recovery: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        schedule_format_upgrade_recovery_retry(
+                                            &state,
+                                            &mut recovery_pending,
+                                            &mut block_delta,
+                                            &mut transition_retry_failures,
+                                            &mut transition_retry_at,
+                                        );
+                                    }
+                                    FormatUpgradeErrorOutcome::Deferred => {
+                                        warn!(
+                                            "library format upgrade refresh publication deferred: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        busy_retry_pending = true;
+                                        if identity_transition {
+                                            schedule_transition_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        } else {
+                                            schedule_retry_backoff(
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        }
+                                    }
+                                    FormatUpgradeErrorOutcome::Transient => {
+                                        warn!(
+                                            "library format upgrade refresh deferred; will retry: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        if identity_transition {
+                                            schedule_transition_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        } else {
+                                            schedule_retry_backoff(
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                            );
+                                        }
+                                    }
+                                    FormatUpgradeErrorOutcome::HardRetry { attempts, delay } => {
+                                        warn!(
+                                            "library format upgrade refresh failed (attempt {attempts}/{LIBRARY_FORMAT_UPGRADE_MAX_FAILURES}); will retry: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        if identity_transition {
+                                            schedule_fenced_rebuild_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                                &e,
+                                            );
+                                        } else {
+                                            transition_retry_at = Some(Instant::now() + delay);
+                                        }
+                                    }
+                                    FormatUpgradeErrorOutcome::Capped { attempts } => {
+                                        warn!(
+                                            "library format upgrade refresh failed after {attempts} attempts; stopping automatic retries: {e}"
+                                        );
+                                        state.set_last_error(e.to_string()).await;
+                                        if identity_transition || recovery_resync_owed {
+                                            if recovery_resync_owed {
+                                                block_delta = true;
+                                                state.set_library_transition_pending(true);
+                                            }
+                                            schedule_fenced_rebuild_retry(
+                                                &state,
+                                                &mut transition_retry_failures,
+                                                &mut transition_retry_at,
+                                                &e,
+                                            );
+                                        } else {
+                                            transition_retry_at = None;
+                                            transition_retry_failures = 0;
+                                        }
+                                        state
+                                            .record_library_upgrade_notice(
+                                                LibraryUpgradeNotice::Failed {
+                                                    version: schema::LIBRARY_FORMAT_VERSION,
+                                                    attempts,
+                                                    reason: e.to_string(),
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                },
+                            }
+                            if state.is_shutting_down() {
+                                info!("sync worker shutting down");
+                                break;
+                            }
+                        }
+                    }
+                    if !logged_initial_idle_check
+                        && format_upgrade.checked
+                        && !state.is_playing()
+                        && !state.has_pending_resync()
+                        && retry_ready
+                        && !recovery_pending
+                        && !identity_unresolved
+                        && !force_identity_rebuild
+                    {
+                        logged_initial_idle_check = true;
+                        info!("sync worker completed initial idle check");
                     }
                 }
             }
@@ -2083,7 +2688,41 @@ async fn full_sync_with_options(
     }
     state.clear_cancel();
     let _guard = state.begin_sync();
-    let result = full_sync_inner(client, cfg, state, force_rebuild, confirmed_rebuild, identity).await;
+    let result = full_sync_inner(
+        client,
+        cfg,
+        state,
+        force_rebuild,
+        confirmed_rebuild,
+        identity,
+        None,
+    )
+    .await;
+    state.clear_sync_progress();
+    result
+}
+
+async fn full_sync_for_format_upgrade(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+    format_upgrade_version: u32,
+) -> Result<()> {
+    if state.is_shutting_down() {
+        return Err(JellyError::Cancelled);
+    }
+    state.clear_cancel();
+    let _guard = state.begin_sync();
+    let result = full_sync_inner(
+        client,
+        cfg,
+        state,
+        false,
+        false,
+        None,
+        Some(format_upgrade_version),
+    )
+    .await;
     state.clear_sync_progress();
     result
 }
@@ -2095,6 +2734,7 @@ async fn full_sync_inner(
     force_rebuild: bool,
     confirmed_rebuild: bool,
     identity: Option<LibraryIdentity>,
+    format_upgrade_version: Option<u32>,
 ) -> Result<()> {
     info!("full sync starting (ordered passes + fetch/db pipeline)");
     let journal_path = publication_journal_path(&cfg.map_db_path);
@@ -2148,8 +2788,9 @@ async fn full_sync_inner(
         state.set_transition_identity_server_id(Some(probed.server_id.clone()));
         state.set_library_transition_pending(true);
     }
-    // Capture delta boundary before any full-sync fetches (with 5s overlap for whole-second timestamps).
+    // Capture delta boundary and userdata epoch before any full-sync fetches (with 5s overlap for whole-second timestamps).
     let sync_boundary = (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+    let userdata_epoch_before = state.userdata_epoch();
     std::fs::create_dir_all(&cfg.staging_dir)?;
     std::fs::create_dir_all(&cfg.kodi_db_dir)?;
 
@@ -2303,7 +2944,8 @@ async fn full_sync_inner(
                 identity: library_identity.as_ref(),
             },
         )?;
-        commit_library_pair(
+        let rebase_since = (!identity_switch).then_some(userdata_epoch_before);
+        commit_library_pair_with_rebase(
             &publication_id,
             &staging_swap,
             &target_swap,
@@ -2311,10 +2953,14 @@ async fn full_sync_inner(
             &map_path,
             identity_switch,
             &state_swap,
+            rebase_since,
         )
     })
     .await
     .map_err(|e| JellyError::Other(format!("swap join: {e}")))??;
+    if identity_switch {
+        state.clear_local_userdata_tracking();
+    }
     // Once a rename fallback occurs, keep `needs_restart` set until Kodi restarts
     // in a new PID (later in-place backups write to the new inode, not Kodi's old FD).
     if !live_updated {
@@ -2323,9 +2969,13 @@ async fn full_sync_inner(
     // Only advertise a library generation change once both the Kodi DB and its
     // matching map were published successfully.
     let _ = MapDb::set_meta(&cfg.map_db_path, "needs_full_sync", "0");
-    state.bump_library_gen();
-    *state.library_items.write().await = total_seen;
-    *state.last_full_sync.write().await = Some(Utc::now().to_rfc3339());
+    state
+        .complete_full_sync(
+            total_seen,
+            Utc::now().to_rfc3339(),
+            format_upgrade_version,
+        )
+        .await;
     state.clear_last_error().await;
     info!(
         live_updated,
@@ -2782,12 +3432,124 @@ fn catchup_refresh_scope(changes: DeltaChanges, library_changed: bool) -> Option
     }
 }
 
+async fn reconcile_pending_stopped_reports(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) {
+    const RECONCILE_PASS_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+    let pending = state.pending_stopped_reports_matching(|key| client.account_key_matches(key));
+    if pending.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + RECONCILE_PASS_BUDGET;
+    for (canonical_id, report) in pending {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            warn!("stopped-report reconciliation budget exhausted; deferring remaining reports");
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
+            continue;
+        }
+        // Hold the canonical item's stop gate across the live-queue epoch check
+        // and POST so reconciliation serializes with both stop writes and PLAYED.
+        let gate = state.stop_gate(&canonical_id).await;
+        let stop_guard = gate.lock().await;
+        if state.library_transition_pending()
+            || !client.account_key_matches(&report.account_key)
+            || !state.pending_stopped_report_matches_epoch(&canonical_id, report.write_epoch)
+        {
+            drop(stop_guard);
+            state.release_stop_gate(&canonical_id, &gate).await;
+            continue;
+        }
+        let outcome = tokio::time::timeout(
+            remaining,
+            client.reporting_stopped(
+                &report.item_id,
+                &report.media_source_id,
+                &report.play_session_id,
+                report.position_ticks,
+                report.duration_ticks,
+                &report.play_method,
+                report.failed,
+                &report.next_media_type,
+            ),
+        )
+        .await;
+        drop(stop_guard);
+        state.release_stop_gate(&canonical_id, &gate).await;
+        let outcome = match outcome {
+            Ok(inner) => inner,
+            Err(_elapsed) => {
+                warn!(
+                    item = %canonical_id,
+                    "timed out reconciling pending reporting_stopped; deferring remaining reports"
+                );
+                break;
+            }
+        };
+        let terminal_missing = matches!(&outcome, Err(e) if is_missing_item(e));
+        let connectivity_failure = matches!(
+            &outcome,
+            Err(JellyError::Offline)
+        ) || matches!(
+            &outcome,
+            Err(JellyError::Http(e)) if e.is_connect() || e.is_timeout()
+        );
+        match outcome {
+            Ok(()) => {
+                info!(
+                    item = %canonical_id,
+                    "reconciled previously failed reporting_stopped"
+                );
+            }
+            Err(_) if terminal_missing => {
+                info!(
+                    item = %canonical_id,
+                    "clearing unsent stop marker for item missing on server"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    item = %canonical_id,
+                    error = %e,
+                    "failed to reconcile pending reporting_stopped; keeping unsent marker"
+                );
+                if connectivity_failure {
+                    break;
+                }
+                continue;
+            }
+        }
+        let mut aliases = schema::MapDb::sibling_ids(&cfg.map_db_path, &canonical_id)
+            .unwrap_or_default();
+        if report.item_id != canonical_id {
+            aliases.push(report.item_id.clone());
+        }
+        let _guard = state.userdata_lock.lock().await;
+        if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
+            continue;
+        }
+        if state.acknowledge_pending_stopped_report(&canonical_id, report.write_epoch, &aliases) {
+            state.userdata_epoch.fetch_add(1, Ordering::SeqCst);
+            if !terminal_missing {
+                state.queue_userdata_refresh(&canonical_id);
+            }
+        }
+    }
+}
+
 async fn delta_sync(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
     last_update: &str,
 ) -> Result<DeltaChanges> {
+    reconcile_pending_stopped_reports(client, cfg, state).await;
     match client.kodisync_items(last_update).await {
         Ok(resp) => {
             let items = resp.into_items();
@@ -2830,6 +3592,54 @@ async fn delta_sync(
                 state.bump_library_gen();
                 let result = res?;
                 structural |= result;
+            }
+            let targeted = state.take_pending_userdata_refreshes();
+            if !targeted.is_empty() {
+                let videos = match find_or_create_myvideos_path(&cfg.kodi_db_dir) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        for id in targeted {
+                            state.queue_userdata_refresh(&id);
+                        }
+                        return Err(e);
+                    }
+                };
+                for id in targeted {
+                    let ud_epoch = state.userdata_epoch();
+                    match client.get_item(&id).await {
+                        Ok(item) => match apply_userdata_guarded(
+                            state,
+                            &videos,
+                            &cfg.map_db_path,
+                            &id,
+                            &item,
+                            ud_epoch,
+                        )
+                        .await
+                        {
+                            Ok(UserDataGuardOutcome::Applied) => {
+                                state.bump_library_gen();
+                            }
+                            Ok(UserDataGuardOutcome::ProtectedUnsent) => {
+                                tracing::debug!(
+                                    item = %id,
+                                    "targeted userdata refresh kept unsent local playback"
+                                );
+                            }
+                            Err(e) => {
+                                warn!("targeted userdata refresh for {id} skipped; will retry on next poll: {e}");
+                                state.queue_userdata_refresh(&id);
+                            }
+                        },
+                        Err(e) if is_missing_item(&e) => {
+                            warn!("targeted userdata refresh dropped missing item {id}: {e}");
+                        }
+                        Err(e) => {
+                            warn!("targeted userdata refresh fetch for {id} failed; will retry on next poll: {e}");
+                            state.queue_userdata_refresh(&id);
+                        }
+                    }
+                }
             }
             Ok(DeltaChanges {
                 applied,
@@ -3010,12 +3820,27 @@ async fn apply_kodisync(
                                     )));
                                     continue;
                                 }
+                                let related = related_userdata_ids(&map_path, pid, &primary);
+                                let protect_unsent = state.has_unsent_local_userdata(id)
+                                    || related
+                                        .iter()
+                                        .any(|rid| state.has_unsent_local_userdata(rid));
+                                if protect_unsent {
+                                    info!(
+                                        item = %pid,
+                                        "preserving unsent local playback on delta primary refresh"
+                                    );
+                                }
                                 let videos_v = videos.clone();
                                 let map_v = map_path.clone();
                                 let pid_owned = pid.to_string();
                                 let res = tokio::task::spawn_blocking(move || -> Result<()> {
                                     refresh_item_versions(&videos_v, &map_v, &primary)?;
-                                    apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
+                                    if protect_unsent {
+                                        Ok(())
+                                    } else {
+                                        apply_item_userdata(&videos_v, &map_v, &pid_owned, &primary)
+                                    }
                                 })
                                 .await
                                 .map_err(|e| JellyError::Other(format!("version join: {e}")))
@@ -3039,11 +3864,18 @@ async fn apply_kodisync(
                     }
                     continue;
                 }
-                if let Err(e) =
-                    apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await
-                {
-                    record_err(e);
-                    continue;
+                match apply_userdata_guarded(state, &videos, &map_path, id, &item, ud_epoch).await {
+                    Ok(UserDataGuardOutcome::Applied) => {}
+                    Ok(UserDataGuardOutcome::ProtectedUnsent) => {
+                        info!(
+                            item = %id,
+                            "preserving unsent local playback while applying delta metadata"
+                        );
+                    }
+                    Err(e) => {
+                        record_err(e);
+                        continue;
+                    }
                 }
                 let known = match map_lookup(&map_path, id).await {
                     Ok(row) => row.is_some(),
@@ -3104,6 +3936,21 @@ async fn apply_kodisync(
                                             )));
                                             continue;
                                         }
+                                        let related = related_userdata_ids(
+                                            &map_path,
+                                            &mapped_sib,
+                                            &primary,
+                                        );
+                                        let protect_unsent = state.has_unsent_local_userdata(id)
+                                            || related
+                                                .iter()
+                                                .any(|rid| state.has_unsent_local_userdata(rid));
+                                        if protect_unsent {
+                                            info!(
+                                                item = %mapped_sib,
+                                                "preserving unsent local playback on delta sibling refresh"
+                                            );
+                                        }
                                         let videos_v = videos.clone();
                                         let map_v = map_path.clone();
                                         let sib_id = mapped_sib.clone();
@@ -3111,6 +3958,9 @@ async fn apply_kodisync(
                                         let res = tokio::task::spawn_blocking(
                                             move || -> Result<()> {
                                                 refresh_item_versions(&videos_v, &map_v, &primary)?;
+                                                if protect_unsent {
+                                                    return Ok(());
+                                                }
                                                 let ud_src = if item_ud.user_data.is_some() {
                                                     &item_ud
                                                 } else {
@@ -3436,27 +4286,40 @@ fn related_userdata_ids(
     ids
 }
 
-async fn apply_userdata_guarded(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserDataGuardOutcome {
+    Applied,
+    ProtectedUnsent,
+}
+
+pub(crate) async fn apply_userdata_guarded(
     state: &Arc<AppState>,
     videos: &std::path::Path,
     map_path: &std::path::Path,
     target_id: &str,
     item: &JellyfinItem,
     expected_epoch: u64,
-) -> Result<()> {
+) -> Result<UserDataGuardOutcome> {
     let related = related_userdata_ids(map_path, target_id, item);
     let _guard = state.userdata_lock.lock().await;
     let mut alias_in_flight = false;
+    let mut alias_unsent = false;
     for id in &related {
         if state.is_local_userdata_in_flight(id).await {
             alias_in_flight = true;
             break;
+        }
+        if state.has_unsent_local_userdata(id) {
+            alias_unsent = true;
         }
     }
     if alias_in_flight || state.userdata_epoch() != expected_epoch {
         return Err(JellyError::Other(format!(
             "delta userdata for {target_id} superseded by local playback"
         )));
+    }
+    if alias_unsent {
+        return Ok(UserDataGuardOutcome::ProtectedUnsent);
     }
     let videos_pb = videos.to_path_buf();
     let map_pb = map_path.to_path_buf();
@@ -3467,7 +4330,7 @@ async fn apply_userdata_guarded(
     })
     .await
     .map_err(|e| JellyError::Other(format!("userdata join: {e}")))??;
-    Ok(())
+    Ok(UserDataGuardOutcome::Applied)
 }
 
 async fn ensure_parent_seasons<F, Fut>(
@@ -7784,5 +8647,1426 @@ mod tests {
         assert!(reply.is_array());
         state.request_shutdown();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+
+    #[test]
+    fn classify_library_format_version_cases() {
+        assert_eq!(
+            classify_library_format_version(Ok(None), 1),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: 1
+            }
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("0".into())), 1),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: 1
+            }
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("1".into())), 1),
+            LibraryFormatAction::UpToDate
+        );
+        assert_eq!(
+            classify_library_format_version(Ok(Some("2".into())), 1),
+            LibraryFormatAction::DowngradeDetected {
+                stored: 2,
+                current: 1
+            }
+        );
+        for bad in ["", "abc", "-1", "999999999999999999"] {
+            assert_eq!(
+                classify_library_format_version(Ok(Some(bad.into())), 1),
+                LibraryFormatAction::InvalidOrUnreadable,
+                "expected InvalidOrUnreadable for {bad:?}"
+            );
+        }
+        assert_eq!(
+            classify_library_format_version(Err(JellyError::Offline), 1),
+            LibraryFormatAction::InvalidOrUnreadable
+        );
+    }
+
+    #[test]
+    fn evaluate_library_format_upgrade_reads_map_db() {
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+
+        // Missing key on populated DB -> UpgradeNeeded
+        MapDb::set_meta(&map_path, "last_full_sync", "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(
+            evaluate_library_format_upgrade(&cfg),
+            LibraryFormatAction::UpgradeNeeded {
+                stored: 0,
+                target: schema::LIBRARY_FORMAT_VERSION
+            }
+        );
+
+        // Matching version -> UpToDate
+        MapDb::set_meta(
+            &map_path,
+            schema::LIBRARY_FORMAT_VERSION_META_KEY,
+            &schema::LIBRARY_FORMAT_VERSION.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_library_format_upgrade(&cfg),
+            LibraryFormatAction::UpToDate
+        );
+
+        // Unreadable directory path -> InvalidOrUnreadable
+        let dir_cfg = Config {
+            map_db_path: temp.path().to_path_buf(),
+            ..Config::default()
+        };
+        assert_eq!(
+            evaluate_library_format_upgrade(&dir_cfg),
+            LibraryFormatAction::InvalidOrUnreadable
+        );
+    }
+
+    #[test]
+    fn format_upgrade_state_transient_errors_do_not_burn_cap() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        assert!(st.checked);
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        assert_eq!(
+            st.record_error(&JellyError::Offline),
+            FormatUpgradeErrorOutcome::Transient
+        );
+        assert_eq!(
+            st.record_error(&JellyError::Deferred("busy".into())),
+            FormatUpgradeErrorOutcome::Deferred
+        );
+        let busy = JellyError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert_eq!(st.record_error(&busy), FormatUpgradeErrorOutcome::Transient);
+        let locked = JellyError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        ));
+        assert_eq!(
+            st.record_error(&locked),
+            FormatUpgradeErrorOutcome::Transient
+        );
+
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+    }
+
+    #[test]
+    fn format_upgrade_state_hard_failures_cap_at_three_even_with_interleaved_transient() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        let hard = JellyError::Other("boom".into());
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: 1,
+                delay: retry_backoff_delay(1),
+            }
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        // Interleaved transient error must not reset hard_failures.
+        assert_eq!(
+            st.record_error(&JellyError::Offline),
+            FormatUpgradeErrorOutcome::Transient
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::HardRetry {
+                attempts: 2,
+                delay: retry_backoff_delay(2),
+            }
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 2);
+
+        assert_eq!(
+            st.record_error(&hard),
+            FormatUpgradeErrorOutcome::Capped { attempts: 3 }
+        );
+        assert!(!st.pending);
+        assert_eq!(st.hard_failures, LIBRARY_FORMAT_UPGRADE_MAX_FAILURES);
+    }
+
+    #[test]
+    fn format_upgrade_state_manual_resync_clears_silently() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        let _ = st.record_error(&JellyError::Other("err".into()));
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 1);
+
+        st.clear_silent();
+        assert!(!st.pending);
+        assert_eq!(st.hard_failures, 0);
+        assert!(st.checked);
+    }
+
+    #[test]
+    fn format_upgrade_state_cancelled_and_recovery_pending_preserve_pending() {
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        assert_eq!(
+            st.record_error(&JellyError::Cancelled),
+            FormatUpgradeErrorOutcome::Cancelled
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        assert_eq!(
+            st.record_error(&JellyError::RecoveryPending("pending".into())),
+            FormatUpgradeErrorOutcome::RecoveryPending
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+    }
+
+    #[test]
+    fn deferred_format_upgrade_recovery_failure_preserves_ownership_without_resync() {
+        let app_state = AppState::new();
+        let mut st = FormatUpgradeState::default();
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+
+        assert_eq!(
+            st.record_error(&JellyError::Deferred("busy".into())),
+            FormatUpgradeErrorOutcome::Deferred
+        );
+        assert!(st.pending);
+        assert_eq!(st.hard_failures, 0);
+
+        let mut recovery_pending = false;
+        let mut block_delta = false;
+        let mut failures = 0u32;
+        let mut retry_at = None;
+        schedule_format_upgrade_recovery_retry(
+            &app_state,
+            &mut recovery_pending,
+            &mut block_delta,
+            &mut failures,
+            &mut retry_at,
+        );
+
+        assert!(recovery_pending);
+        assert!(block_delta);
+        assert!(app_state.library_transition_pending());
+        assert!(!app_state.has_pending_resync());
+        assert_eq!(failures, 1);
+        assert!(retry_at.is_some());
+        assert!(st.pending);
+    }
+
+    #[test]
+    fn format_upgrade_startup_does_not_fence_delta_or_playback() {
+        let block_delta = false;
+        let confirmed_rebuild = false;
+        let mut st = FormatUpgradeState::default();
+
+        assert!(should_check_library_format_upgrade(
+            st.checked, false, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            true, false, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, true, false, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, true, false, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, true, false, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, false, true, false
+        ));
+        assert!(!should_check_library_format_upgrade(
+            false, false, false, false, false, true
+        ));
+
+        st.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        assert!(st.pending);
+        assert!(!block_delta);
+        assert!(!confirmed_rebuild);
+    }
+
+    #[test]
+    fn format_upgrade_commit_rebases_recent_and_unsent_local_playback() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'movie.mkv', ?1, ?2)",
+                rusqlite::params![play_count, last_played],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+                .unwrap();
+        };
+        let init_map = |path: &Path, file_id: i64| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('m1', 'movie', 10, ?1)",
+                rusqlite::params![file_id],
+            )
+            .unwrap();
+        };
+
+        let app_state = AppState::new();
+
+        // Case 1: Stop write lands after userdata_epoch_before (even before swap lock).
+        init_video(&live_video, Some(1), Some("2027-01-01 12:00:00"));
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) \
+                 VALUES (1, 123.5, 600.0, 'VideoPlayer', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        init_map(&live_map, 1);
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map, 1);
+
+        let epoch_before = app_state.userdata_epoch();
+        app_state.record_local_userdata_write("m1", true);
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-1",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(epoch_before),
+        )
+        .unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:00:00"));
+            let bm: (f64, f64) = conn
+                .query_row(
+                    "SELECT timeInSeconds, totalTimeInSeconds FROM bookmark WHERE idFile = 1 AND type = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(bm, (123.5, 600.0));
+        }
+
+        // Case 2: Failed stop report (stopped_ok = false) must be protected from
+        // a stale KodiSync delta during retry backoff AND survive a retry that
+        // captures a newer userdata_epoch_before while staged DB stays stale.
+        app_state.record_local_userdata_write("m1", false);
+        let delta_epoch = app_state.userdata_epoch();
+        let stale_item = JellyfinItem {
+            id: "m1".into(),
+            item_type: "Movie".into(),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(0),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let delta_res = rt.block_on(apply_userdata_guarded(
+            &app_state,
+            &live_video,
+            &live_map,
+            "m1",
+            &stale_item,
+            delta_epoch,
+        ));
+        assert_eq!(
+            delta_res.unwrap(),
+            UserDataGuardOutcome::ProtectedUnsent,
+            "stale delta must protect unsent stop without failing delta processing"
+        );
+        assert!(app_state.has_unsent_local_userdata("m1"));
+
+        let retry_epoch_before = app_state.userdata_epoch();
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map, 1);
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-2",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(retry_epoch_before),
+        )
+        .unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:00:00"));
+        }
+
+        // A later confirmed stop report clears the unsent entry so future
+        // refreshes follow server state again.
+        app_state.record_local_userdata_write("m1", true);
+        let after_confirm_epoch = app_state.userdata_epoch();
+        assert!(
+            app_state
+                .local_userdata_ids_to_rebase(after_confirm_epoch)
+                .is_empty()
+        );
+
+        // Equivalent alias markers are cleared together on confirmation.
+        app_state.record_local_userdata_write("alias1", false);
+        assert!(app_state.has_unsent_local_userdata("alias1"));
+        app_state.record_local_userdata_write_with_aliases(
+            "m1",
+            &["alias1".to_string()],
+            true,
+        );
+        assert!(!app_state.has_unsent_local_userdata("alias1"));
+        assert!(!app_state.has_unsent_local_userdata("m1"));
+
+        // Unmapped item write returns Ok(false) so IPC never records an unsent marker.
+        let skipped = schema::apply_playback(&live_video, &live_map, "missing-item", 120.0, 600.0)
+            .unwrap();
+        assert!(!skipped);
+    }
+
+    #[tokio::test]
+    async fn apply_kodisync_alternate_item_preserves_unsent_primary_playback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: Option<i64>, last_played: Option<&str>| {
+            let (conn, _) = open_staging_db(path, None).unwrap();
+            conn.execute(
+                "INSERT INTO path (idPath, strPath) VALUES (1, 'http://example.invalid/')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, idPath, strFilename, playCount, lastPlayed) VALUES (1, 1, 'primary1.mkv', ?1, ?2)",
+                rusqlite::params![play_count, last_played],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile, c00) VALUES (10, 1, 'Primary')", [])
+                .unwrap();
+        };
+        let init_map = |path: &Path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('primary1', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        };
+
+        // Live primary has an unsent local stop write (playCount=1, lastPlayed set).
+        init_video(&live_video, Some(1), Some("2027-01-01 12:30:00"));
+        init_map(&live_map);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/Items/alt1") {
+                    r#"{"Id":"alt1","Name":"Alt","Type":"Movie","PrimaryVersionId":"primary1","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
+                } else {
+                    r#"{"Id":"primary1","Name":"Primary","Type":"Movie","MediaSources":[{"Id":"primary1"}],"UserData":{"Played":false,"PlayCount":0,"PlaybackPositionTicks":0}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: dir.path().to_path_buf(),
+            map_db_path: live_map.clone(),
+            staging_dir: dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let app_state = AppState::new();
+        app_state.record_local_userdata_write("primary1", false);
+        let retry_epoch_before = app_state.userdata_epoch();
+
+        let queue_items = vec![crate::jellyfin::types::KodiSyncQueueItem {
+            item_id: Some("alt1".into()),
+            item_type: Some("Movie".into()),
+            change_type: Some("UserDataChanged".into()),
+        }];
+        let res = apply_kodisync(&client, &cfg, &app_state, &queue_items).await;
+        assert!(
+            res.is_ok(),
+            "stale alternate KodiSync delta must preserve unsent playback without failing delta_sync: {res:?}"
+        );
+        assert!(
+            app_state.has_unsent_local_userdata("primary1"),
+            "unsent marker must remain set after protected delta"
+        );
+        server.abort();
+
+        // Live DB must still contain the unsent local playback state.
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            let (pc, lp): (Option<i64>, Option<String>) = conn
+                .query_row(
+                    "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pc, Some(1));
+            assert_eq!(lp.as_deref(), Some("2027-01-01 12:30:00"));
+        }
+
+        // Subsequent upgrade retry with stale staged DB must still preserve it.
+        init_video(&staging_video, Some(0), None);
+        init_map(&staging_map);
+        let _ = commit_library_pair_with_rebase(
+            "pub-alt",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &app_state,
+            Some(retry_epoch_before),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let (pc, lp): (Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT playCount, lastPlayed FROM files WHERE idFile = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pc, Some(1));
+        assert_eq!(lp.as_deref(), Some("2027-01-01 12:30:00"));
+    }
+
+    #[tokio::test]
+    async fn manual_resync_silent_clear_resets_library_upgrade_pending() {
+        let state = AppState::new();
+        let mut format_upgrade = FormatUpgradeState::default();
+        format_upgrade.mark_checked_result(LibraryFormatAction::UpgradeNeeded {
+            stored: 0,
+            target: 1,
+        });
+        state.set_library_upgrade_pending(true);
+        assert!(format_upgrade.pending);
+        assert!(state.status_snapshot().await.library_upgrade_pending);
+
+        clear_format_upgrade_silent(&state, &mut format_upgrade);
+
+        assert!(!format_upgrade.pending);
+        assert!(!state.status_snapshot().await.library_upgrade_pending);
+    }
+
+    #[tokio::test]
+    async fn manual_resync_clears_library_upgrade_pending_on_success() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/System/Info/Public") {
+                    r#"{"Id":"srv-1","ServerName":"Test"}"#
+                } else if first_line.contains("/Items") {
+                    r#"{"Items":[],"TotalRecordCount":0}"#
+                } else {
+                    r#"[]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let identity = LibraryIdentity {
+            server_id: "srv-1".into(),
+            user_id: "u1".into(),
+            server_url: cfg.server_url.clone(),
+        };
+        let rows = vec![schema::MapEntry {
+            jellyfin_id: "m1".into(),
+            kind: "movie".into(),
+            kodi_id: 1,
+            file_id: 1,
+        }];
+        MapDb::rebuild_and_finalize_with_identity(
+            &map_path,
+            1,
+            &rows,
+            &[],
+            false,
+            "2026-01-01T00:00:00Z",
+            &identity,
+        )
+        .unwrap();
+        // Force a manual resync via pending flag while simulating a previously
+        // deferred upgrade leaving `library_upgrade_pending = true`.
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        state.set_library_upgrade_pending(true);
+        state.request_resync();
+        // Make shrink protection allow the empty manual resync via force_rebuild.
+        MapDb::set_meta(&map_path, "force_rebuild", "1").unwrap();
+        MapDb::set_meta(&map_path, schema::LIBRARY_FORMAT_VERSION_META_KEY, "0").unwrap();
+
+        let worker = tokio::spawn(run_sync_workers(client, cfg, state.clone()));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while Instant::now() < deadline && state.status_snapshot().await.library_upgrade_pending {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let snap = state.status_snapshot().await;
+        state.request_shutdown();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+        server.abort();
+
+        assert!(
+            !snap.library_upgrade_pending,
+            "successful manual resync must clear library_upgrade_pending"
+        );
+        assert_eq!(snap.library_upgrade_gen, 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_stopped_report_after_server_id_adoption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                    hit_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: None,
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let endpoint_key = client.account_key();
+        assert!(endpoint_key.starts_with("endpoint:"));
+
+        let state = AppState::new();
+        let write_epoch = state.record_local_userdata_write_with_aliases("m1", &[], false);
+        state.record_pending_stopped_report(
+            "m1",
+            crate::state::PendingStoppedReport {
+                item_id: "m1".into(),
+                media_source_id: "m1".into(),
+                play_session_id: "ps-1".into(),
+                position_ticks: 120_000_000,
+                duration_ticks: 600_000_000,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: endpoint_key.clone(),
+                write_epoch,
+            },
+        );
+        assert!(state.has_unsent_local_userdata("m1"));
+
+        // Adopt a concrete server ID while retaining the endpoint fallback alias.
+        client.adopt_server_identity("srv-adopted");
+        assert_ne!(client.account_key(), endpoint_key);
+        assert!(client.account_key_matches(&endpoint_key));
+
+        reconcile_pending_stopped_reports(&client, &cfg, &state).await;
+        server.abort();
+
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+        assert!(!state.has_unsent_local_userdata("m1"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rebase_transfers_unsent_marker_and_epoch_when_journal_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: i64| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'movie.mkv', ?1, '2027-01-01 12:00:00')",
+                rusqlite::params![play_count],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+                .unwrap();
+        };
+
+        init_video(&live_video, 1);
+        init_video(&staging_video, 0);
+
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        let epoch_before = state.userdata_epoch();
+        let write_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        assert!(state.has_unsent_local_userdata("A"));
+
+        FAIL_NEXT_JOURNAL_REMOVE.with(|flag| flag.set(true));
+        let err = commit_library_pair_with_rebase(
+            "pub-journal-fail",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(epoch_before),
+        )
+        .unwrap_err();
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "got {err:?}");
+
+        assert!(!state.has_unsent_local_userdata("A"));
+        assert!(state.has_unsent_local_userdata("B"));
+        assert_eq!(state.last_local_userdata_write_epoch("B"), write_epoch);
+    }
+
+    #[test]
+    fn rebase_prefers_newer_confirmed_canonical_write_over_older_unsent_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 2, '2027-01-01 12:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        // Unsent write on A gets epoch 1.
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        state.record_pending_stopped_report(
+            "A",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: a_epoch,
+            },
+        );
+        // Newer confirmed write on B gets epoch 2 BEFORE snapshot.
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], true);
+        assert!(b_epoch > a_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-superseded",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let play_count: i64 = conn
+            .query_row("SELECT playCount FROM files WHERE idFile = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(play_count, 2, "newer confirmed write on B must win over older unsent A");
+        assert!(!state.has_unsent_local_userdata("A"));
+        assert!(!state.has_unsent_local_userdata("B"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty(),
+            "superseded pending stop report on A must be discarded"
+        );
+    }
+
+    #[test]
+    fn rebase_retains_superseded_unsent_marker_when_publication_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 2, '2027-01-01 12:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        state.record_pending_stopped_report(
+            "A",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: a_epoch,
+            },
+        );
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], true);
+        assert!(b_epoch > a_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        // Fail publication before swapping so the old live map (separate A and B) stays active.
+        FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = Some(dir.path().to_path_buf()));
+        let res = commit_library_pair_with_rebase(
+            "pub-superseded-fail",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        );
+        FAIL_PARENT_DIR_SYNC.with(|slot| *slot.borrow_mut() = None);
+        assert!(res.is_err(), "expected injected publication failure");
+
+        assert!(
+            state.has_unsent_local_userdata("A"),
+            "unsent marker on A must be retained when publication fails"
+        );
+        assert_eq!(
+            state.pending_stopped_reports_matching(|_| true).len(),
+            1,
+            "pending stop report on A must be retained when publication fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_stop_report_superseded_while_earlier_post_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_ids: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ids_srv = Arc::clone(&sent_ids);
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_started_srv = Arc::clone(&first_started);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_first_srv = Arc::clone(&release_first);
+        let server = tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if let Some(body_start) = req.find("\r\n\r\n") {
+                    let body = &req[body_start + 4..];
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+                        && let Some(id) = v.get("ItemId").and_then(|x| x.as_str())
+                    {
+                        sent_ids_srv.lock().unwrap().push(id.to_string());
+                    }
+                }
+                if first {
+                    first = false;
+                    first_started_srv.notify_one();
+                    release_first_srv.notified().await;
+                }
+                let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let key = client.account_key();
+        let state = AppState::new();
+
+        for id in ["item-a", "item-b"] {
+            let ep = state.record_local_userdata_write_with_aliases(id, &[], false);
+            state.record_pending_stopped_report(
+                id,
+                crate::state::PendingStoppedReport {
+                    item_id: id.into(),
+                    media_source_id: id.into(),
+                    play_session_id: format!("ps-{id}"),
+                    position_ticks: 100,
+                    duration_ticks: 1000,
+                    play_method: "DirectPlay".into(),
+                    failed: false,
+                    next_media_type: "Movie".into(),
+                    account_key: key.clone(),
+                    write_epoch: ep,
+                },
+            );
+        }
+
+        let client_task = client.clone();
+        let cfg_task = cfg.clone();
+        let state_task = Arc::clone(&state);
+        let reconcile = tokio::spawn(async move {
+            reconcile_pending_stopped_reports(&client_task, &cfg_task, &state_task).await;
+        });
+
+        // Wait until the first POST is in flight, then supersede the second item.
+        first_started.notified().await;
+        let remaining_id = {
+            let sent = sent_ids.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            if sent[0] == "item-a" {
+                "item-b"
+            } else {
+                "item-a"
+            }
+        };
+        state.record_local_userdata_write_with_aliases(remaining_id, &[], true);
+        release_first.notify_one();
+
+        reconcile.await.unwrap();
+        server.abort();
+
+        let sent = sent_ids.lock().unwrap().clone();
+        assert_eq!(
+            sent.len(),
+            1,
+            "superseded pending stop report must not be sent; got {sent:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_prefers_newer_confirmed_alias_over_older_unsent_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 3, '2027-01-01 12:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        // Older unsent write on canonical B (epoch 1).
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], false);
+        state.record_pending_stopped_report(
+            "B",
+            crate::state::PendingStoppedReport {
+                item_id: "B".into(),
+                media_source_id: "B".into(),
+                play_session_id: "ps-b".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: b_epoch,
+            },
+        );
+        // Newer confirmed write on alias A (epoch 2).
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], true);
+        assert!(a_epoch > b_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-alias-wins",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let play_count: i64 = conn
+            .query_row("SELECT playCount FROM files WHERE idFile = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(play_count, 3, "newer confirmed alias A must win over older unsent B");
+        assert!(!state.has_unsent_local_userdata("B"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty(),
+            "superseded pending stop report on B must be removed before epoch transfer"
+        );
+    }
+
+    #[tokio::test]
+    async fn played_on_canonical_waits_for_in_flight_alias_stop_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let retry_started = Arc::new(tokio::sync::Notify::new());
+        let retry_started_srv = Arc::clone(&retry_started);
+        let release_retry = Arc::new(tokio::sync::Notify::new());
+        let release_retry_srv = Arc::clone(&release_retry);
+        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let order_srv = Arc::clone(&order);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let retry_started_srv = Arc::clone(&retry_started_srv);
+                let release_retry_srv = Arc::clone(&release_retry_srv);
+                let order_srv = Arc::clone(&order_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                        order_srv.lock().unwrap().push("retry_started");
+                        retry_started_srv.notify_one();
+                        release_retry_srv.notified().await;
+                        order_srv.lock().unwrap().push("retry_finished");
+                        let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/PlayedItems/P") {
+                        order_srv.lock().unwrap().push("played_request");
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let map_path = temp.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('P', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'P', 'src-a');",
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let key = client.account_key();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: cfg.kodi_db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        let write_epoch = state.record_local_userdata_write_with_aliases("P", &[], false);
+        state.record_pending_stopped_report(
+            "P",
+            crate::state::PendingStoppedReport {
+                item_id: "A".into(),
+                media_source_id: "A".into(),
+                play_session_id: "ps-a".into(),
+                position_ticks: 100,
+                duration_ticks: 1000,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: key,
+                write_epoch,
+            },
+        );
+
+        let c_retry = client.clone();
+        let cfg_retry = cfg.clone();
+        let s_retry = Arc::clone(&state);
+        let retry_task = tokio::spawn(async move {
+            reconcile_pending_stopped_reports(&c_retry, &cfg_retry, &s_retry).await;
+        });
+
+        retry_started.notified().await;
+
+        let c_played = client.clone();
+        let s_played = Arc::clone(&state);
+        let mut played_task = tokio::spawn(async move {
+            crate::ipc::dispatch("PLAYED P", &c_played, &s_played).await
+        });
+
+        // PLAYED P must stay blocked on the canonical gate while alias A's retry POST is in flight.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            &mut played_task,
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "PLAYED P must wait for in-flight alias stop retry"
+        );
+
+        release_retry.notify_one();
+        retry_task.await.unwrap();
+        let played_res = played_task.await.unwrap();
+        server.abort();
+
+        assert!(played_res.is_ok(), "PLAYED P failed: {played_res:?}");
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["retry_started", "retry_finished", "played_request"]
+        );
     }
 }

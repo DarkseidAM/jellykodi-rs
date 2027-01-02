@@ -44,6 +44,7 @@ python3 tests/test_version_match.py
 python3 tests/test_kodi_playback.py
 python3 tests/test_setup_wizard.py
 python3 tests/test_release_scripts.py
+python3 tests/test_library_upgrade_notify.py
 python3 -m pytest e2e/tests -q
 python3 -m pytest e2e/parity -q
 ```
@@ -206,6 +207,21 @@ and manual `run_box` dispatch is `main` only. The old live-deploy
 to the box remains an explicit operator action outside CI. No GitHub
 `environment:` is referenced by the box job (the previous auto-created
 `e2e-box` environment should be deleted in repo Settings → Environments).
+
+## Library format versioning
+
+Bump `LIBRARY_FORMAT_VERSION` in `src/sync/schema.rs` whenever a change alters
+rows, columns, tags, artwork, or mappings written to `MyVideos*.db` or
+`jellykodi_map.db`. When the persisted `library_format_version` in the map DB is
+older (or missing), the daemon automatically triggers a non-destructive
+background full refresh that keeps the existing library usable until the staged
+rebuild swaps in atomically. Downgrades (stored version higher than the running
+binary) and corrupt/unparseable version values are skipped safely without
+forcing a rebuild or overwriting the stored stamp. Upgrade attempts are capped
+at 3 hard failures per process; transient failures retry with backoff without
+consuming or resetting the cap before stopping automatic retries. The outcome is
+surfaced via `STATUS` (`library_upgrade_gen` / `library_upgrade_notice`) and
+shown as a Kodi notification by the shim.
 
 ## Hard rule: no real data in git
 

@@ -320,6 +320,9 @@ pub async fn dispatch(
             "library_items": snap.library_items,
             "library_gen": snap.library_gen,
             "widget_gen": snap.widget_gen,
+            "library_upgrade_gen": snap.library_upgrade_gen,
+            "library_upgrade_notice": snap.library_upgrade_notice,
+            "library_upgrade_pending": snap.library_upgrade_pending,
             "needs_restart": snap.needs_restart,
             "sync_progress": {
                 "pass": progress.pass,
@@ -330,6 +333,7 @@ pub async fn dispatch(
             "jellyfin_api": "12.x",
             "auth": client.auth_status(),
             "pid": std::process::id(),
+            "instance_id": state.instance_id,
             "uptime_secs": state.uptime_secs(),
         }));
     }
@@ -365,7 +369,85 @@ pub async fn dispatch(
     }
     if let Some(id) = line.strip_prefix("PLAYED ") {
         ensure_no_library_transition(state, "played update")?;
-        client.mark_played(id.trim()).await?;
+        let item_id = id.trim();
+        let admitted_key = client.account_key();
+        // Acquire the canonical stop gate before the map guard to match the stop path's
+        // lock order, revalidating the canonical ID under the map guard so a concurrent
+        // publication cannot let PLAYED and a pending stop retry hold different gates.
+        let (gate_key, play_gate, play_stop, canonical_id, aliases, map_path, _map_guard) =
+            acquire_canonical_played_gate(state, item_id, 4).await?;
+        let played_res: Result<()> = async {
+            let played_epoch_before = state.userdata_epoch();
+            // Recheck the transition fence and admitted account after waiting on the
+            // gate and map guard so fenced/superseded PLAYED never mutates server state.
+            ensure_no_library_transition(state, "played update")?;
+            if !client.account_key_matches(&admitted_key) {
+                return Err(crate::error::JellyError::Other(
+                    "account changed during played update".into(),
+                ));
+            }
+            client.mark_played(item_id).await?;
+        // Re-read sibling aliases after mark_played and merge them into the initial set so
+        // concurrent reconcile_siblings additions or removals during the HTTP request cannot
+        // drop either old or newly merged IDs from the concurrency check and clear.
+        let mut aliases = aliases;
+        if let Some(path) = map_path {
+            match refresh_userdata_aliases(path, item_id).await {
+                Ok((refreshed_canon, refreshed_aliases)) => {
+                    if refreshed_canon != canonical_id
+                        && !aliases.iter().any(|a| a == &refreshed_canon)
+                    {
+                        aliases.push(refreshed_canon);
+                    }
+                    for alias in refreshed_aliases {
+                        if alias != canonical_id && !aliases.iter().any(|a| a == &alias) {
+                            aliases.push(alias);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(item_id, "failed to refresh userdata aliases after PLAYED: {e}");
+                }
+            }
+        }
+        let _guard = state.userdata_lock.lock().await;
+        if !state.library_transition_pending() && client.account_key_matches(&admitted_key) {
+            let mut concurrent = state.is_local_userdata_in_flight(&canonical_id).await
+                || state.userdata_begun_epoch(&canonical_id) > played_epoch_before
+                || state.last_local_userdata_write_epoch(&canonical_id) > played_epoch_before;
+            if !concurrent {
+                for alias in &aliases {
+                    if state.is_local_userdata_in_flight(alias).await
+                        || state.userdata_begun_epoch(alias) > played_epoch_before
+                        || state.last_local_userdata_write_epoch(alias) > played_epoch_before
+                    {
+                        concurrent = true;
+                        break;
+                    }
+                }
+            }
+            if !concurrent {
+                let cleared =
+                    state.clear_unsent_local_userdata_with_aliases(&canonical_id, &aliases);
+                // Invalidate any in-flight delta snapshot fetched before PLAYED succeeded.
+                state
+                    .userdata_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if cleared {
+                    // Queue a targeted userdata refresh in case KodiSync already
+                    // advanced its checkpoint past this watched update.
+                    state.queue_userdata_refresh(&canonical_id);
+                    state.mark_delta_pending();
+                    state.delta_notify.notify_one();
+                }
+            }
+        }
+            Ok(())
+        }
+        .await;
+        drop(play_stop);
+        state.release_stop_gate(&gate_key, &play_gate).await;
+        played_res?;
         return Ok(json!({"ok": true}));
     }
     if let Some(id) = line.strip_prefix("FAVORITE ") {
@@ -711,9 +793,10 @@ async fn handle_event_inner(
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
-                let gate = s.stop_gate(&iid).await;
+                let mut gate_key = resolve_canonical_gate_key(&s, &iid).await;
+                let mut gate = s.stop_gate(&gate_key).await;
                 tokio::spawn(async move {
-                    let _stop = gate.lock().await;
+                    let mut _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
                     // Hold the shared map guard across reporting and the local
                     // write so publication waits for admitted stop writes.
@@ -721,6 +804,7 @@ async fn handle_event_inner(
                     let mut _map_guard = None;
                     let mut guarded_map_path = None;
                     let mut guarded_identity = None;
+                    let mut gate_retries = 0u32;
                     for attempt in 0..5u32 {
                         if attempt > 0 {
                             let delay_ms = 50u64 << (attempt - 1);
@@ -777,6 +861,46 @@ async fn handle_event_inner(
                             }
                         };
                         if !guard_error {
+                            // Revalidate the canonical gate key under the map guard without
+                            // acquiring a second gate while holding the map guard. Fail closed
+                            // if the key keeps changing or changes on the final attempt.
+                            if let Some(path) = guarded_map_path.clone() {
+                                let item_owned = iid.clone();
+                                let resolved = match tokio::task::spawn_blocking(move || {
+                                    read_userdata_aliases(&path, &item_owned)
+                                        .map(|(canon, _)| canon)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(canon)) => canon,
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "stop canonical gate revalidation failed: {e}");
+                                        guard_error = true;
+                                        drop(_map_guard.take());
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "stop canonical gate revalidation join failed: {e}");
+                                        guard_error = true;
+                                        drop(_map_guard.take());
+                                        continue;
+                                    }
+                                };
+                                if resolved != gate_key {
+                                    drop(_map_guard.take());
+                                    if gate_retries < 4 && attempt < 4 {
+                                        drop(_stop);
+                                        s.release_stop_gate(&gate_key, &gate).await;
+                                        gate_key = resolved;
+                                        gate = s.stop_gate(&gate_key).await;
+                                        _stop = gate.lock().await;
+                                        gate_retries += 1;
+                                        continue;
+                                    }
+                                    guard_error = true;
+                                    break;
+                                }
+                            }
                             break;
                         }
                         drop(_map_guard.take());
@@ -852,7 +976,7 @@ async fn handle_event_inner(
                         let _guard = s.userdata_lock.lock().await;
                         s.end_local_userdata_locked(&iid).await;
                         drop(_stop);
-                        s.release_stop_gate(&iid, &gate).await;
+                        s.release_stop_gate(&gate_key, &gate).await;
                         return;
                     }
                     let stopped_ok = match c
@@ -883,9 +1007,10 @@ async fn handle_event_inner(
                     if pm == "Transcode" && tracked_transcode {
                         let cc = c.clone();
                         let log_id = iid.clone();
+                        let psid_for_stop = psid.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = cc.stop_transcode(&psid).await {
-                                warn!("stop_transcode failed for {log_id} psid={psid}: {e}");
+                            if let Err(e) = cc.stop_transcode(&psid_for_stop).await {
+                                warn!("stop_transcode failed for {log_id} psid={psid_for_stop}: {e}");
                             }
                         });
                     }
@@ -937,7 +1062,7 @@ async fn handle_event_inner(
                                 "skipping local stop write during transition or superseded account"
                             );
                         } else if let Some(paths) = s.library_paths.read().await.clone() {
-                            apply_stop_local_update(StopLocalUpdate {
+                            let result = apply_stop_local_update(StopLocalUpdate {
                                 kodi_db_dir: &paths.kodi_db_dir,
                                 map_db_path: &paths.map_db_path,
                                 item_id: &iid,
@@ -949,12 +1074,43 @@ async fn handle_event_inner(
                                 admitted_library_server_id: task_server_id.as_deref(),
                             })
                             .await;
+                            if result.applied {
+                                let write_epoch = s.record_local_userdata_write_with_aliases(
+                                    &result.canonical_id,
+                                    &result.aliases,
+                                    stopped_ok,
+                                );
+                                if !stopped_ok {
+                                    s.record_pending_stopped_report(
+                                        &result.canonical_id,
+                                        crate::state::PendingStoppedReport {
+                                            item_id: iid.clone(),
+                                            media_source_id: msid.clone(),
+                                            play_session_id: psid.clone(),
+                                            position_ticks,
+                                            duration_ticks,
+                                            play_method: pm.clone(),
+                                            failed,
+                                            next_media_type: nmt.clone(),
+                                            account_key: admitted_key.clone(),
+                                            write_epoch,
+                                        },
+                                    );
+                                }
+                            } else if stopped_ok && result.identity_valid {
+                                // Acknowledge the confirmed stop without recording a
+                                // skipped database mutation as a local write.
+                                s.clear_unsent_local_userdata_with_aliases(
+                                    &result.canonical_id,
+                                    &result.aliases,
+                                );
+                            }
                         }
                         s.end_local_userdata_locked(&iid).await;
                     }
                     drop(_map_guard);
                     drop(_stop);
-                    s.release_stop_gate(&iid, &gate).await;
+                    s.release_stop_gate(&gate_key, &gate).await;
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
                     }
@@ -1019,7 +1175,170 @@ pub struct StopLocalUpdate<'a> {
     pub admitted_library_server_id: Option<&'a str>,
 }
 
-pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
+fn read_userdata_aliases(map_path: &Path, item_id: &str) -> Result<(String, Vec<String>)> {
+    let mut aliases = vec![item_id.to_string()];
+    let canon = match crate::sync::schema::canonical_mapped_id(map_path, item_id) {
+        Ok(Some(canon)) => canon,
+        Ok(None) => item_id.to_string(),
+        Err(crate::error::JellyError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(ref msg))))
+            if msg.contains("no such table: map") =>
+        {
+            item_id.to_string()
+        }
+        Err(e) => return Err(e),
+    };
+    let extra = crate::sync::schema::MapDb::sibling_ids(map_path, &canon)?;
+    aliases.extend(extra);
+    Ok((canon, aliases))
+}
+
+async fn acquire_canonical_played_gate(
+    state: &Arc<AppState>,
+    item_id: &str,
+    max_retries: u32,
+) -> Result<(
+    String,
+    Arc<tokio::sync::Mutex<()>>,
+    tokio::sync::OwnedMutexGuard<()>,
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
+    acquire_canonical_played_gate_with_hook(state, item_id, max_retries, None).await
+}
+
+async fn acquire_canonical_played_gate_with_hook(
+    state: &Arc<AppState>,
+    item_id: &str,
+    max_retries: u32,
+    mut after_initial_lookup: Option<&tokio::sync::Barrier>,
+) -> Result<(
+    String,
+    Arc<tokio::sync::Mutex<()>>,
+    tokio::sync::OwnedMutexGuard<()>,
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
+    let mut gate_key = resolve_canonical_gate_key(state, item_id).await;
+    if let Some(barrier) = after_initial_lookup.take() {
+        barrier.wait().await;
+    }
+    let mut retries = 0u32;
+    loop {
+        let gate = state.stop_gate(&gate_key).await;
+        let play_stop = Arc::clone(&gate).lock_owned().await;
+        let (canonical_id, aliases, map_path, map_guard) =
+            match resolve_userdata_aliases(state, item_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(play_stop);
+                    state.release_stop_gate(&gate_key, &gate).await;
+                    return Err(e);
+                }
+            };
+        if canonical_id != gate_key {
+            drop(map_guard);
+            drop(play_stop);
+            state.release_stop_gate(&gate_key, &gate).await;
+            if retries >= max_retries {
+                return Err(crate::error::JellyError::Deferred(
+                    "item mapping changed during played update".into(),
+                ));
+            }
+            gate_key = canonical_id;
+            retries += 1;
+            continue;
+        }
+        return Ok((
+            gate_key,
+            gate,
+            play_stop,
+            canonical_id,
+            aliases,
+            map_path,
+            map_guard,
+        ));
+    }
+}
+
+async fn resolve_canonical_gate_key(state: &Arc<AppState>, item_id: &str) -> String {
+    let Some(paths) = state.library_paths.read().await.clone() else {
+        return item_id.to_string();
+    };
+    let map_path = paths.map_db_path;
+    let item_owned = item_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_userdata_aliases(&map_path, &item_owned)
+            .map(|(canon, _)| canon)
+            .unwrap_or(item_owned)
+    })
+    .await
+    .unwrap_or_else(|_| item_id.to_string())
+}
+
+async fn refresh_userdata_aliases(
+    map_path: std::path::PathBuf,
+    item_id: &str,
+) -> Result<(String, Vec<String>)> {
+    let item_owned = item_id.to_string();
+    tokio::task::spawn_blocking(move || read_userdata_aliases(&map_path, &item_owned))
+        .await
+        .map_err(|e| {
+            crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}"))
+        })?
+}
+
+async fn resolve_userdata_aliases(
+    state: &Arc<AppState>,
+    item_id: &str,
+) -> Result<(
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
+    let Some(paths) = state.library_paths.read().await.clone() else {
+        return Ok((item_id.to_string(), vec![item_id.to_string()], None, None));
+    };
+    let map_path = paths.map_db_path;
+    let map_path_for_task = map_path.clone();
+    let item_owned = item_id.to_string();
+    let ((canon, aliases), map_guard) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let map_guard = crate::sync::schema::acquire_map_read_guard(&map_path_for_task)?;
+            let resolved = read_userdata_aliases(&map_path_for_task, &item_owned)?;
+            Ok((resolved, map_guard))
+        })
+        .await
+        .map_err(|e| {
+            crate::error::JellyError::Other(format!("userdata alias lookup task failed: {e}"))
+        })??;
+    Ok((canon, aliases, Some(map_path), Some(map_guard)))
+}
+
+#[derive(Debug, Clone)]
+pub struct StopLocalUpdateResult {
+    pub applied: bool,
+    pub identity_valid: bool,
+    pub canonical_id: String,
+    pub aliases: Vec<String>,
+}
+
+impl StopLocalUpdateResult {
+    fn skipped(item_id: String, identity_valid: bool) -> Self {
+        Self {
+            applied: false,
+            identity_valid,
+            canonical_id: item_id,
+            aliases: Vec::new(),
+        }
+    }
+}
+
+pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) -> StopLocalUpdateResult {
     let StopLocalUpdate {
         kodi_db_dir,
         map_db_path,
@@ -1034,14 +1353,15 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
     let db_dir = kodi_db_dir.to_path_buf();
     let map_path = map_db_path.to_path_buf();
     let iid_db = item_id.to_string();
+    let fallback_id = iid_db.clone();
     let admitted_account_key = admitted_account_key.to_string();
     let admitted_library_server_id = admitted_library_server_id.map(str::to_string);
-    let _ = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> StopLocalUpdateResult {
         let _map_guard = match crate::sync::schema::acquire_map_read_guard(&map_path) {
             Ok(guard) => guard,
             Err(e) => {
                 warn!("map read guard: {e}");
-                return;
+                return StopLocalUpdateResult::skipped(iid_db, false);
             }
         };
         let journal_path = crate::sync::publication_journal_path(&map_path);
@@ -1051,7 +1371,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                     item = %iid_db,
                     "skipping local stop write while publication recovery is pending"
                 );
-                return;
+                return StopLocalUpdateResult::skipped(iid_db, false);
             }
             Ok(false) => {}
         }
@@ -1069,7 +1389,7 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                             stored = %identity.server_id,
                             "skipping local stop write: library identity changed"
                         );
-                        return;
+                        return StopLocalUpdateResult::skipped(iid_db, false);
                     }
                 }
                 Ok(None) => {
@@ -1082,12 +1402,12 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
                             item = %iid_db,
                             "skipping local stop write: library identity was removed"
                         );
-                        return;
+                        return StopLocalUpdateResult::skipped(iid_db, false);
                     }
                 }
                 Err(e) => {
                     warn!("map identity check failed; skipping local stop write: {e}");
-                    return;
+                    return StopLocalUpdateResult::skipped(iid_db, false);
                 }
             }
         }
@@ -1095,32 +1415,34 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
             Ok(p) => p,
             Err(e) => {
                 warn!("myvideos path: {e}");
-                return;
+                return StopLocalUpdateResult::skipped(iid_db, true);
             }
         };
+        let mut aliases = vec![iid_db.clone()];
         let target_id = if crate::sync::schema::MapDb::lookup(&map_path, &iid_db)
             .ok()
             .flatten()
             .is_some()
         {
-            iid_db
+            iid_db.clone()
         } else if let Some(ref item) = fetched_item {
-            crate::jellyfin::sibling_version_ids(&iid_db, Some(item), &[])
-                .into_iter()
+            let sibs = crate::jellyfin::sibling_version_ids(&iid_db, Some(item), &[]);
+            aliases.extend(sibs.iter().cloned());
+            sibs.into_iter()
                 .find(|sib| {
                     crate::sync::schema::MapDb::lookup(&map_path, sib)
                         .ok()
                         .flatten()
                         .is_some()
                 })
-                .unwrap_or(iid_db)
+                .unwrap_or_else(|| iid_db.clone())
         } else {
-            iid_db
+            iid_db.clone()
         };
         let res = if let Some(ref item) = fetched_item
             && item.user_data.is_some()
         {
-            crate::sync::schema::apply_item_userdata(&videos, &map_path, &target_id, item)
+            crate::sync::schema::apply_item_userdata_checked(&videos, &map_path, &target_id, item)
         } else if stopped_ok {
             crate::sync::schema::apply_playback_without_increment(
                 &videos, &map_path, &target_id, pos, duration,
@@ -1128,11 +1450,36 @@ pub async fn apply_stop_local_update(update: StopLocalUpdate<'_>) {
         } else {
             crate::sync::schema::apply_playback(&videos, &map_path, &target_id, pos, duration)
         };
-        if let Err(e) = res {
-            warn!("local playback update failed: {e}");
+        let canonical_id = crate::sync::schema::canonical_mapped_id(&map_path, &target_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| target_id.clone());
+        if canonical_id != target_id {
+            aliases.push(target_id);
+        }
+        if let Ok(sibs) = crate::sync::schema::MapDb::sibling_ids(&map_path, &canonical_id) {
+            aliases.extend(sibs);
+        }
+        match res {
+            Ok(applied) => StopLocalUpdateResult {
+                applied,
+                identity_valid: true,
+                canonical_id,
+                aliases,
+            },
+            Err(e) => {
+                warn!("local playback update failed: {e}");
+                StopLocalUpdateResult {
+                    applied: false,
+                    identity_valid: true,
+                    canonical_id,
+                    aliases,
+                }
+            }
         }
     })
-    .await;
+    .await
+    .unwrap_or_else(|_| StopLocalUpdateResult::skipped(fallback_id, false))
 }
 
 #[cfg(test)]
@@ -1646,5 +1993,338 @@ mod tests {
             );
             handle.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn played_clears_unsent_marker_and_bumps_userdata_epoch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let live_map = dir.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'm1.mkv', 0, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bookmark (idFile, timeInSeconds, totalTimeInSeconds, player, type) VALUES (1, 120.0, 600.0, 'VideoPlayer', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('m1', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Simulate a failed partial stop leaving an unsent marker.
+        state.record_local_userdata_write("m1", false);
+        assert!(state.has_unsent_local_userdata("m1"));
+        // Delta captures its epoch BEFORE PLAYED succeeds.
+        let delta_epoch_before_played = state.userdata_epoch();
+
+        let resp = dispatch("PLAYED m1", &client, &state).await.unwrap();
+        assert_eq!(resp, json!({"ok": true}));
+        server.abort();
+
+        // Marker is cleared and epoch advanced so the stale in-flight delta
+        // snapshot fetched before PLAYED is rejected by apply_userdata_guarded.
+        assert!(!state.has_unsent_local_userdata("m1"));
+        assert!(state.userdata_epoch() > delta_epoch_before_played);
+
+        let stale_item = crate::jellyfin::types::JellyfinItem {
+            id: "m1".into(),
+            item_type: "Movie".into(),
+            user_data: Some(crate::jellyfin::types::UserData {
+                played: false,
+                play_count: Some(0),
+                position_ticks: Some(1_200_000_000),
+                last_played: None,
+            }),
+            ..Default::default()
+        };
+        let delta_err = crate::sync::apply_userdata_guarded(
+            &state,
+            &live_video,
+            &live_map,
+            "m1",
+            &stale_item,
+            delta_epoch_before_played,
+        )
+        .await
+        .expect_err("stale pre-PLAYED delta must be rejected by epoch guard");
+        assert!(
+            delta_err
+                .to_string()
+                .contains("superseded by local playback"),
+            "unexpected error: {delta_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn played_preserves_stop_that_began_before_and_finished_during_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let seen_tx = Arc::new(tokio::sync::Mutex::new(Some(seen_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            if let Some(tx) = seen_tx.lock().await.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().await.take() {
+                let _ = rx.await;
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+
+        // Stop begins BEFORE PLAYED captures its epoch snapshot.
+        state.begin_local_userdata("m1").await;
+
+        let played_client = client.clone();
+        let played_state = Arc::clone(&state);
+        let played_task =
+            tokio::spawn(async move { dispatch("PLAYED m1", &played_client, &played_state).await });
+
+        // Wait until PLAYED is in flight to the server (after epoch snapshot).
+        seen_rx.await.unwrap();
+
+        // Stop finishes writing with a failed server report while PLAYED is in flight.
+        {
+            let _g = state.userdata_lock.lock().await;
+            state.record_local_userdata_write("m1", false);
+            state.end_local_userdata_locked("m1").await;
+        }
+        assert!(state.has_unsent_local_userdata("m1"));
+
+        // Release PLAYED response.
+        let _ = release_tx.send(());
+        assert_eq!(
+            played_task.await.unwrap().unwrap(),
+            json!({"ok": true})
+        );
+        server.abort();
+
+        // The unsent marker from the stop that completed during PLAYED must survive.
+        assert!(
+            state.has_unsent_local_userdata("m1"),
+            "PLAYED must not clear an unsent marker written after its epoch snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn played_revalidates_canonical_gate_key_after_map_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let played_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let played_hits_srv = Arc::clone(&played_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let played_hits_srv = Arc::clone(&played_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.lines().next().unwrap_or("").contains("/PlayedItems/A") {
+                        played_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let map_path = dir.path().join("map.db");
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 1, 1);",
+            )
+            .unwrap();
+        }
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: Some("srv-1".into()),
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: dir.path().join("db"),
+            staging_dir: dir.path().join("staging"),
+            map_db_path: map_path.clone(),
+            ..Config::default()
+        };
+        let _client = JellyfinClient::new(&cfg).unwrap();
+        let state = AppState::new();
+        *state.library_paths.write().await = Some(crate::state::LibraryPaths {
+            kodi_db_dir: cfg.kodi_db_dir.clone(),
+            map_db_path: map_path.clone(),
+        });
+
+        // Verify initial lookup resolves to A, then remap A -> B deterministically
+        // after the initial lookup and while holding B's stop gate and swap_lock.
+        assert_eq!(resolve_canonical_gate_key(&state, "A").await, "A");
+        let gate_b = state.stop_gate("B").await;
+        let stop_b = gate_b.lock().await;
+        let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
+        let initial_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let initial_barrier_task = Arc::clone(&initial_barrier);
+
+        let s_played = Arc::clone(&state);
+        let mut played_task = tokio::spawn(async move {
+            acquire_canonical_played_gate_with_hook(
+                &s_played,
+                "A",
+                4,
+                Some(&initial_barrier_task),
+            )
+            .await
+        });
+
+        // Wait deterministically until after the initial gate lookup returns "A";
+        // swap_lock prevents acquire_canonical_played_gate from acquiring the map guard before remap.
+        initial_barrier.wait().await;
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+        drop(swap_lock);
+
+        // PLAYED A must revalidate canonical ID B, drop gate A, and wait on gate B.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            &mut played_task,
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "PLAYED A must wait on canonical gate B after remap"
+        );
+        assert_eq!(
+            played_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "PLAYED A must not reach server while gate B is held"
+        );
+
+        drop(stop_b);
+        state.release_stop_gate("B", &gate_b).await;
+        let (revalidated_key, reval_gate, reval_stop, reval_canon, _aliases, _mp, _mg) =
+            played_task.await.unwrap().unwrap();
+        assert_eq!(revalidated_key, "B");
+        assert_eq!(reval_canon, "B");
+        drop(_mg);
+        drop(reval_stop);
+        state.release_stop_gate(&revalidated_key, &reval_gate).await;
+        server.abort();
+
+        // Retry exhaustion must fail closed with Deferred instead of proceeding on a mismatched gate.
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'B';
+                 DELETE FROM sibling_map WHERE sibling_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 1, 1);",
+            )
+            .unwrap();
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let barrier_task = Arc::clone(&barrier);
+        let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
+        let s_exhaust = Arc::clone(&state);
+        let exhaust_task = tokio::spawn(async move {
+            acquire_canonical_played_gate_with_hook(&s_exhaust, "A", 0, Some(&barrier_task)).await
+        });
+        // Wait deterministically until after the initial gate lookup returns "A";
+        // swap_lock prevents exhaust_task from acquiring the map guard before remap.
+        barrier.wait().await;
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+        drop(swap_lock);
+        let err = exhaust_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, crate::error::JellyError::Deferred(_)),
+            "expected Deferred on gate retry exhaustion, got {err:?}"
+        );
     }
 }
