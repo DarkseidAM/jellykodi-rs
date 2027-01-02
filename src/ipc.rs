@@ -374,32 +374,8 @@ pub async fn dispatch(
         // Acquire the canonical stop gate before the map guard to match the stop path's
         // lock order, revalidating the canonical ID under the map guard so a concurrent
         // publication cannot let PLAYED and a pending stop retry hold different gates.
-        let mut gate_key = resolve_canonical_gate_key(state, item_id).await;
-        let (play_gate, play_stop, canonical_id, aliases, map_path, _map_guard) = {
-            let mut retries = 0u32;
-            loop {
-                let gate = state.stop_gate(&gate_key).await;
-                let play_stop = Arc::clone(&gate).lock_owned().await;
-                let resolved = resolve_userdata_aliases(state, item_id).await;
-                let (canonical_id, aliases, map_path, _map_guard) = match resolved {
-                    Ok(v) => v,
-                    Err(e) => {
-                        drop(play_stop);
-                        state.release_stop_gate(&gate_key, &gate).await;
-                        return Err(e);
-                    }
-                };
-                if canonical_id != gate_key && retries < 4 {
-                    drop(_map_guard);
-                    drop(play_stop);
-                    state.release_stop_gate(&gate_key, &gate).await;
-                    gate_key = canonical_id;
-                    retries += 1;
-                    continue;
-                }
-                break (gate, play_stop, canonical_id, aliases, map_path, _map_guard);
-            }
-        };
+        let (gate_key, play_gate, play_stop, canonical_id, aliases, map_path, _map_guard) =
+            acquire_canonical_played_gate(state, item_id, 4).await?;
         let played_res: Result<()> = async {
             let played_epoch_before = state.userdata_epoch();
             // Recheck the transition fence and admitted account after waiting on the
@@ -886,10 +862,9 @@ async fn handle_event_inner(
                         };
                         if !guard_error {
                             // Revalidate the canonical gate key under the map guard without
-                            // acquiring a second gate while holding the map guard.
-                            if gate_retries < 4
-                                && let Some(path) = guarded_map_path.clone()
-                            {
+                            // acquiring a second gate while holding the map guard. Fail closed
+                            // if the key keeps changing or changes on the final attempt.
+                            if let Some(path) = guarded_map_path.clone() {
                                 let item_owned = iid.clone();
                                 let resolved = tokio::task::spawn_blocking(move || {
                                     read_userdata_aliases(&path, &item_owned)
@@ -900,13 +875,17 @@ async fn handle_event_inner(
                                 .unwrap_or_else(|_| iid.clone());
                                 if resolved != gate_key {
                                     drop(_map_guard.take());
-                                    drop(_stop);
-                                    s.release_stop_gate(&gate_key, &gate).await;
-                                    gate_key = resolved;
-                                    gate = s.stop_gate(&gate_key).await;
-                                    _stop = gate.lock().await;
-                                    gate_retries += 1;
-                                    continue;
+                                    if gate_retries < 4 && attempt < 4 {
+                                        drop(_stop);
+                                        s.release_stop_gate(&gate_key, &gate).await;
+                                        gate_key = resolved;
+                                        gate = s.stop_gate(&gate_key).await;
+                                        _stop = gate.lock().await;
+                                        gate_retries += 1;
+                                        continue;
+                                    }
+                                    guard_error = true;
+                                    break;
                                 }
                             }
                             break;
@@ -1198,6 +1177,58 @@ fn read_userdata_aliases(map_path: &Path, item_id: &str) -> Result<(String, Vec<
     let extra = crate::sync::schema::MapDb::sibling_ids(map_path, &canon)?;
     aliases.extend(extra);
     Ok((canon, aliases))
+}
+
+async fn acquire_canonical_played_gate(
+    state: &Arc<AppState>,
+    item_id: &str,
+    max_retries: u32,
+) -> Result<(
+    String,
+    Arc<tokio::sync::Mutex<()>>,
+    tokio::sync::OwnedMutexGuard<()>,
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
+    let mut gate_key = resolve_canonical_gate_key(state, item_id).await;
+    let mut retries = 0u32;
+    loop {
+        let gate = state.stop_gate(&gate_key).await;
+        let play_stop = Arc::clone(&gate).lock_owned().await;
+        let (canonical_id, aliases, map_path, map_guard) =
+            match resolve_userdata_aliases(state, item_id).await {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(play_stop);
+                    state.release_stop_gate(&gate_key, &gate).await;
+                    return Err(e);
+                }
+            };
+        if canonical_id != gate_key {
+            drop(map_guard);
+            drop(play_stop);
+            state.release_stop_gate(&gate_key, &gate).await;
+            if retries >= max_retries {
+                return Err(crate::error::JellyError::Deferred(
+                    "item mapping changed during played update".into(),
+                ));
+            }
+            gate_key = canonical_id;
+            retries += 1;
+            continue;
+        }
+        return Ok((
+            gate_key,
+            gate,
+            play_stop,
+            canonical_id,
+            aliases,
+            map_path,
+            map_guard,
+        ));
+    }
 }
 
 async fn resolve_canonical_gate_key(state: &Arc<AppState>, item_id: &str) -> String {
@@ -2215,5 +2246,36 @@ mod tests {
         );
         server.abort();
         assert_eq!(played_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Retry exhaustion must fail closed with Deferred instead of proceeding on a mismatched gate.
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'B';
+                 DELETE FROM sibling_map WHERE sibling_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 1, 1);",
+            )
+            .unwrap();
+        }
+        let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
+        let s_exhaust = Arc::clone(&state);
+        let exhaust_task =
+            tokio::spawn(async move { acquire_canonical_played_gate(&s_exhaust, "A", 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let conn = rusqlite::Connection::open(&map_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM map WHERE jellyfin_id = 'A';
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 1, 1);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+        drop(swap_lock);
+        let err = exhaust_task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, crate::error::JellyError::Deferred(_)),
+            "expected Deferred on gate retry exhaustion, got {err:?}"
+        );
     }
 }
