@@ -1300,6 +1300,7 @@ fn commit_library_pair_with_rebase(
     // and map publication so admitted stop writes cannot be lost or land in the
     // replacement databases.
     let _map_swap_lock = schema::acquire_map_swap_lock(map_path)?;
+    let mut rebased_redirects: Vec<(String, String)> = Vec::new();
     if let Some(since_epoch) = rebase_local_userdata_since {
         let dirty_ids = state.local_userdata_ids_to_rebase(since_epoch);
         if !dirty_ids.is_empty() {
@@ -1311,6 +1312,13 @@ fn commit_library_pair_with_rebase(
                 &dirty_ids,
             )?;
             if rebased > 0 {
+                for id in &dirty_ids {
+                    if let Ok(Some(new_canon)) = schema::canonical_mapped_id(map_staging, id)
+                        && new_canon != *id
+                    {
+                        rebased_redirects.push((id.clone(), new_canon));
+                    }
+                }
                 info!(
                     rebased,
                     "rebased local playback writes onto staged library before format-upgrade swap"
@@ -1443,6 +1451,9 @@ fn commit_library_pair_with_rebase(
         return Err(JellyError::RecoveryPending(format!(
             "library publication completed but journal removal failed ({remove_err}); recovery pending"
         )));
+    }
+    for (from_id, to_id) in rebased_redirects {
+        state.transfer_unsent_local_userdata(&from_id, &to_id);
     }
     Ok(outcome.live_updated)
 }
@@ -3348,12 +3359,80 @@ fn catchup_refresh_scope(changes: DeltaChanges, library_changed: bool) -> Option
     }
 }
 
+async fn reconcile_pending_stopped_reports(
+    client: &JellyfinClient,
+    cfg: &Config,
+    state: &Arc<AppState>,
+) {
+    let account_key = client.account_key();
+    let pending = state.pending_stopped_reports_for_account(&account_key);
+    if pending.is_empty() {
+        return;
+    }
+    for (canonical_id, report) in pending {
+        if state.library_transition_pending() || !client.account_key_matches(&account_key) {
+            return;
+        }
+        let outcome = client
+            .reporting_stopped(
+                &report.item_id,
+                &report.media_source_id,
+                &report.play_session_id,
+                report.position_ticks,
+                report.duration_ticks,
+                &report.play_method,
+                report.failed,
+                &report.next_media_type,
+            )
+            .await;
+        let terminal_missing = matches!(&outcome, Err(e) if is_missing_item(e));
+        match outcome {
+            Ok(()) => {
+                info!(
+                    item = %canonical_id,
+                    "reconciled previously failed reporting_stopped"
+                );
+            }
+            Err(_) if terminal_missing => {
+                info!(
+                    item = %canonical_id,
+                    "clearing unsent stop marker for item missing on server"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    item = %canonical_id,
+                    error = %e,
+                    "failed to reconcile pending reporting_stopped; keeping unsent marker"
+                );
+                continue;
+            }
+        }
+        let mut aliases = schema::MapDb::sibling_ids(&cfg.map_db_path, &canonical_id)
+            .unwrap_or_default();
+        if report.item_id != canonical_id {
+            aliases.push(report.item_id.clone());
+        }
+        let _guard = state.userdata_lock.lock().await;
+        if state.library_transition_pending() || !client.account_key_matches(&account_key) {
+            return;
+        }
+        if state.acknowledge_pending_stopped_report(&canonical_id, report.write_epoch, &aliases) {
+            state.userdata_epoch.fetch_add(1, Ordering::SeqCst);
+            if !terminal_missing {
+                state.queue_userdata_refresh(&canonical_id);
+            }
+        }
+    }
+}
+
 async fn delta_sync(
     client: &JellyfinClient,
     cfg: &Config,
     state: &Arc<AppState>,
     last_update: &str,
 ) -> Result<DeltaChanges> {
+    reconcile_pending_stopped_reports(client, cfg, state).await;
     match client.kodisync_items(last_update).await {
         Ok(resp) => {
             let items = resp.into_items();

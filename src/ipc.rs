@@ -947,9 +947,10 @@ async fn handle_event_inner(
                     if pm == "Transcode" && tracked_transcode {
                         let cc = c.clone();
                         let log_id = iid.clone();
+                        let psid_for_stop = psid.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = cc.stop_transcode(&psid).await {
-                                warn!("stop_transcode failed for {log_id} psid={psid}: {e}");
+                            if let Err(e) = cc.stop_transcode(&psid_for_stop).await {
+                                warn!("stop_transcode failed for {log_id} psid={psid_for_stop}: {e}");
                             }
                         });
                     }
@@ -1014,11 +1015,28 @@ async fn handle_event_inner(
                             })
                             .await;
                             if result.applied {
-                                s.record_local_userdata_write_with_aliases(
+                                let write_epoch = s.record_local_userdata_write_with_aliases(
                                     &result.canonical_id,
                                     &result.aliases,
                                     stopped_ok,
                                 );
+                                if !stopped_ok {
+                                    s.record_pending_stopped_report(
+                                        &result.canonical_id,
+                                        crate::state::PendingStoppedReport {
+                                            item_id: iid.clone(),
+                                            media_source_id: msid.clone(),
+                                            play_session_id: psid.clone(),
+                                            position_ticks,
+                                            duration_ticks,
+                                            play_method: pm.clone(),
+                                            failed,
+                                            next_media_type: nmt.clone(),
+                                            account_key: admitted_key.clone(),
+                                            write_epoch,
+                                        },
+                                    );
+                                }
                             } else if stopped_ok && result.identity_valid {
                                 // Acknowledge the confirmed stop without recording a
                                 // skipped database mutation as a local write.
@@ -1099,8 +1117,16 @@ pub struct StopLocalUpdate<'a> {
 
 fn read_userdata_aliases(map_path: &Path, item_id: &str) -> Result<(String, Vec<String>)> {
     let mut aliases = vec![item_id.to_string()];
-    let canon = crate::sync::schema::canonical_mapped_id(map_path, item_id)?
-        .unwrap_or_else(|| item_id.to_string());
+    let canon = match crate::sync::schema::canonical_mapped_id(map_path, item_id) {
+        Ok(Some(canon)) => canon,
+        Ok(None) => item_id.to_string(),
+        Err(crate::error::JellyError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(ref msg))))
+            if msg.contains("no such table: map") =>
+        {
+            item_id.to_string()
+        }
+        Err(e) => return Err(e),
+    };
     let extra = crate::sync::schema::MapDb::sibling_ids(map_path, &canon)?;
     aliases.extend(extra);
     Ok((canon, aliases))

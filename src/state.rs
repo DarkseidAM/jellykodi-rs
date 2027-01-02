@@ -228,6 +228,22 @@ struct AdmittedPlaySession {
     admission_server_id: Option<String>,
 }
 
+/// Failed `reporting_stopped` payload retained so `delta_sync` can retry and
+/// automatically clear the corresponding unsent local userdata marker.
+#[derive(Debug, Clone)]
+pub struct PendingStoppedReport {
+    pub item_id: String,
+    pub media_source_id: String,
+    pub play_session_id: String,
+    pub position_ticks: i64,
+    pub duration_ticks: i64,
+    pub play_method: String,
+    pub failed: bool,
+    pub next_media_type: String,
+    pub account_key: String,
+    pub write_epoch: u64,
+}
+
 pub struct AppState {
     pub online: AtomicBool,
     pub playing: AtomicBool,
@@ -315,6 +331,8 @@ pub struct AppState {
     /// Item IDs with a local playback write whose stop report failed (`stopped_ok == false`)
     /// and has not yet been superseded by a confirmed stop report or identity switch.
     unsent_local_userdata: StdMutex<std::collections::HashSet<String>>,
+    /// Failed stop reports retained for automatic reconciliation in `delta_sync`.
+    pending_stopped_reports: StdMutex<HashMap<String, PendingStoppedReport>>,
     /// Canonical item IDs queued for targeted userdata refresh after `PLAYED`
     /// clears an unsent marker (in case delta already advanced past it).
     pending_userdata_refresh: StdMutex<std::collections::HashSet<String>>,
@@ -415,6 +433,7 @@ impl AppState {
             userdata_begun: std::sync::Mutex::new(HashMap::new()),
             recent_local_userdata: StdMutex::new(HashMap::new()),
             unsent_local_userdata: StdMutex::new(std::collections::HashSet::new()),
+            pending_stopped_reports: StdMutex::new(HashMap::new()),
             pending_userdata_refresh: StdMutex::new(std::collections::HashSet::new()),
             widget_refresh: StdMutex::new(WidgetRefresh::default()),
             widget_refresh_done: Notify::new(),
@@ -555,9 +574,9 @@ impl AppState {
         item_id: &str,
         aliases: &[String],
         stopped_ok: bool,
-    ) {
+    ) -> u64 {
         if item_id.is_empty() {
-            return;
+            return 0;
         }
         let epoch = self.userdata_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.recent_local_userdata
@@ -568,13 +587,112 @@ impl AppState {
             .unsent_local_userdata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if stopped_ok {
             unsent.remove(item_id);
+            pending.remove(item_id);
             for alias in aliases {
                 unsent.remove(alias);
+                pending.remove(alias);
             }
         } else {
             unsent.insert(item_id.to_string());
+        }
+        epoch
+    }
+
+    pub fn record_pending_stopped_report(&self, canonical_id: &str, report: PendingStoppedReport) {
+        if canonical_id.is_empty() {
+            return;
+        }
+        self.pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical_id.to_string(), report);
+    }
+
+    pub fn pending_stopped_reports_for_account(
+        &self,
+        account_key: &str,
+    ) -> Vec<(String, PendingStoppedReport)> {
+        self.pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, r)| r.account_key == account_key)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn acknowledge_pending_stopped_report(
+        &self,
+        canonical_id: &str,
+        write_epoch: u64,
+        aliases: &[String],
+    ) -> bool {
+        let mut unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.get(canonical_id).map(|r| r.write_epoch) != Some(write_epoch) {
+            return false;
+        }
+        pending.remove(canonical_id);
+        let mut cleared = unsent.remove(canonical_id);
+        for alias in aliases {
+            if !alias.is_empty() {
+                pending.remove(alias);
+                if unsent.remove(alias) {
+                    cleared = true;
+                }
+            }
+        }
+        cleared
+    }
+
+    /// Carry unsent playback protection and its write epoch from a former
+    /// canonical item ID to the newly published canonical ID after rebase.
+    pub fn transfer_unsent_local_userdata(&self, from_id: &str, to_id: &str) {
+        if from_id.is_empty() || to_id.is_empty() || from_id == to_id {
+            return;
+        }
+        {
+            let mut recent = self
+                .recent_local_userdata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ep) = recent.get(from_id).copied() {
+                recent
+                    .entry(to_id.to_string())
+                    .and_modify(|existing| *existing = (*existing).max(ep))
+                    .or_insert(ep);
+            }
+        }
+        let mut unsent = self
+            .unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if unsent.remove(from_id) {
+            unsent.insert(to_id.to_string());
+        }
+        if let Some(report) = pending.remove(from_id) {
+            let should_insert = pending
+                .get(to_id)
+                .is_none_or(|existing| report.write_epoch >= existing.write_epoch);
+            if should_insert {
+                pending.insert(to_id.to_string(), report);
+            }
         }
     }
 
@@ -617,13 +735,23 @@ impl AppState {
             .unsent_local_userdata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .pending_stopped_reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cleared = false;
-        if !item_id.is_empty() && unsent.remove(item_id) {
-            cleared = true;
+        if !item_id.is_empty() {
+            pending.remove(item_id);
+            if unsent.remove(item_id) {
+                cleared = true;
+            }
         }
         for alias in aliases {
-            if !alias.is_empty() && unsent.remove(alias) {
-                cleared = true;
+            if !alias.is_empty() {
+                pending.remove(alias);
+                if unsent.remove(alias) {
+                    cleared = true;
+                }
             }
         }
         cleared
@@ -671,6 +799,10 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.unsent_local_userdata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_stopped_reports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
