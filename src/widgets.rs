@@ -511,19 +511,20 @@ async fn refresh_widgets_inner(
             .await
         })
     });
-    let empty_recommendations_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // 0 = none, 1 = successful empty response fallback, 2 = error/timeout cold-cache fallback.
+    let recommendations_fallback_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
     let recommendations_timeout = state.tuning().widget_recommendations_timeout;
     let mut recommendations_task = AbortOnDrop::new({
         let client = client.clone();
         let random_movies = random_movies_shared_rx;
         let mut timeout_random_movies = random_movies.clone();
-        let empty_fallback = Arc::clone(&empty_recommendations_fallback);
+        let fallback_state = Arc::clone(&recommendations_fallback_state);
         tokio::spawn(async move {
             recommendations_with_deadline(
-                refresh_recommendations(&client, random_movies, &empty_fallback),
+                refresh_recommendations(&client, random_movies, &fallback_state),
                 recommendations_timeout,
                 &mut timeout_random_movies,
-                Some(&empty_fallback),
+                Some(&fallback_state),
             )
             .await
         })
@@ -675,7 +676,7 @@ async fn refresh_widgets_inner(
     let random_pass = Arc::new(Mutex::new(RandomPass::default()));
     {
         let pass = Arc::clone(&random_pass);
-        let empty_fallback = Arc::clone(&empty_recommendations_fallback);
+        let fallback_state = Arc::clone(&recommendations_fallback_state);
         pending.push(
             async move {
                 let items = match random_movies_task.join().await {
@@ -691,12 +692,16 @@ async fn refresh_widgets_inner(
                         let value = serde_json::to_value(&items)?;
                         changed |= map.get("random_movies") != Some(&value);
                         map.insert("random_movies".into(), value.clone());
-                        // If this pass got a successful empty recommendations response
-                        // and timed out waiting for random movies, complete that fallback
-                        // here without issuing another query or overriding newer fetches.
-                        if empty_fallback.swap(false, std::sync::atomic::Ordering::SeqCst)
-                            && state.publish_movie_recommendations_seq(stop_seq)
-                        {
+                        // Complete a pending recommendations fallback if the recommendations
+                        // task timed out while waiting for this shared random_movies fetch.
+                        let pending_kind =
+                            fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst);
+                        if pending_kind == 1 {
+                            if state.publish_movie_recommendations_seq(stop_seq) {
+                                changed |= map.get("movie_recommendations") != Some(&value);
+                                map.insert("movie_recommendations".into(), value);
+                            }
+                        } else if pending_kind == 2 && !map.contains_key("movie_recommendations") {
                             changed |= map.get("movie_recommendations") != Some(&value);
                             map.insert("movie_recommendations".into(), value);
                         }
@@ -747,7 +752,7 @@ async fn refresh_widgets_inner(
             .boxed(),
         );
     }
-    let empty_fallback_done = Arc::clone(&empty_recommendations_fallback);
+    let fallback_done = Arc::clone(&recommendations_fallback_state);
     pending.push(
         async move {
             let outcome = match recommendations_task.join().await {
@@ -758,7 +763,7 @@ async fn refresh_widgets_inner(
                     return Ok(());
                 }
             };
-            empty_fallback_done.store(false, std::sync::atomic::Ordering::SeqCst);
+            fallback_done.store(0, std::sync::atomic::Ordering::SeqCst);
             let changed = publish_recommendations(state.as_ref(), stop_seq, outcome).await?;
             if changed {
                 state.bump_widget_gen();
@@ -1026,7 +1031,7 @@ async fn recommendations_with_deadline<F>(
     recommendations: F,
     timeout: std::time::Duration,
     timeout_random_movies: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
-    empty_fallback_pending: Option<&std::sync::atomic::AtomicBool>,
+    fallback_state: Option<&std::sync::atomic::AtomicU8>,
 ) -> Option<RecommendationsOutcome>
 where
     F: std::future::Future<Output = Option<RecommendationsOutcome>>,
@@ -1035,15 +1040,29 @@ where
         Ok(outcome) => outcome,
         Err(_) => {
             tracing::warn!("movie recommendations timed out after {timeout:?}");
-            ready_shared_random_movies(timeout_random_movies).map(|items| {
-                if empty_fallback_pending
-                    .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
-                {
-                    RecommendationsOutcome::Fetched(items)
-                } else {
-                    RecommendationsOutcome::ErrorFallback(items)
+            match ready_shared_random_movies(timeout_random_movies) {
+                Some(items) => {
+                    let kind = fallback_state
+                        .map(|flag| flag.swap(0, std::sync::atomic::Ordering::SeqCst))
+                        .unwrap_or(0);
+                    if kind == 1 {
+                        Some(RecommendationsOutcome::Fetched(items))
+                    } else {
+                        Some(RecommendationsOutcome::ErrorFallback(items))
+                    }
                 }
-            })
+                None => {
+                    if let Some(flag) = fallback_state {
+                        let _ = flag.compare_exchange(
+                            0,
+                            2,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
+                    None
+                }
+            }
         }
     }
 }
@@ -1102,19 +1121,20 @@ async fn publish_recommendations(
 async fn refresh_recommendations(
     client: &JellyfinClient,
     mut random_movies: tokio::sync::watch::Receiver<RandomMoviesShare>,
-    empty_fallback_pending: &std::sync::atomic::AtomicBool,
+    fallback_state: &std::sync::atomic::AtomicU8,
 ) -> Option<RecommendationsOutcome> {
     let items = match client.movie_recommendations(40, WIDGET_FIELDS).await {
         Ok(items) => items,
         Err(e) => {
             tracing::warn!("movie recommendations fetch failed: {e}");
+            fallback_state.store(2, std::sync::atomic::Ordering::SeqCst);
             return wait_for_shared_random_movies(&mut random_movies)
                 .await
                 .map(RecommendationsOutcome::ErrorFallback);
         }
     };
     if items.is_empty() {
-        empty_fallback_pending.store(true, std::sync::atomic::Ordering::SeqCst);
+        fallback_state.store(1, std::sync::atomic::Ordering::SeqCst);
         return wait_for_shared_random_movies(&mut random_movies)
             .await
             .map(RecommendationsOutcome::Fetched);
