@@ -917,7 +917,16 @@ fn write_publication_journal(path: &Path, journal: &PublicationJournal) -> Resul
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_JOURNAL_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn remove_publication_journal_checked(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_JOURNAL_REMOVE.with(|flag| flag.replace(false)) {
+        return Err(std::io::Error::other("injected journal removal failure").into());
+    }
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -9237,5 +9246,170 @@ mod tests {
             "successful manual resync must clear library_upgrade_pending"
         );
         assert_eq!(snap.library_upgrade_gen, 0);
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_stopped_report_after_server_id_adoption() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /Sessions/Playing/Stopped") {
+                    hit_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            server_url: format!("http://{addr}"),
+            server_id: None,
+            user_id: "u1".into(),
+            access_token: "tok".into(),
+            kodi_db_dir: temp.path().join("db"),
+            staging_dir: temp.path().join("staging"),
+            map_db_path: temp.path().join("map.db"),
+            ..Config::default()
+        };
+        let client = JellyfinClient::new(&cfg).unwrap();
+        let endpoint_key = client.account_key();
+        assert!(endpoint_key.starts_with("endpoint:"));
+
+        let state = AppState::new();
+        let write_epoch = state.record_local_userdata_write_with_aliases("m1", &[], false);
+        state.record_pending_stopped_report(
+            "m1",
+            crate::state::PendingStoppedReport {
+                item_id: "m1".into(),
+                media_source_id: "m1".into(),
+                play_session_id: "ps-1".into(),
+                position_ticks: 120_000_000,
+                duration_ticks: 600_000_000,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: endpoint_key.clone(),
+                write_epoch,
+            },
+        );
+        assert!(state.has_unsent_local_userdata("m1"));
+
+        // Adopt a concrete server ID while retaining the endpoint fallback alias.
+        client.adopt_server_identity("srv-adopted");
+        assert_ne!(client.account_key(), endpoint_key);
+        assert!(client.account_key_matches(&endpoint_key));
+
+        reconcile_pending_stopped_reports(&client, &cfg, &state).await;
+        server.abort();
+
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+        assert!(!state.has_unsent_local_userdata("m1"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn rebase_transfers_unsent_marker_and_epoch_when_journal_removal_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        let init_video = |path: &Path, play_count: i64| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'movie.mkv', ?1, '2027-01-01 12:00:00')",
+                rusqlite::params![play_count],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO movie (idMovie, idFile) VALUES (10, 1)", [])
+                .unwrap();
+        };
+
+        init_video(&live_video, 1);
+        init_video(&staging_video, 0);
+
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 10, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        let epoch_before = state.userdata_epoch();
+        let write_epoch = state.record_local_userdata_write_with_aliases("A", &[], false);
+        assert!(state.has_unsent_local_userdata("A"));
+
+        FAIL_NEXT_JOURNAL_REMOVE.with(|flag| flag.set(true));
+        let err = commit_library_pair_with_rebase(
+            "pub-journal-fail",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(epoch_before),
+        )
+        .unwrap_err();
+        assert!(matches!(err, JellyError::RecoveryPending(_)), "got {err:?}");
+
+        assert!(!state.has_unsent_local_userdata("A"));
+        assert!(state.has_unsent_local_userdata("B"));
+        assert_eq!(state.last_local_userdata_write_epoch("B"), write_epoch);
     }
 }
