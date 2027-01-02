@@ -866,13 +866,26 @@ async fn handle_event_inner(
                             // if the key keeps changing or changes on the final attempt.
                             if let Some(path) = guarded_map_path.clone() {
                                 let item_owned = iid.clone();
-                                let resolved = tokio::task::spawn_blocking(move || {
+                                let resolved = match tokio::task::spawn_blocking(move || {
                                     read_userdata_aliases(&path, &item_owned)
                                         .map(|(canon, _)| canon)
-                                        .unwrap_or(item_owned)
                                 })
                                 .await
-                                .unwrap_or_else(|_| iid.clone());
+                                {
+                                    Ok(Ok(canon)) => canon,
+                                    Ok(Err(e)) => {
+                                        warn!(attempt, "stop canonical gate revalidation failed: {e}");
+                                        guard_error = true;
+                                        drop(_map_guard.take());
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        warn!(attempt, "stop canonical gate revalidation join failed: {e}");
+                                        guard_error = true;
+                                        drop(_map_guard.take());
+                                        continue;
+                                    }
+                                };
                                 if resolved != gate_key {
                                     drop(_map_guard.take());
                                     if gate_retries < 4 && attempt < 4 {
