@@ -446,6 +446,35 @@ class LibraryUpgradeNotifyTest(unittest.TestCase):
         self.service._process_status_notifications(failed, self.state)
         self.assertEqual(self.dialog.notification.call_count, 2)
 
+    def test_startup_with_unseen_failed_upgrade_preserves_restart_notice(self):
+        self.state["seen_library_gen"] = None
+        first_poll = {
+            "pid": 101,
+            "instance_id": "inst-1",
+            "syncing": False,
+            "library_gen": 1,
+            "last_full_sync": "2027-01-01T00:00:00Z",
+            "needs_restart": True,
+            "library_items": 13,
+            "library_upgrade_gen": 1,
+            "library_upgrade_pending": False,
+            "library_upgrade_notice": {
+                "kind": "failed",
+                "version": 1,
+                "attempts": 3,
+                "reason": "boom",
+            },
+        }
+        self.service._process_status_notifications(first_poll, self.state)
+        # First poll displays the failure notice and leaves seen_needs_restart=False.
+        self.assertEqual(self.dialog.notification.call_count, 1)
+        self.assertFalse(self.state["seen_needs_restart"])
+
+        # Subsequent unchanged poll still displays the deferred restart notice once.
+        self.service._process_status_notifications(first_poll, self.state)
+        self.assertEqual(self.dialog.notification.call_count, 2)
+        self.assertTrue(self.state["seen_needs_restart"])
+
 
 if __name__ == "__main__":
     unittest.main()

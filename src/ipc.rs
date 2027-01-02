@@ -371,14 +371,23 @@ pub async fn dispatch(
         ensure_no_library_transition(state, "played update")?;
         let item_id = id.trim();
         let admitted_key = client.account_key();
-        // Acquire the stop gate before the map guard to match the stop path's lock order
-        // and serialize PLAYED against pending stop-report reconciliation for the same item.
-        let play_gate = state.stop_gate(item_id).await;
+        // Acquire the canonical stop gate before the map guard to match the stop path's
+        // lock order and serialize PLAYED against pending alias stop-report reconciliation.
+        let gate_key = resolve_canonical_gate_key(state, item_id).await;
+        let play_gate = state.stop_gate(&gate_key).await;
         let play_stop = play_gate.lock().await;
         let played_res: Result<()> = async {
             let played_epoch_before = state.userdata_epoch();
             let (canonical_id, aliases, map_path, _map_guard) =
                 resolve_userdata_aliases(state, item_id).await?;
+            // Recheck the transition fence and admitted account after waiting on the
+            // gate and map guard so fenced/superseded PLAYED never mutates server state.
+            ensure_no_library_transition(state, "played update")?;
+            if !client.account_key_matches(&admitted_key) {
+                return Err(crate::error::JellyError::Other(
+                    "account changed during played update".into(),
+                ));
+            }
             client.mark_played(item_id).await?;
         // Re-read sibling aliases after mark_played and merge them into the initial set so
         // concurrent reconcile_siblings additions or removals during the HTTP request cannot
@@ -439,7 +448,7 @@ pub async fn dispatch(
         }
         .await;
         drop(play_stop);
-        state.release_stop_gate(item_id, &play_gate).await;
+        state.release_stop_gate(&gate_key, &play_gate).await;
         played_res?;
         return Ok(json!({"ok": true}));
     }
@@ -786,7 +795,8 @@ async fn handle_event_inner(
                 // Register before returning the EVENT reply: a widget re-read
                 // triggered by that reply then waits for the fast-path publish.
                 let stop_guard = crate::state::AppState::begin_stop_refresh(state);
-                let gate = s.stop_gate(&iid).await;
+                let gate_key = resolve_canonical_gate_key(&s, &iid).await;
+                let gate = s.stop_gate(&gate_key).await;
                 tokio::spawn(async move {
                     let _stop = gate.lock().await;
                     s.begin_local_userdata(&iid).await;
@@ -927,7 +937,7 @@ async fn handle_event_inner(
                         let _guard = s.userdata_lock.lock().await;
                         s.end_local_userdata_locked(&iid).await;
                         drop(_stop);
-                        s.release_stop_gate(&iid, &gate).await;
+                        s.release_stop_gate(&gate_key, &gate).await;
                         return;
                     }
                     let stopped_ok = match c
@@ -1061,7 +1071,7 @@ async fn handle_event_inner(
                     }
                     drop(_map_guard);
                     drop(_stop);
-                    s.release_stop_gate(&iid, &gate).await;
+                    s.release_stop_gate(&gate_key, &gate).await;
                     if needs_delta_retry {
                         s.delta_notify.notify_one();
                     }
@@ -1141,6 +1151,21 @@ fn read_userdata_aliases(map_path: &Path, item_id: &str) -> Result<(String, Vec<
     let extra = crate::sync::schema::MapDb::sibling_ids(map_path, &canon)?;
     aliases.extend(extra);
     Ok((canon, aliases))
+}
+
+async fn resolve_canonical_gate_key(state: &Arc<AppState>, item_id: &str) -> String {
+    let Some(paths) = state.library_paths.read().await.clone() else {
+        return item_id.to_string();
+    };
+    let map_path = paths.map_db_path;
+    let item_owned = item_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_userdata_aliases(&map_path, &item_owned)
+            .map(|(canon, _)| canon)
+            .unwrap_or(item_owned)
+    })
+    .await
+    .unwrap_or_else(|_| item_id.to_string())
 }
 
 async fn refresh_userdata_aliases(

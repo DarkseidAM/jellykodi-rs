@@ -1340,10 +1340,25 @@ fn commit_library_pair_with_rebase(
             }
             let mut winners: Vec<(u64, String)> = Vec::new();
             let mut superseded: Vec<(String, u64)> = Vec::new();
-            for entries in by_canon.into_values() {
-                if let Some((win_ep, win_id)) =
-                    entries.iter().max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-                {
+            for (canon, entries) in by_canon {
+                // Prefer candidates that still resolve in the live library, then highest
+                // epoch, then the canonical ID itself, so an unmapped alias with a tied
+                // epoch can never cause rebase to skip the canonical item's playback.
+                if let Some((win_ep, win_id)) = entries.iter().max_by(|a, b| {
+                    let a_live = schema::canonical_mapped_id(map_path, &a.1)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    let b_live = schema::canonical_mapped_id(map_path, &b.1)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    a_live
+                        .cmp(&b_live)
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| (a.1 == canon).cmp(&(b.1 == canon)))
+                        .then_with(|| a.1.cmp(&b.1))
+                }) {
                     let win_ep = *win_ep;
                     for (ep, id) in &entries {
                         if id != win_id && *ep < win_ep {
@@ -1494,14 +1509,14 @@ fn commit_library_pair_with_rebase(
             "map publish failed after video swap: {map_err}"
         )));
     }
-    // Both video and map DBs are now published; transfer rebased unsent markers
-    // and discard superseded ones before journal removal so a post-publish
-    // journal-removal failure cannot strand protection or keep stale markers.
-    for (from_id, to_id) in rebased_redirects {
-        state.transfer_unsent_local_userdata(&from_id, &to_id);
-    }
+    // Both video and map DBs are now published; discard superseded markers
+    // before transferring winners so transferring a winner's epoch onto the
+    // canonical ID cannot prevent removal of a superseded canonical report.
     for (old_id, win_ep) in deferred_superseded {
         state.discard_superseded_unsent_local_userdata(&old_id, win_ep);
+    }
+    for (from_id, to_id) in rebased_redirects {
+        state.transfer_unsent_local_userdata(&from_id, &to_id);
     }
     cleanup_publication_staging(&journal);
     if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
@@ -3430,17 +3445,16 @@ async fn reconcile_pending_stopped_reports(
         if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
             continue;
         }
-        // Hold the item's stop gate (keyed by report.item_id, matching the stop path)
-        // across the live-queue epoch check and POST so a newer stop or PLAYED cannot
-        // supersede this report between the check and the network send.
-        let gate = state.stop_gate(&report.item_id).await;
+        // Hold the canonical item's stop gate across the live-queue epoch check
+        // and POST so reconciliation serializes with both stop writes and PLAYED.
+        let gate = state.stop_gate(&canonical_id).await;
         let stop_guard = gate.lock().await;
         if state.library_transition_pending()
             || !client.account_key_matches(&report.account_key)
             || !state.pending_stopped_report_matches_epoch(&canonical_id, report.write_epoch)
         {
             drop(stop_guard);
-            state.release_stop_gate(&report.item_id, &gate).await;
+            state.release_stop_gate(&canonical_id, &gate).await;
             continue;
         }
         let outcome = client
@@ -3456,7 +3470,7 @@ async fn reconcile_pending_stopped_reports(
             )
             .await;
         drop(stop_guard);
-        state.release_stop_gate(&report.item_id, &gate).await;
+        state.release_stop_gate(&canonical_id, &gate).await;
         let terminal_missing = matches!(&outcome, Err(e) if is_missing_item(e));
         match outcome {
             Ok(()) => {
@@ -9783,6 +9797,110 @@ mod tests {
             sent.len(),
             1,
             "superseded pending stop report must not be sent; got {sent:?}"
+        );
+    }
+
+    #[test]
+    fn rebase_prefers_newer_confirmed_alias_over_older_unsent_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_video = dir.path().join("MyVideos149.db");
+        let staging_video = dir.path().join("MyVideos149.staging.db");
+        let live_map = dir.path().join("map.db");
+        let staging_map = dir.path().join("map.staging.db");
+
+        {
+            let conn = rusqlite::Connection::open(&live_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (1, 'a.mkv', 3, '2027-01-01 12:00:00');
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, '2027-01-01 10:00:00');
+                 INSERT INTO movie (idMovie, idFile) VALUES (10, 1), (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_video).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE files (idFile INTEGER PRIMARY KEY, strFilename TEXT, playCount INTEGER, lastPlayed TEXT);
+                 CREATE TABLE bookmark (idBookmark INTEGER PRIMARY KEY, idFile INTEGER, timeInSeconds REAL, totalTimeInSeconds REAL, player TEXT, type INTEGER);
+                 CREATE TABLE movie (idMovie INTEGER PRIMARY KEY, idFile INTEGER);
+                 INSERT INTO files (idFile, strFilename, playCount, lastPlayed) VALUES (2, 'b.mkv', 0, NULL);
+                 INSERT INTO movie (idMovie, idFile) VALUES (11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&live_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('A', 'movie', 10, 1);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);",
+            )
+            .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&staging_map).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE map (jellyfin_id TEXT PRIMARY KEY, kind TEXT, kodi_id INTEGER, file_id INTEGER);
+                 CREATE TABLE sibling_map (sibling_id TEXT PRIMARY KEY, primary_id TEXT, source_id TEXT);
+                 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+                 INSERT INTO map (jellyfin_id, kind, kodi_id, file_id) VALUES ('B', 'movie', 11, 2);
+                 INSERT INTO sibling_map (sibling_id, primary_id, source_id) VALUES ('A', 'B', 'src-a');",
+            )
+            .unwrap();
+        }
+
+        let state = AppState::new();
+        // Older unsent write on canonical B (epoch 1).
+        let b_epoch = state.record_local_userdata_write_with_aliases("B", &[], false);
+        state.record_pending_stopped_report(
+            "B",
+            crate::state::PendingStoppedReport {
+                item_id: "B".into(),
+                media_source_id: "B".into(),
+                play_session_id: "ps-b".into(),
+                position_ticks: 10,
+                duration_ticks: 100,
+                play_method: "DirectPlay".into(),
+                failed: false,
+                next_media_type: "Movie".into(),
+                account_key: "srv|u1".into(),
+                write_epoch: b_epoch,
+            },
+        );
+        // Newer confirmed write on alias A (epoch 2).
+        let a_epoch = state.record_local_userdata_write_with_aliases("A", &[], true);
+        assert!(a_epoch > b_epoch);
+        let snapshot_epoch = state.userdata_epoch();
+
+        let _ = commit_library_pair_with_rebase(
+            "pub-alias-wins",
+            &staging_video,
+            &live_video,
+            &staging_map,
+            &live_map,
+            false,
+            &state,
+            Some(snapshot_epoch),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(&live_video).unwrap();
+        let play_count: i64 = conn
+            .query_row("SELECT playCount FROM files WHERE idFile = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(play_count, 3, "newer confirmed alias A must win over older unsent B");
+        assert!(!state.has_unsent_local_userdata("B"));
+        assert!(
+            state
+                .pending_stopped_reports_matching(|_| true)
+                .is_empty(),
+            "superseded pending stop report on B must be removed before epoch transfer"
         );
     }
 }

@@ -239,6 +239,11 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
     cur_upgrade_gen = int(st.get("library_upgrade_gen") or 0)
     upgrade_notice = st.get("library_upgrade_notice")
 
+    unseen_failed_upgrade = (
+        cur_upgrade_gen > state.get("seen_library_upgrade_gen", 0)
+        and isinstance(upgrade_notice, dict)
+        and upgrade_notice.get("kind") == "failed"
+    )
     if cur_upgrade_gen > state.get("seen_library_upgrade_gen", 0) and isinstance(
         upgrade_notice, dict
     ):
@@ -256,7 +261,9 @@ def _process_status_notifications(st: dict, state: dict, persist_upgrade_seen=No
         state["seen_library_gen"] = cur_gen
         state["seen_full_sync"] = cur_full
         state["seen_needs_restart"] = (
-            False if st.get("library_upgrade_pending") else cur_restart
+            False
+            if (st.get("library_upgrade_pending") or unseen_failed_upgrade)
+            else cur_restart
         )
     else:
         cur_upgrade_pending = bool(st.get("library_upgrade_pending"))
@@ -1096,9 +1103,16 @@ def run_service() -> None:
                 if st0 is not None:
                     notif_state["seen_library_gen"] = int(st0.get("library_gen") or 0)
                     notif_state["seen_full_sync"] = st0.get("last_full_sync")
+                    st0_notice = st0.get("library_upgrade_notice")
+                    st0_upgrade_gen = int(st0.get("library_upgrade_gen") or 0)
+                    st0_unseen_failure = (
+                        st0_upgrade_gen > notif_state.get("seen_library_upgrade_gen", 0)
+                        and isinstance(st0_notice, dict)
+                        and st0_notice.get("kind") == "failed"
+                    )
                     notif_state["seen_needs_restart"] = (
                         False
-                        if st0.get("library_upgrade_pending")
+                        if (st0.get("library_upgrade_pending") or st0_unseen_failure)
                         else bool(st0.get("needs_restart"))
                     )
                     seen_widget_gen = int(st0.get("widget_gen") or 0)
