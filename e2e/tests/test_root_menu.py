@@ -7,6 +7,8 @@ the root menu, libraries/favorites submenus, and paged browse routes.
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
@@ -238,6 +240,56 @@ def test_root_menu_reports_library_discovery_failure_and_retry(
     recovered = _labels(recorder)
     assert recovered[:3] == ["JF Movies", "JF TV Shows", "JF Collections"]
     assert "Libraries unavailable (retry)" not in recovered
+
+
+def test_library_discovery_timeout_logs_timeout_category(
+    kodi_home, recorder, run_plugin
+):
+    from e2e.harness.addon import load_addon_module
+
+    sock_path = kodi_home.profile / "jellykodi.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(sock_path))
+    server.listen(2)
+    accepted = threading.Event()
+    hold = threading.Event()
+    conns = []
+
+    def accept_loop():
+        for _ in range(2):
+            conn, _ = server.accept()
+            conns.append(conn)
+        accepted.set()
+        hold.wait(5)
+        for conn in conns:
+            conn.close()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    try:
+        module = load_addon_module(
+            "default", kodi_home.addon_dir, ["default.py"], recorder
+        )
+        module.HANDLE = 9
+        real_ipc = module.ipc_call
+        with pytest.raises(TimeoutError):
+            real_ipc("LIBRARIES", timeout=0.05, wait_daemon=0.0)
+
+        def short_ipc(command, timeout=25.0, wait_daemon=45.0):
+            return real_ipc(command, timeout=0.05, wait_daemon=0.0)
+
+        module.ipc_call = short_ipc
+        module.render_menu()
+        assert accepted.wait(2)
+        assert _labels(recorder)[0] == "Libraries unavailable (retry)"
+        assert any(
+            "library discovery failed: timeout" in str(entry)
+            for entry in recorder.logs
+        )
+    finally:
+        hold.set()
+        server.close()
+        thread.join(2)
 
 
 def test_root_menu_with_empty_library_list_has_no_retry(
