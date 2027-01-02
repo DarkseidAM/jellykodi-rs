@@ -1192,7 +1192,27 @@ async fn acquire_canonical_played_gate(
     Option<std::path::PathBuf>,
     Option<std::fs::File>,
 )> {
+    acquire_canonical_played_gate_with_hook(state, item_id, max_retries, None).await
+}
+
+async fn acquire_canonical_played_gate_with_hook(
+    state: &Arc<AppState>,
+    item_id: &str,
+    max_retries: u32,
+    mut after_initial_lookup: Option<&tokio::sync::Barrier>,
+) -> Result<(
+    String,
+    Arc<tokio::sync::Mutex<()>>,
+    tokio::sync::OwnedMutexGuard<()>,
+    String,
+    Vec<String>,
+    Option<std::path::PathBuf>,
+    Option<std::fs::File>,
+)> {
     let mut gate_key = resolve_canonical_gate_key(state, item_id).await;
+    if let Some(barrier) = after_initial_lookup.take() {
+        barrier.wait().await;
+    }
     let mut retries = 0u32;
     loop {
         let gate = state.stop_gate(&gate_key).await;
@@ -2257,11 +2277,16 @@ mod tests {
             )
             .unwrap();
         }
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let barrier_task = Arc::clone(&barrier);
         let swap_lock = crate::sync::schema::acquire_map_swap_lock(&map_path).unwrap();
         let s_exhaust = Arc::clone(&state);
-        let exhaust_task =
-            tokio::spawn(async move { acquire_canonical_played_gate(&s_exhaust, "A", 0).await });
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let exhaust_task = tokio::spawn(async move {
+            acquire_canonical_played_gate_with_hook(&s_exhaust, "A", 0, Some(&barrier_task)).await
+        });
+        // Wait deterministically until after the initial gate lookup returns "A";
+        // swap_lock prevents exhaust_task from acquiring the map guard before remap.
+        barrier.wait().await;
         {
             let conn = rusqlite::Connection::open(&map_path).unwrap();
             conn.execute_batch(
