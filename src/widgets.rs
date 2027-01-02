@@ -377,6 +377,17 @@ struct RandomPass {
     shows: Option<Vec<KodiWidgetItem>>,
 }
 
+#[derive(Clone)]
+enum RandomMoviesShare {
+    Pending,
+    Ready(std::result::Result<Vec<KodiWidgetItem>, String>),
+}
+
+enum RecommendationsOutcome {
+    Fetched(Vec<KodiWidgetItem>),
+    ErrorFallback(Vec<KodiWidgetItem>),
+}
+
 fn record_random(
     pass: &Mutex<RandomPass>,
     movies: bool,
@@ -464,10 +475,20 @@ async fn refresh_widgets_inner(
         }
         WidgetScope::UserData => None,
     };
+    let (random_movies_shared_tx, random_movies_shared_rx) =
+        tokio::sync::watch::channel(RandomMoviesShare::Pending);
     let mut random_movies_task = AbortOnDrop::new({
         let client = client.clone();
+        let tx = random_movies_shared_tx;
         tokio::spawn(async move {
-            refresh_filtered(&client, "Movie", "", "Random", "Ascending", "movie").await
+            let result =
+                refresh_filtered(&client, "Movie", "", "Random", "Ascending", "movie").await;
+            let shared = match &result {
+                Ok(items) => RandomMoviesShare::Ready(Ok(items.clone())),
+                Err(e) => RandomMoviesShare::Ready(Err(e.to_string())),
+            };
+            let _ = tx.send(shared);
+            result
         })
     });
     let mut random_shows_task = AbortOnDrop::new({
@@ -486,6 +507,26 @@ async fn refresh_widgets_inner(
                 "DateCreated",
                 "Descending",
                 "movie",
+            )
+            .await
+        })
+    });
+    // 0 = none, 1 = successful empty response fallback, 2 = error/timeout cold-cache fallback.
+    let recommendations_fallback_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let recommendations_timeout = state.tuning().widget_recommendations_timeout;
+    let mut recommendations_task = AbortOnDrop::new({
+        let client = client.clone();
+        let random_movies = random_movies_shared_rx;
+        let mut timeout_random_movies = random_movies.clone();
+        let fallback_state = Arc::clone(&recommendations_fallback_state);
+        tokio::spawn(async move {
+            recommendations_with_deadline(
+                refresh_recommendations(&client, random_movies, &fallback_state),
+                recommendations_timeout,
+                &mut timeout_random_movies,
+                Some(&fallback_state),
+                #[cfg(test)]
+                None,
             )
             .await
         })
@@ -637,6 +678,7 @@ async fn refresh_widgets_inner(
     let random_pass = Arc::new(Mutex::new(RandomPass::default()));
     {
         let pass = Arc::clone(&random_pass);
+        let fallback_state = Arc::clone(&recommendations_fallback_state);
         pending.push(
             async move {
                 let items = match random_movies_task.join().await {
@@ -645,21 +687,29 @@ async fn refresh_widgets_inner(
                         return Err(JellyError::Other(format!("widget random movies join: {e}")));
                     }
                 };
+                let value = serde_json::to_value(&items)?;
                 let mut changed = false;
                 {
                     let mut map = state.widgets.write().await;
                     if state.publish_random_movies_seq(stop_seq) {
-                        let value = serde_json::to_value(&items)?;
                         changed |= map.get("random_movies") != Some(&value);
-                        changed |= map.get("movie_recommendations") != Some(&value);
                         map.insert("random_movies".into(), value.clone());
-                        map.insert("movie_recommendations".into(), value);
                         if let Some(all) = record_random(&pass, true, items) {
                             let all_value = serde_json::to_value(&all)?;
                             changed |= map.get("random_all") != Some(&all_value);
                             map.insert("random_all".into(), all_value);
                         }
                     }
+                    // Complete a pending recommendations fallback even if a newer refresh
+                    // superseded this pass's random_movies write, since recommendations has
+                    // its own publication sequence / cold-cache guard.
+                    changed |= apply_pending_recommendations_fallback(
+                        state.as_ref(),
+                        &mut map,
+                        stop_seq,
+                        &fallback_state,
+                        &value,
+                    );
                 }
                 if changed {
                     state.bump_widget_gen();
@@ -701,6 +751,26 @@ async fn refresh_widgets_inner(
             .boxed(),
         );
     }
+    let fallback_done = Arc::clone(&recommendations_fallback_state);
+    pending.push(
+        async move {
+            let outcome = match recommendations_task.join().await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!("movie recommendations task failed: {e}");
+                    return Ok(());
+                }
+            };
+            fallback_done.store(0, std::sync::atomic::Ordering::SeqCst);
+            let changed = publish_recommendations(state.as_ref(), stop_seq, outcome).await?;
+            if changed {
+                state.bump_widget_gen();
+            }
+            Ok(())
+        }
+        .boxed(),
+    );
     pending.push(
         async move {
             let items = match unplayed_task.join().await {
@@ -945,6 +1015,167 @@ async fn refresh_filtered(
             w
         })
         .collect())
+}
+
+fn ready_shared_random_movies(
+    receiver: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
+) -> Option<Vec<KodiWidgetItem>> {
+    match receiver.borrow_and_update().clone() {
+        RandomMoviesShare::Ready(Ok(items)) => Some(items),
+        _ => None,
+    }
+}
+
+async fn recommendations_with_deadline<F>(
+    recommendations: F,
+    timeout: std::time::Duration,
+    timeout_random_movies: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
+    fallback_state: Option<&std::sync::atomic::AtomicU8>,
+    #[cfg(test)] after_register: Option<(&tokio::sync::Barrier, &tokio::sync::Barrier)>,
+) -> Option<RecommendationsOutcome>
+where
+    F: std::future::Future<Output = Option<RecommendationsOutcome>>,
+{
+    match tokio::time::timeout(timeout, recommendations).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            tracing::warn!("movie recommendations timed out after {timeout:?}");
+            // Register the pending error/timeout fallback BEFORE checking readiness
+            // so the random_movies publisher cannot observe `0` and miss this fallback
+            // if it finishes concurrently with the timeout branch.
+            if let Some(flag) = fallback_state {
+                let _ = flag.compare_exchange(
+                    0,
+                    2,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            #[cfg(test)]
+            if let Some((registered, release)) = after_register {
+                registered.wait().await;
+                release.wait().await;
+            }
+            match ready_shared_random_movies(timeout_random_movies) {
+                Some(items) => {
+                    let kind = fallback_state
+                        .map(|flag| flag.swap(0, std::sync::atomic::Ordering::SeqCst))
+                        .unwrap_or(0);
+                    if kind == 1 {
+                        Some(RecommendationsOutcome::Fetched(items))
+                    } else {
+                        Some(RecommendationsOutcome::ErrorFallback(items))
+                    }
+                }
+                None => None,
+            }
+        }
+    }
+}
+
+async fn wait_for_shared_random_movies(
+    receiver: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
+) -> Option<Vec<KodiWidgetItem>> {
+    loop {
+        let state = receiver.borrow_and_update().clone();
+        match state {
+            RandomMoviesShare::Pending => {
+                if receiver.changed().await.is_err() {
+                    tracing::warn!(
+                        "movie recommendations fallback failed: random movies task stopped"
+                    );
+                    return None;
+                }
+            }
+            RandomMoviesShare::Ready(Ok(items)) => return Some(items),
+            RandomMoviesShare::Ready(Err(e)) => {
+                tracing::warn!("movie recommendations fallback failed: {e}");
+                return None;
+            }
+        }
+    }
+}
+
+fn apply_pending_recommendations_fallback(
+    state: &AppState,
+    map: &mut HashMap<String, Value>,
+    stop_seq: u64,
+    fallback_state: &std::sync::atomic::AtomicU8,
+    value: &Value,
+) -> bool {
+    let pending_kind = fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pending_kind == 1 {
+        if state.publish_movie_recommendations_seq(stop_seq) {
+            let changed = map.get("movie_recommendations") != Some(value);
+            map.insert("movie_recommendations".into(), value.clone());
+            return changed;
+        }
+    } else if pending_kind == 2 && !map.contains_key("movie_recommendations") {
+        map.insert("movie_recommendations".into(), value.clone());
+        return true;
+    }
+    false
+}
+
+async fn publish_recommendations(
+    state: &AppState,
+    stop_seq: u64,
+    outcome: RecommendationsOutcome,
+) -> Result<bool> {
+    let (items, error_fallback) = match outcome {
+        RecommendationsOutcome::Fetched(items) => (items, false),
+        RecommendationsOutcome::ErrorFallback(items) => (items, true),
+    };
+    let mut changed = false;
+    {
+        let mut map = state.widgets.write().await;
+        if error_fallback {
+            if map.contains_key("movie_recommendations") {
+                return Ok(false);
+            }
+            let value = serde_json::to_value(&items)?;
+            changed = map.get("movie_recommendations") != Some(&value);
+            map.insert("movie_recommendations".into(), value);
+        } else if state.publish_movie_recommendations_seq(stop_seq) {
+            let value = serde_json::to_value(&items)?;
+            changed = map.get("movie_recommendations") != Some(&value);
+            map.insert("movie_recommendations".into(), value);
+        }
+    }
+    Ok(changed)
+}
+
+async fn refresh_recommendations(
+    client: &JellyfinClient,
+    mut random_movies: tokio::sync::watch::Receiver<RandomMoviesShare>,
+    fallback_state: &std::sync::atomic::AtomicU8,
+) -> Option<RecommendationsOutcome> {
+    let items = match client.movie_recommendations(40, WIDGET_FIELDS).await {
+        Ok(items) => items,
+        Err(e) => {
+            tracing::warn!("movie recommendations fetch failed: {e}");
+            fallback_state.store(2, std::sync::atomic::Ordering::SeqCst);
+            return wait_for_shared_random_movies(&mut random_movies)
+                .await
+                .map(RecommendationsOutcome::ErrorFallback);
+        }
+    };
+    if items.is_empty() {
+        fallback_state.store(1, std::sync::atomic::Ordering::SeqCst);
+        return wait_for_shared_random_movies(&mut random_movies)
+            .await
+            .map(RecommendationsOutcome::Fetched);
+    }
+    Some(RecommendationsOutcome::Fetched(
+        items
+            .into_iter()
+            .map(|it| {
+                let mut w = to_widget(client, &it);
+                w.media_type = "movie".into();
+                w
+            })
+            .collect(),
+    ))
 }
 
 pub async fn search_items(
@@ -1814,6 +2045,197 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_recommendations_do_not_block_prime_or_replace_cache() {
+        let mock = spawn_mock_with(None, Some(("/Movies/Recommendations", 2000)));
+        let (client, _) = client_and_state(&mock);
+        let state = AppState::with_tuning(Tuning {
+            widget_recommendations_timeout: Duration::from_millis(200),
+            ..Tuning::default()
+        });
+        state.widgets.write().await.insert(
+            "movie_recommendations".into(),
+            json!([{"title": "cached-recommendation"}]),
+        );
+
+        let started = std::time::Instant::now();
+        refresh_widgets_prime(&client, &state, WidgetScope::Full)
+            .await
+            .expect("slow recommendations must not fail the prime");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "prime finishes at the recommendations deadline instead of waiting for the stalled endpoint"
+        );
+
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"));
+        assert_eq!(
+            map["movie_recommendations"],
+            json!([{"title": "cached-recommendation"}]),
+            "a timed-out recommendations refresh preserves the cached value"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_recommendations_timeout_issues_single_random_query() {
+        let mock = spawn_mock_with(None, Some(("/Movies/Recommendations", 2000)));
+        let (client, _) = client_and_state(&mock);
+        let state = AppState::with_tuning(Tuning {
+            widget_recommendations_timeout: Duration::from_millis(200),
+            ..Tuning::default()
+        });
+
+        let started = std::time::Instant::now();
+        refresh_widgets_prime(&client, &state, WidgetScope::Full)
+            .await
+            .expect("slow recommendations must not fail the prime");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "prime finishes at the recommendations deadline"
+        );
+
+        let random_movie_calls = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("IncludeItemTypes=Movie") && p.contains("SortBy=Random"))
+            .count();
+        assert_eq!(
+            random_movie_calls, 1,
+            "timeout does not issue a second random movie query"
+        );
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("next_up"));
+        assert!(map.contains_key("random_movies"));
+        if let Some(recs) = map.get("movie_recommendations") {
+            assert_eq!(recs, &map["random_movies"]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recommendations_timeout_uses_ready_shared_random_movies() {
+        let mock = spawn_mock();
+        let (client, _) = client_and_state(&mock);
+        let raw: JellyfinItem = serde_json::from_value(movie_item("ready-random")).unwrap();
+        let ready = to_widget(&client, &raw);
+        let (_tx, rx) =
+            tokio::sync::watch::channel(RandomMoviesShare::Ready(Ok(vec![ready])));
+
+        let handle = tokio::spawn(async move {
+            let mut timeout_receiver = rx;
+            recommendations_with_deadline(
+                std::future::pending::<Option<RecommendationsOutcome>>(),
+                Duration::from_secs(30),
+                &mut timeout_receiver,
+                None,
+                None,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let outcome = handle.await.unwrap();
+
+        match outcome {
+            Some(RecommendationsOutcome::ErrorFallback(items)) => {
+                assert_eq!(items[0].title, "ready-random");
+            }
+            _ => panic!("timeout should fall back to the ready random movies"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recommendations_timeout_registers_fallback_before_ready_check() {
+        let mock = spawn_mock();
+        let (client, state) = client_and_state(&mock);
+        let raw: JellyfinItem = serde_json::from_value(movie_item("late-random")).unwrap();
+        let late = to_widget(&client, &raw);
+        let (tx, rx) = tokio::sync::watch::channel(RandomMoviesShare::Pending);
+        let fallback_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let fallback_task = Arc::clone(&fallback_state);
+        let registered = Arc::new(tokio::sync::Barrier::new(2));
+        let registered_task = Arc::clone(&registered);
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let release_task = Arc::clone(&release);
+
+        let handle = tokio::spawn(async move {
+            let mut timeout_receiver = rx;
+            recommendations_with_deadline(
+                std::future::pending::<Option<RecommendationsOutcome>>(),
+                Duration::from_secs(30),
+                &mut timeout_receiver,
+                Some(&fallback_task),
+                Some((&registered_task, &release_task)),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        // Wait until fallback_state=2 is registered, before readiness is checked.
+        registered.wait().await;
+        assert_eq!(
+            fallback_state.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        // Make random movies ready while the task is paused before ready_shared_random_movies.
+        let _ = tx.send(RandomMoviesShare::Ready(Ok(vec![late])));
+        release.wait().await;
+        let outcome = handle.await.unwrap();
+        match outcome {
+            Some(RecommendationsOutcome::ErrorFallback(items)) => {
+                let changed = publish_recommendations(
+                    state.as_ref(),
+                    0,
+                    RecommendationsOutcome::ErrorFallback(items),
+                )
+                .await
+                .unwrap();
+                assert!(changed);
+            }
+            _ => panic!("expected ErrorFallback outcome"),
+        }
+        assert_eq!(
+            fallback_state.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let map = state.widgets.read().await;
+        let recs = map.get("movie_recommendations").unwrap().as_array().unwrap();
+        assert_eq!(recs[0]["title"], "late-random");
+    }
+
+    #[tokio::test]
+    async fn overlapping_random_refresh_does_not_drop_empty_recommendations_fallback() {
+        let state = AppState::new();
+        let old_cached = serde_json::json!([{"title": "old-rec"}]);
+        let random_b = serde_json::json!([{"title": "random-b"}]);
+        let random_a = serde_json::json!([{"title": "random-a"}]);
+        {
+            let mut map = state.widgets.write().await;
+            map.insert("movie_recommendations".into(), old_cached);
+        }
+        // Newer refresh B publishes random_movies at seq 2 (its recommendations failed).
+        assert!(state.publish_random_movies_seq(2));
+        {
+            let mut map = state.widgets.write().await;
+            map.insert("random_movies".into(), random_b.clone());
+        }
+        // Older refresh A (seq 1) finishes with empty-response fallback (kind 1).
+        // Its random_movies write is rejected, but its recommendations fallback still applies.
+        let fallback_state = std::sync::atomic::AtomicU8::new(1);
+        let mut map = state.widgets.write().await;
+        let random_accepted = state.publish_random_movies_seq(1);
+        assert!(!random_accepted);
+        let changed = apply_pending_recommendations_fallback(
+            &state,
+            &mut map,
+            1,
+            &fallback_state,
+            &random_a,
+        );
+        assert!(changed);
+        assert_eq!(map.get("random_movies"), Some(&random_b));
+        assert_eq!(map.get("movie_recommendations"), Some(&random_a));
+    }
+
+    #[tokio::test]
     async fn background_refresh_fails_when_an_auxiliary_group_fails() {
         let mock = spawn_mock_failing(Some("/Persons"));
         let (client, state) = client_and_state(&mock);
@@ -2294,7 +2716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_scope_reuses_a_single_random_movie_query() {
+    async fn movie_recommendations_use_recommendation_endpoint_and_are_deduped() {
         let mock = spawn_mock();
         let (client, state) = client_and_state(&mock);
 
@@ -2308,8 +2730,171 @@ mod tests {
             .filter(|p| p.contains("IncludeItemTypes=Movie") && p.contains("SortBy=Random"))
             .count();
         assert_eq!(random_movie_calls, 1, "random movie list is fetched once");
+        assert!(
+            mock.paths().iter().any(|p| {
+                p.contains("/Movies/Recommendations")
+                    && p.contains("UserId=u1")
+                    && p.contains("CategoryLimit=5")
+                    && p.contains("ItemLimit=10")
+            }),
+            "recommendations come from the endpoint with bounded server-side limits"
+        );
         let map = state.widgets.read().await;
-        assert_eq!(map["random_movies"], map["movie_recommendations"]);
+        let titles = |key: &str| -> Vec<String> {
+            map[key]
+                .as_array()
+                .expect("widget is an array")
+                .iter()
+                .map(|item| item["title"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        assert_eq!(titles("random_movies"), vec!["list-movie"]);
+        assert_eq!(
+            titles("movie_recommendations"),
+            vec!["rec-1", "rec-2", "rec-3"],
+            "movies are deduplicated across recommendation categories"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_movie_recommendations_fall_back_to_random_movies() {
+        let mock = spawn_mock_empty_recommendations();
+        let (client, state) = client_and_state(&mock);
+
+        refresh_widgets(&client, &state, WidgetScope::Full)
+            .await
+            .unwrap();
+
+        assert!(
+            mock.saw("/Movies/Recommendations"),
+            "the recommendations endpoint is tried first"
+        );
+        let random_movie_calls = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("IncludeItemTypes=Movie") && p.contains("SortBy=Random"))
+            .count();
+        assert_eq!(
+            random_movie_calls, 1,
+            "empty recommendations reuse the in-flight random movie query"
+        );
+        let map = state.widgets.read().await;
+        assert_eq!(map["movie_recommendations"], map["random_movies"]);
+        assert!(!map["movie_recommendations"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recommendations_failure_is_non_fatal_and_preserves_cache() {
+        let mock = spawn_mock_failing(Some("/Movies/Recommendations"));
+        let (client, state) = client_and_state(&mock);
+        {
+            let mut map = state.widgets.write().await;
+            map.insert(
+                "movie_recommendations".into(),
+                json!([{"title": "cached-recommendation"}]),
+            );
+        }
+
+        let result = refresh_widgets(&client, &state, WidgetScope::UserData).await;
+
+        assert!(
+            result.is_ok(),
+            "a recommendations-only failure must not fail the refresh"
+        );
+        let map = state.widgets.read().await;
+        assert!(map.contains_key("random_movies"));
+        assert_eq!(
+            map["movie_recommendations"],
+            json!([{"title": "cached-recommendation"}]),
+            "a failed recommendations fetch preserves the cached value"
+        );
+    }
+
+    #[tokio::test]
+    async fn recommendations_failure_without_cache_falls_back_to_random_movies() {
+        let mock = spawn_mock_failing(Some("/Movies/Recommendations"));
+        let (client, state) = client_and_state(&mock);
+
+        let result = refresh_widgets(&client, &state, WidgetScope::UserData).await;
+
+        assert!(
+            result.is_ok(),
+            "a recommendations-only failure must not fail the refresh"
+        );
+        let random_movie_calls = mock
+            .paths()
+            .iter()
+            .filter(|p| p.contains("IncludeItemTypes=Movie") && p.contains("SortBy=Random"))
+            .count();
+        assert_eq!(
+            random_movie_calls, 1,
+            "the fallback reuses the in-flight random movie query"
+        );
+        let map = state.widgets.read().await;
+        assert_eq!(map["movie_recommendations"], map["random_movies"]);
+        assert!(!map["movie_recommendations"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn error_fallback_and_successful_recommendations_resolve_in_both_orders() {
+        let mock = spawn_mock();
+        let (client, _) = client_and_state(&mock);
+        let real: JellyfinItem = serde_json::from_value(movie_item("real-rec")).unwrap();
+        let fallback: JellyfinItem = serde_json::from_value(movie_item("fallback-rec")).unwrap();
+        let real = to_widget(&client, &real);
+        let fallback = to_widget(&client, &fallback);
+
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+        assert!(
+            publish_recommendations(
+                state.as_ref(),
+                older,
+                RecommendationsOutcome::Fetched(vec![real.clone()])
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !publish_recommendations(
+                state.as_ref(),
+                newer,
+                RecommendationsOutcome::ErrorFallback(vec![fallback.clone()])
+            )
+            .await
+            .unwrap()
+        );
+        {
+            let map = state.widgets.read().await;
+            assert_eq!(map["movie_recommendations"][0]["title"], "real-rec");
+        }
+
+        let state = AppState::new();
+        let older = state.next_widget_snapshot();
+        let newer = state.next_widget_snapshot();
+        assert!(
+            publish_recommendations(
+                state.as_ref(),
+                newer,
+                RecommendationsOutcome::ErrorFallback(vec![fallback])
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            publish_recommendations(
+                state.as_ref(),
+                older,
+                RecommendationsOutcome::Fetched(vec![real])
+            )
+            .await
+            .unwrap()
+        );
+        {
+            let map = state.widgets.read().await;
+            assert_eq!(map["movie_recommendations"][0]["title"], "real-rec");
+        }
     }
 
     #[tokio::test]

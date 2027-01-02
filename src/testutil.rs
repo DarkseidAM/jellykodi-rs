@@ -43,28 +43,34 @@ impl MockJellyfin {
 }
 
 pub fn spawn_mock() -> MockJellyfin {
-    spawn_mock_internal(None, None, None)
+    spawn_mock_internal(None, None, None, false)
 }
 
 /// `fail` makes matching requests return 503.
 pub fn spawn_mock_failing(fail: Option<&str>) -> MockJellyfin {
-    spawn_mock_internal(fail, None, None)
+    spawn_mock_internal(fail, None, None, false)
 }
 
 /// A mock where matching requests fail with 401 while `set_failing(true)` is set.
 pub fn spawn_mock_toggle(fail: &str) -> MockJellyfin {
-    spawn_mock_internal(None, None, Some(fail))
+    spawn_mock_internal(None, None, Some(fail), false)
 }
 
 /// `delay` sleeps before responding to matching requests.
 pub fn spawn_mock_with(fail: Option<&str>, delay: Option<(&str, u64)>) -> MockJellyfin {
-    spawn_mock_internal(fail, delay, None)
+    spawn_mock_internal(fail, delay, None, false)
+}
+
+/// `/Movies/Recommendations` returns an empty category list.
+pub fn spawn_mock_empty_recommendations() -> MockJellyfin {
+    spawn_mock_internal(None, None, None, true)
 }
 
 fn spawn_mock_internal(
     fail: Option<&str>,
     delay: Option<(&str, u64)>,
     toggle_needle: Option<&str>,
+    empty_recommendations: bool,
 ) -> MockJellyfin {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -124,6 +130,8 @@ fn spawn_mock_internal(
                         "503 Service Unavailable",
                         "{\"error\":\"mock failure\"}".to_string(),
                     )
+                } else if empty_recommendations && line.contains("/Movies/Recommendations") {
+                    ("200 OK", "[]".to_string())
                 } else {
                     ("200 OK", mock_response(&line))
                 };
@@ -146,6 +154,18 @@ fn spawn_mock_internal(
 pub fn mock_response(line: &str) -> String {
     if line.contains("/System/Info/Public") {
         return json!({"Id": "mock-server", "ServerName": "Mock Server"}).to_string();
+    }
+    if line.contains("/Movies/Recommendations") {
+        return json!([
+            {"BaselineItemName": "baseline-a", "Items": [
+                movie_item("rec-1"), movie_item("rec-2"), movie_item("rec-1")
+            ]},
+            {"BaselineItemName": "baseline-b", "Items": [
+                {"Id": "rec-series", "Name": "rec-series", "Type": "Series"},
+                movie_item("rec-2"), movie_item("rec-3")
+            ]}
+        ])
+        .to_string();
     }
     if line.contains("/Persons") {
         return json!({"Items": [{"Id": "person1", "Name": "Actor", "Type": "Person"}]})

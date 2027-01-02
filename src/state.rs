@@ -28,6 +28,7 @@ pub struct SyncProgress {
 pub struct Tuning {
     pub widget_now_timeout: Duration,
     pub widget_prime_timeout: Duration,
+    pub widget_recommendations_timeout: Duration,
     pub ws_reconnect_initial: Duration,
     pub ws_reconnect_max: Duration,
     pub kodisync_publish_delay_secs: i64,
@@ -38,6 +39,7 @@ impl Default for Tuning {
         Self {
             widget_now_timeout: Duration::from_secs(25),
             widget_prime_timeout: Duration::from_secs(80),
+            widget_recommendations_timeout: Duration::from_secs(10),
             ws_reconnect_initial: Duration::from_secs(1),
             ws_reconnect_max: Duration::from_secs(60),
             kodisync_publish_delay_secs: 5,
@@ -50,6 +52,7 @@ impl Tuning {
         Self {
             widget_now_timeout: Duration::from_secs(cfg.widget_now_timeout_secs),
             widget_prime_timeout: Duration::from_secs(cfg.widget_prime_timeout_secs),
+            widget_recommendations_timeout: Duration::from_secs(10),
             ws_reconnect_initial: Duration::from_millis(cfg.ws_reconnect_initial_ms),
             ws_reconnect_max: Duration::from_millis(cfg.ws_reconnect_max_ms),
             kodisync_publish_delay_secs: cfg.kodisync_publish_delay_secs,
@@ -350,6 +353,7 @@ pub struct AppState {
     widget_publish_seq: AtomicU64,
     /// Per-key watermarks for independently published auxiliary widgets.
     random_movies_seq: AtomicU64,
+    movie_recommendations_seq: AtomicU64,
     random_shows_seq: AtomicU64,
     unplayed_seq: AtomicU64,
     /// Per-key watermarks for the Full-only library widgets.
@@ -442,6 +446,7 @@ impl AppState {
             widget_snapshot_seq: AtomicU64::new(0),
             widget_publish_seq: AtomicU64::new(0),
             random_movies_seq: AtomicU64::new(0),
+            movie_recommendations_seq: AtomicU64::new(0),
             random_shows_seq: AtomicU64::new(0),
             unplayed_seq: AtomicU64::new(0),
             collections_seq: AtomicU64::new(0),
@@ -1896,6 +1901,10 @@ impl AppState {
         seq >= self.random_movies_seq.fetch_max(seq, Ordering::SeqCst)
     }
 
+    pub fn publish_movie_recommendations_seq(&self, seq: u64) -> bool {
+        seq >= self.movie_recommendations_seq.fetch_max(seq, Ordering::SeqCst)
+    }
+
     pub fn publish_random_shows_seq(&self, seq: u64) -> bool {
         seq >= self.random_shows_seq.fetch_max(seq, Ordering::SeqCst)
     }
@@ -2038,6 +2047,7 @@ mod tests {
         let t = Tuning::default();
         assert_eq!(t.widget_now_timeout, Duration::from_secs(25));
         assert_eq!(t.widget_prime_timeout, Duration::from_secs(80));
+        assert_eq!(t.widget_recommendations_timeout, Duration::from_secs(10));
         assert_eq!(t.ws_reconnect_initial, Duration::from_millis(1000));
         assert_eq!(t.ws_reconnect_max, Duration::from_millis(60_000));
         assert_eq!(t.kodisync_publish_delay_secs, 5);
@@ -2056,6 +2066,7 @@ mod tests {
         let t = Tuning::from_config(&cfg);
         assert_eq!(t.widget_now_timeout, Duration::from_secs(1));
         assert_eq!(t.widget_prime_timeout, Duration::from_secs(2));
+        assert_eq!(t.widget_recommendations_timeout, Duration::from_secs(10));
         assert_eq!(t.ws_reconnect_initial, Duration::from_millis(3));
         assert_eq!(t.ws_reconnect_max, Duration::from_millis(4));
         assert_eq!(t.kodisync_publish_delay_secs, 0);
@@ -2698,6 +2709,7 @@ mod tests {
         assert!(state.publish_widget_seq(userdata_seq));
         // ...but it must not block an older pass's auxiliary or Full-only keys.
         assert!(state.publish_random_movies_seq(older));
+        assert!(state.publish_movie_recommendations_seq(older));
         assert!(state.publish_random_shows_seq(older));
         assert!(state.publish_unplayed_seq(older));
         assert!(state.publish_collections_seq(older, 0));
@@ -2707,6 +2719,8 @@ mod tests {
         let newer = state.next_widget_snapshot();
         assert!(state.publish_random_movies_seq(newer));
         assert!(!state.publish_random_movies_seq(older));
+        assert!(state.publish_movie_recommendations_seq(newer));
+        assert!(!state.publish_movie_recommendations_seq(older));
         assert!(state.publish_collections_seq(newer, 0));
         assert!(!state.publish_collections_seq(older, 0));
         assert!(state.publish_cast_seq(newer, 0));

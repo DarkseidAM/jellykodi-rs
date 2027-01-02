@@ -220,6 +220,45 @@ class Library:
             picked = [i for i in picked if not self._in_progress(i)]
         return self._page(picked, q)
 
+    def movie_recommendations(self, query: dict) -> list[dict]:
+        """``GET /Movies/Recommendations``: recommendation category groups.
+
+        Ordered reverse-name so the fixture list differs from the fake's
+        default ``SortBy=Random`` (name-ascending) list, with an overlapping
+        prefix in the second category exercising consumer-side dedupe.
+        """
+        q = _norm_query(query)
+        item_limit = _int(q.get("ItemLimit"), 20) or 20
+        category_limit = _int(q.get("CategoryLimit"), 15) or 15
+        movies = [
+            item
+            for item in self._items.values()
+            if item.get("Type") == "Movie" and not self._is_missing(item)
+        ]
+        movies.sort(
+            key=lambda item: ((item.get("Name") or "").lower(), item.get("Id") or ""),
+            reverse=True,
+        )
+        pick = movies[:item_limit]
+        if not pick:
+            return []
+        half = max(1, len(pick) // 2)
+        groups = [
+            {
+                "RecommendationType": "SimilarToRecentlyPlayed",
+                "BaselineItemName": pick[0].get("Name") or "",
+                "CategoryId": "jf-rec-cat-1",
+                "Items": copy.deepcopy(pick[:half]),
+            },
+            {
+                "RecommendationType": "SimilarToLikedItem",
+                "BaselineItemName": pick[0].get("Name") or "",
+                "CategoryId": "jf-rec-cat-2",
+                "Items": copy.deepcopy(pick[:1] + pick[half:]),
+            },
+        ]
+        return groups[:category_limit]
+
     def latest_items(self, query: dict) -> list[dict]:
         """``GET /Users/{uid}/Items/Latest``: bare array, newest first."""
         q = _norm_query(query)
