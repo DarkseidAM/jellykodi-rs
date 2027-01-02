@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.0](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.9.0...v0.10.0) (2027-01-02)
+
+
+### Features
+
+* add LIBRARY_FORMAT_VERSION automatic background library refresh ([#55](https://github.com/DarkseidAM/jellykodi-rs/issues/55)) ([6c931d1](https://github.com/DarkseidAM/jellykodi-rs/commit/6c931d191192282cbfbd4792534a946bd85d58c4))
+* **plugin:** add root browse menu and paged hub browsing ([#81](https://github.com/DarkseidAM/jellykodi-rs/issues/81)) ([ae05b31](https://github.com/DarkseidAM/jellykodi-rs/commit/ae05b31118e76c0fc070dbe8fd098ee2b8a36ae2))
+* **widgets:** use Jellyfin recommendations for movie_recommendations ([#58](https://github.com/DarkseidAM/jellykodi-rs/issues/58)) ([919e8df](https://github.com/DarkseidAM/jellykodi-rs/commit/919e8df3d37bfda96abc615406509e56164e7c30))
+
 ## [0.9.0](https://github.com/DarkseidAM/jellykodi-rs/compare/v0.8.2...v0.9.0) (2026-12-31)
 
 
