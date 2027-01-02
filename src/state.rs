@@ -614,15 +614,15 @@ impl AppState {
             .insert(canonical_id.to_string(), report);
     }
 
-    pub fn pending_stopped_reports_for_account(
+    pub fn pending_stopped_reports_matching(
         &self,
-        account_key: &str,
+        mut matches: impl FnMut(&str) -> bool,
     ) -> Vec<(String, PendingStoppedReport)> {
         self.pending_stopped_reports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(_, r)| r.account_key == account_key)
+            .filter(|(_, r)| matches(&r.account_key))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }

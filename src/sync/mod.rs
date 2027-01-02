@@ -1442,6 +1442,12 @@ fn commit_library_pair_with_rebase(
             "map publish failed after video swap: {map_err}"
         )));
     }
+    // Both video and map DBs are now published; transfer rebased unsent markers
+    // before journal removal so a post-publish journal-removal failure cannot
+    // strand protection under a former canonical ID.
+    for (from_id, to_id) in rebased_redirects {
+        state.transfer_unsent_local_userdata(&from_id, &to_id);
+    }
     cleanup_publication_staging(&journal);
     if let Err(remove_err) = remove_publication_journal_checked(&journal_path) {
         warn!(
@@ -1451,9 +1457,6 @@ fn commit_library_pair_with_rebase(
         return Err(JellyError::RecoveryPending(format!(
             "library publication completed but journal removal failed ({remove_err}); recovery pending"
         )));
-    }
-    for (from_id, to_id) in rebased_redirects {
-        state.transfer_unsent_local_userdata(&from_id, &to_id);
     }
     Ok(outcome.live_updated)
 }
@@ -3364,14 +3367,13 @@ async fn reconcile_pending_stopped_reports(
     cfg: &Config,
     state: &Arc<AppState>,
 ) {
-    let account_key = client.account_key();
-    let pending = state.pending_stopped_reports_for_account(&account_key);
+    let pending = state.pending_stopped_reports_matching(|key| client.account_key_matches(key));
     if pending.is_empty() {
         return;
     }
     for (canonical_id, report) in pending {
-        if state.library_transition_pending() || !client.account_key_matches(&account_key) {
-            return;
+        if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
+            continue;
         }
         let outcome = client
             .reporting_stopped(
@@ -3414,8 +3416,8 @@ async fn reconcile_pending_stopped_reports(
             aliases.push(report.item_id.clone());
         }
         let _guard = state.userdata_lock.lock().await;
-        if state.library_transition_pending() || !client.account_key_matches(&account_key) {
-            return;
+        if state.library_transition_pending() || !client.account_key_matches(&report.account_key) {
+            continue;
         }
         if state.acknowledge_pending_stopped_report(&canonical_id, report.write_epoch, &aliases) {
             state.userdata_epoch.fetch_add(1, Ordering::SeqCst);
