@@ -525,6 +525,8 @@ async fn refresh_widgets_inner(
                 recommendations_timeout,
                 &mut timeout_random_movies,
                 Some(&fallback_state),
+                #[cfg(test)]
+                None,
             )
             .await
         })
@@ -1032,6 +1034,7 @@ async fn recommendations_with_deadline<F>(
     timeout: std::time::Duration,
     timeout_random_movies: &mut tokio::sync::watch::Receiver<RandomMoviesShare>,
     fallback_state: Option<&std::sync::atomic::AtomicU8>,
+    #[cfg(test)] after_register: Option<(&tokio::sync::Barrier, &tokio::sync::Barrier)>,
 ) -> Option<RecommendationsOutcome>
 where
     F: std::future::Future<Output = Option<RecommendationsOutcome>>,
@@ -1050,6 +1053,11 @@ where
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                 );
+            }
+            #[cfg(test)]
+            if let Some((registered, release)) = after_register {
+                registered.wait().await;
+                release.wait().await;
             }
             match ready_shared_random_movies(timeout_random_movies) {
                 Some(items) => {
@@ -2100,6 +2108,7 @@ mod tests {
                 Duration::from_secs(30),
                 &mut timeout_receiver,
                 None,
+                None,
             )
             .await
         });
@@ -2118,12 +2127,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn recommendations_timeout_registers_fallback_before_ready_check() {
         let mock = spawn_mock();
-        let (client, _state) = client_and_state(&mock);
+        let (client, state) = client_and_state(&mock);
         let raw: JellyfinItem = serde_json::from_value(movie_item("late-random")).unwrap();
         let late = to_widget(&client, &raw);
         let (tx, rx) = tokio::sync::watch::channel(RandomMoviesShare::Pending);
         let fallback_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let fallback_task = Arc::clone(&fallback_state);
+        let registered = Arc::new(tokio::sync::Barrier::new(2));
+        let registered_task = Arc::clone(&registered);
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let release_task = Arc::clone(&release);
 
         let handle = tokio::spawn(async move {
             let mut timeout_receiver = rx;
@@ -2132,23 +2145,42 @@ mod tests {
                 Duration::from_secs(30),
                 &mut timeout_receiver,
                 Some(&fallback_task),
+                Some((&registered_task, &release_task)),
             )
             .await
         });
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_secs(30)).await;
-        assert!(handle.await.unwrap().is_none());
-        // Flag must already be registered as ErrorFallback (2) before random movies resolve.
+        // Wait until fallback_state=2 is registered, before readiness is checked.
+        registered.wait().await;
         assert_eq!(
             fallback_state.load(std::sync::atomic::Ordering::SeqCst),
             2
         );
-        // Once random movies finish, the publisher observes 2 and clears it.
+        // Make random movies ready while the task is paused before ready_shared_random_movies.
         let _ = tx.send(RandomMoviesShare::Ready(Ok(vec![late])));
+        release.wait().await;
+        let outcome = handle.await.unwrap();
+        match outcome {
+            Some(RecommendationsOutcome::ErrorFallback(items)) => {
+                let changed = publish_recommendations(
+                    state.as_ref(),
+                    0,
+                    RecommendationsOutcome::ErrorFallback(items),
+                )
+                .await
+                .unwrap();
+                assert!(changed);
+            }
+            _ => panic!("expected ErrorFallback outcome"),
+        }
         assert_eq!(
-            fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst),
-            2
+            fallback_state.load(std::sync::atomic::Ordering::SeqCst),
+            0
         );
+        let map = state.widgets.read().await;
+        let recs = map.get("movie_recommendations").unwrap().as_array().unwrap();
+        assert_eq!(recs[0]["title"], "late-random");
     }
 
     #[tokio::test]
