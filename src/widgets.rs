@@ -687,32 +687,29 @@ async fn refresh_widgets_inner(
                         return Err(JellyError::Other(format!("widget random movies join: {e}")));
                     }
                 };
+                let value = serde_json::to_value(&items)?;
                 let mut changed = false;
                 {
                     let mut map = state.widgets.write().await;
                     if state.publish_random_movies_seq(stop_seq) {
-                        let value = serde_json::to_value(&items)?;
                         changed |= map.get("random_movies") != Some(&value);
                         map.insert("random_movies".into(), value.clone());
-                        // Complete a pending recommendations fallback if the recommendations
-                        // task timed out while waiting for this shared random_movies fetch.
-                        let pending_kind =
-                            fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst);
-                        if pending_kind == 1 {
-                            if state.publish_movie_recommendations_seq(stop_seq) {
-                                changed |= map.get("movie_recommendations") != Some(&value);
-                                map.insert("movie_recommendations".into(), value);
-                            }
-                        } else if pending_kind == 2 && !map.contains_key("movie_recommendations") {
-                            changed |= map.get("movie_recommendations") != Some(&value);
-                            map.insert("movie_recommendations".into(), value);
-                        }
                         if let Some(all) = record_random(&pass, true, items) {
                             let all_value = serde_json::to_value(&all)?;
                             changed |= map.get("random_all") != Some(&all_value);
                             map.insert("random_all".into(), all_value);
                         }
                     }
+                    // Complete a pending recommendations fallback even if a newer refresh
+                    // superseded this pass's random_movies write, since recommendations has
+                    // its own publication sequence / cold-cache guard.
+                    changed |= apply_pending_recommendations_fallback(
+                        state.as_ref(),
+                        &mut map,
+                        stop_seq,
+                        &fallback_state,
+                        &value,
+                    );
                 }
                 if changed {
                     state.bump_widget_gen();
@@ -1097,6 +1094,27 @@ async fn wait_for_shared_random_movies(
             }
         }
     }
+}
+
+fn apply_pending_recommendations_fallback(
+    state: &AppState,
+    map: &mut HashMap<String, Value>,
+    stop_seq: u64,
+    fallback_state: &std::sync::atomic::AtomicU8,
+    value: &Value,
+) -> bool {
+    let pending_kind = fallback_state.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pending_kind == 1 {
+        if state.publish_movie_recommendations_seq(stop_seq) {
+            let changed = map.get("movie_recommendations") != Some(value);
+            map.insert("movie_recommendations".into(), value.clone());
+            return changed;
+        }
+    } else if pending_kind == 2 && !map.contains_key("movie_recommendations") {
+        map.insert("movie_recommendations".into(), value.clone());
+        return true;
+    }
+    false
 }
 
 async fn publish_recommendations(
@@ -2181,6 +2199,40 @@ mod tests {
         let map = state.widgets.read().await;
         let recs = map.get("movie_recommendations").unwrap().as_array().unwrap();
         assert_eq!(recs[0]["title"], "late-random");
+    }
+
+    #[tokio::test]
+    async fn overlapping_random_refresh_does_not_drop_empty_recommendations_fallback() {
+        let state = AppState::new();
+        let old_cached = serde_json::json!([{"title": "old-rec"}]);
+        let random_b = serde_json::json!([{"title": "random-b"}]);
+        let random_a = serde_json::json!([{"title": "random-a"}]);
+        {
+            let mut map = state.widgets.write().await;
+            map.insert("movie_recommendations".into(), old_cached);
+        }
+        // Newer refresh B publishes random_movies at seq 2 (its recommendations failed).
+        assert!(state.publish_random_movies_seq(2));
+        {
+            let mut map = state.widgets.write().await;
+            map.insert("random_movies".into(), random_b.clone());
+        }
+        // Older refresh A (seq 1) finishes with empty-response fallback (kind 1).
+        // Its random_movies write is rejected, but its recommendations fallback still applies.
+        let fallback_state = std::sync::atomic::AtomicU8::new(1);
+        let mut map = state.widgets.write().await;
+        let random_accepted = state.publish_random_movies_seq(1);
+        assert!(!random_accepted);
+        let changed = apply_pending_recommendations_fallback(
+            &state,
+            &mut map,
+            1,
+            &fallback_state,
+            &random_a,
+        );
+        assert!(changed);
+        assert_eq!(map.get("random_movies"), Some(&random_b));
+        assert_eq!(map.get("movie_recommendations"), Some(&random_a));
     }
 
     #[tokio::test]
